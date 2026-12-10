@@ -2,18 +2,36 @@
 
 @layer base {
   :root {
-    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+    /* Exact GMGN.ai Obsidian Dark Terminal Palette */
+    --gm-bg-50: #0C0C0F;
+    --gm-bg-100: #111214;
+    --gm-bg-200: #15161A;
+    --gm-card-new: #17181B;
+    --gm-card-100: #1A1B1F;
+    --gm-hover-100: #1F2024;
+    --gm-hover-200: #232529;
+    --gm-border: #23252B;
+    --gm-text-100: #F0F5F5;
+    --gm-text-200: #C4CCCC;
+    --gm-text-300: #757E80;
+    --gm-green: #86D99F;
+    --gm-green-bg: rgba(153, 224, 191, 0.16);
+    --gm-red: #F26682;
+    --gm-red-bg: rgba(242, 102, 130, 0.14);
+    --gm-yellow: #F2C366;
+    --gm-yellow-bg: rgba(255, 170, 0, 0.15);
+    --gm-blue: #158FFF;
   }
 
   body {
     font-family: var(--font-sans);
-    background-color: #080b12;
-    background-image:
-      radial-gradient(ellipse 80% 50% at 15% -10%, rgba(6, 182, 212, 0.11), transparent),
-      radial-gradient(ellipse 65% 45% at 88% 0%, rgba(99, 102, 241, 0.09), transparent);
-    color: #e2e8f0;
+    background-color: var(--gm-bg-100);
+    color: var(--gm-text-100);
     min-height: 100vh;
+    overflow-x: hidden;
   }
 }
 
@@ -22,21 +40,56 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Crisp dark terminal scrollbars */
+.gm-panel {
+  background-color: #15161A;
+  border: 1px solid #22242A;
+}
+
+.gm-card {
+  background-color: #17181B;
+  border: 1px solid #23252C;
+}
+
+.gm-card:hover {
+  background-color: #1C1E23;
+  border-color: #2F333D;
+}
+
+.gm-pill-green {
+  background-color: rgba(134, 217, 159, 0.14);
+  color: #86D99F;
+}
+
+.gm-pill-red {
+  background-color: rgba(242, 102, 130, 0.14);
+  color: #F26682;
+}
+
+.gm-pill-yellow {
+  background-color: rgba(242, 195, 102, 0.15);
+  color: #F2C366;
+}
+
+.gm-pill-blue {
+  background-color: rgba(21, 143, 255, 0.16);
+  color: #54ADFF;
+}
+
+/* Ultra-slim terminal scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0b101b;
+  background: #0C0C0F;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #243047;
-  border-radius: 4px;
+  background: #2A2D35;
+  border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #364769;
+  background: #3F4450;
 }

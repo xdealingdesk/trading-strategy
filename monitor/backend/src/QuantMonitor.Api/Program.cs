@@ -30,6 +30,7 @@ builder.Services.AddSignalR().AddJsonProtocol(o =>
 });
 
 builder.Services.AddSingleton<SnapshotRepository>();
+builder.Services.AddSingleton<PaperTradingArenaService>();
 
 // Bind strictly read-only DataSource based on Monitor:Mode ("Live" vs "Demo")
 if (string.Equals(monitorOptions.Mode, "Live", StringComparison.OrdinalIgnoreCase))
@@ -211,6 +212,74 @@ app.MapGet("/api/portfolio/compare", async (string? ids, IMt5MonitorDataSource d
         : ids.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     return Results.Ok(await ds.CompareStrategiesAsync(idList, ct));
+});
+
+// ================= GMGN-STYLE CFD PAPER TRADING & ARENA ENDPOINTS =================
+
+app.MapGet("/api/arena/markets", (string? category, PaperTradingArenaService arena) =>
+    Results.Ok(arena.GetMarkets(category)));
+
+app.MapGet("/api/arena/trenches", (string? category, PaperTradingArenaService arena) =>
+    Results.Ok(arena.GetTrenches(category)));
+
+app.MapGet("/api/arena/terminal/{symbol}", (string symbol, string? tf, int? bars, PaperTradingArenaService arena) =>
+{
+    var term = arena.GetBattleTerminal(symbol, tf ?? "M15", bars ?? 260);
+    return term is null ? Results.NotFound(new { error = $"Unknown symbol '{symbol}'." }) : Results.Ok(term);
+});
+
+app.MapGet("/api/arena/traders", (PaperTradingArenaService arena) =>
+    Results.Ok(arena.GetSmartTraders()));
+
+app.MapGet("/api/arena/callouts", (string? symbol, int? limit, PaperTradingArenaService arena) =>
+    Results.Ok(arena.GetCallouts(symbol, limit ?? 50)));
+
+app.MapPost("/api/arena/callouts", (QuantMonitor.Api.Models.CreateCalloutRequest req, PaperTradingArenaService arena) =>
+    Results.Ok(arena.CreateCallout(req)));
+
+app.MapGet("/api/arena/copy-tasks", (PaperTradingArenaService arena) =>
+    Results.Ok(arena.GetCopyTasks()));
+
+app.MapPost("/api/arena/copy-tasks", (QuantMonitor.Api.Models.CreateCopyTaskRequest req, PaperTradingArenaService arena) =>
+{
+    var (ok, err, task) = arena.CreateCopyTask(req);
+    return ok ? Results.Ok(task) : Results.BadRequest(new { error = err });
+});
+
+app.MapPost("/api/arena/copy-tasks/{taskId}/toggle", (string taskId, bool active, PaperTradingArenaService arena) =>
+    arena.ToggleCopyTask(taskId, active) ? Results.Ok(new { taskId, active }) : Results.NotFound(new { error = "Copy task not found." }));
+
+app.MapDelete("/api/arena/copy-tasks/{taskId}", (string taskId, PaperTradingArenaService arena) =>
+    arena.DeleteCopyTask(taskId) ? Results.Ok(new { deleted = taskId }) : Results.NotFound(new { error = "Copy task not found." }));
+
+app.MapGet("/api/paper/account", (PaperTradingArenaService arena) =>
+    Results.Ok(arena.GetPaperAccount()));
+
+app.MapPost("/api/paper/account/mode", (QuantMonitor.Api.Models.SwitchAccountModeRequest req, PaperTradingArenaService arena) =>
+    Results.Ok(arena.SwitchAccountMode(req)));
+
+app.MapGet("/api/paper/positions", (PaperTradingArenaService arena) =>
+    Results.Ok(arena.GetOpenPositions()));
+
+app.MapGet("/api/paper/trades", (int? limit, PaperTradingArenaService arena) =>
+    Results.Ok(arena.GetClosedTrades(limit ?? 200)));
+
+app.MapPost("/api/paper/orders", (QuantMonitor.Api.Models.PlacePaperOrderRequest req, PaperTradingArenaService arena) =>
+{
+    var (ok, err, pos, acct) = arena.PlacePaperOrder(req);
+    return ok ? Results.Ok(new { position = pos, account = acct }) : Results.BadRequest(new { error = err, account = acct });
+});
+
+app.MapPost("/api/paper/positions/{positionId}/close", (string positionId, QuantMonitor.Api.Models.ClosePaperPositionRequest req, PaperTradingArenaService arena) =>
+{
+    var (ok, err, closed, acct) = arena.ClosePaperPosition(positionId, req);
+    return ok ? Results.Ok(new { closedTrade = closed, account = acct }) : Results.BadRequest(new { error = err, account = acct });
+});
+
+app.MapPost("/api/paper/positions/{positionId}/modify", (string positionId, QuantMonitor.Api.Models.ModifyPaperPositionRequest req, PaperTradingArenaService arena) =>
+{
+    var (ok, err, pos) = arena.ModifyPaperPosition(positionId, req);
+    return ok ? Results.Ok(pos) : Results.NotFound(new { error = err });
 });
 
 // ================= SIGNALR REAL-TIME HUB =================

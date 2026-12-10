@@ -2,12 +2,19 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  Award,
   CandlestickChart,
+  ChevronRight,
+  Copy,
+  Flame,
   GitCompare,
-  LayoutGrid,
+  Megaphone,
   Radio,
+  Search,
   Settings,
-  WifiOff,
+  Trophy,
+  Wallet,
+  Zap,
 } from 'lucide-react';
 import {
   loadConnectionConfig,
@@ -15,21 +22,49 @@ import {
   type ConnectionConfig,
 } from './lib/connection';
 import { quantApi } from './lib/api';
+import { arenaApi } from './lib/arenaApi';
 import { useLiveMonitor } from './hooks/useLiveMonitor';
 import type { LiveSnapshotBroadcastDto } from './types/quant';
+import type { ArenaLiveTickDto } from './types/arena';
+import { fmtCompactUsd, fmtPct, fmtUsd } from './lib/format';
+
+// GMGN-Style CFD Paper Trading Modules
+import { GmgnLeftDock } from './components/gmgn/GmgnLeftDock';
+import { GmgnBottomBar, type GmfxTab } from './components/gmgn/GmgnBottomBar';
+import { ArenaPromoBanner } from './components/gmgn/ArenaPromoBanner';
+import { TrenchesView } from './components/gmgn/TrenchesView';
+import { HotMarketsView } from './components/gmgn/HotMarketsView';
+import { BattleTerminalView } from './components/gmgn/BattleTerminalView';
+import { CopyTradeView } from './components/gmgn/CopyTradeView';
+import { CalloutsView } from './components/gmgn/CalloutsView';
+import { PaperPortfolioView } from './components/gmgn/PaperPortfolioView';
+import { PnlShareCardModal, type ShareableTradeData } from './components/gmgn/PnlShareCardModal';
+
+// Existing 10-100 Quant Strategy Monitor Modules (Seamlessly integrated in `策略监控` tab!)
 import { PortfolioKpiBar } from './components/PortfolioKpiBar';
 import { StrategyLeaderboard } from './components/StrategyLeaderboard';
 import { MultiStrategyComparePanel } from './components/MultiStrategyComparePanel';
 import { StrategyDetailView } from './components/StrategyDetailView';
 import { ConnectionModal } from './components/ConnectionModal';
 
-type ActiveTab = 'overview' | 'compare' | 'detail';
-
 export const App: React.FC = () => {
   const queryClient = useQueryClient();
   const [conn, setConn] = useState<ConnectionConfig>(() => loadConnectionConfig());
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
+
+  // Global Navigation & Layout State
+  const [activeTab, setActiveTab] = useState<GmfxTab>('trenches');
+  const [category, setCategory] = useState<string>('ALL');
+  const [activeSymbol, setActiveSymbol] = useState<string>('XAUUSD');
+  const [terminalTf, setTerminalTf] = useState<string>('M15');
+  const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
+  const [globalSearch, setGlobalSearch] = useState<string>('');
+  const [surgeToast, setSurgeToast] = useState<string>('⚡ XAUUSD 1H 突破 +0.48% · S1+S2 多头共振');
+  const [actionToast, setActionToast] = useState<{ ok: boolean; text: string } | null>(null);
+  const [shareTrade, setShareTrade] = useState<ShareableTradeData | null>(null);
+
+  // Sub-state for 10-100 Quant Strategy Monitor (`monitor` tab)
+  const [monitorSubTab, setMonitorSubTab] = useState<'list' | 'compare' | 'detail'>('list');
   const [selectedStrategyId, setSelectedStrategyId] = useState<string>('gr-s1-supertrend-m30');
   const [compareIds, setCompareIds] = useState<string[]>([
     'gr-s1-supertrend-m30',
@@ -37,40 +72,123 @@ export const App: React.FC = () => {
     'gr-s3-gold-london-orb',
     'gr-s5-nas-momentum-m15',
   ]);
-  const [candleTimeframe, setCandleTimeframe] = useState<string>('M30');
+  const [strategyCandleTf, setStrategyCandleTf] = useState<string>('M30');
 
+  const pushToast = useCallback((text: string, ok = true) => {
+    setActionToast({ ok, text });
+    window.setTimeout(() => {
+      setActionToast((cur) => (cur?.text === text ? null : cur));
+    }, 3600);
+  }, []);
+
+  // ================= QUERIES =================
   const healthQuery = useQuery({
     queryKey: ['health', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => quantApi.getHealth(conn),
+    refetchInterval: 20_000,
+  });
+
+  const marketsQuery = useQuery({
+    queryKey: ['arena-markets', conn.apiBaseUrl, conn.apiKey, category],
+    queryFn: () => arenaApi.getMarkets(conn, category),
+    refetchInterval: 6_000,
+  });
+
+  const allMarketsQuery = useQuery({
+    queryKey: ['arena-markets', conn.apiBaseUrl, conn.apiKey, 'ALL'],
+    queryFn: () => arenaApi.getMarkets(conn, 'ALL'),
+    refetchInterval: 6_000,
+  });
+
+  const trenchesQuery = useQuery({
+    queryKey: ['arena-trenches', conn.apiBaseUrl, conn.apiKey, category],
+    queryFn: () => arenaApi.getTrenches(conn, category),
+    enabled: activeTab === 'trenches',
+    refetchInterval: 5_000,
+  });
+
+  const terminalQuery = useQuery({
+    queryKey: ['arena-terminal', conn.apiBaseUrl, conn.apiKey, activeSymbol, terminalTf],
+    queryFn: () => arenaApi.getTerminal(conn, activeSymbol, terminalTf, 240),
+    enabled: activeTab === 'terminal',
+    refetchInterval: 4_000,
+  });
+
+  const paperAccountQuery = useQuery({
+    queryKey: ['paper-account', conn.apiBaseUrl, conn.apiKey],
+    queryFn: () => arenaApi.getPaperAccount(conn),
+    refetchInterval: 5_000,
+  });
+
+  const openPositionsQuery = useQuery({
+    queryKey: ['paper-positions', conn.apiBaseUrl, conn.apiKey],
+    queryFn: () => arenaApi.getOpenPositions(conn),
+    refetchInterval: 5_000,
+  });
+
+  const closedTradesQuery = useQuery({
+    queryKey: ['paper-trades', conn.apiBaseUrl, conn.apiKey],
+    queryFn: () => arenaApi.getClosedTrades(conn, 200),
+    enabled: activeTab === 'portfolio' || activeTab === 'rewards',
+  });
+
+  const tradersQuery = useQuery({
+    queryKey: ['arena-traders', conn.apiBaseUrl, conn.apiKey],
+    queryFn: () => arenaApi.getTraders(conn),
     refetchInterval: 15_000,
   });
 
+  const calloutsQuery = useQuery({
+    queryKey: ['arena-callouts', conn.apiBaseUrl, conn.apiKey],
+    queryFn: () => arenaApi.getCallouts(conn, 'ALL', 50),
+    refetchInterval: 10_000,
+  });
+
+  const copyTasksQuery = useQuery({
+    queryKey: ['arena-copy-tasks', conn.apiBaseUrl, conn.apiKey],
+    queryFn: () => arenaApi.getCopyTasks(conn),
+    enabled: activeTab === 'copytrade',
+  });
+
+  // QuantMonitor 10-100 Strategy Queries
   const overviewQuery = useQuery({
     queryKey: ['overview', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => quantApi.getOverview(conn),
-    refetchInterval: 10_000,
+    enabled: activeTab === 'monitor',
   });
 
   const strategiesQuery = useQuery({
     queryKey: ['strategies', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => quantApi.getStrategies(conn),
-    refetchInterval: 10_000,
+    enabled: activeTab === 'monitor',
   });
 
-  // Auto-sync default selected strategy & compare list when live strategies load
-  useEffect(() => {
-    const list = strategiesQuery.data;
-    if (!list || list.length === 0) return;
-    if (!list.some((s) => s.strategyId === selectedStrategyId)) {
-      setSelectedStrategyId(list[0].strategyId);
-    }
-    if (!compareIds.some((id) => list.some((s) => s.strategyId === id))) {
-      setCompareIds(list.slice(0, Math.min(4, list.length)).map((s) => s.strategyId));
-    }
-  }, [strategiesQuery.data, selectedStrategyId, compareIds]);
+  const compareQuery = useQuery({
+    queryKey: ['compare', conn.apiBaseUrl, conn.apiKey, compareIds.join(',')],
+    queryFn: () => quantApi.compareStrategies(conn, compareIds),
+    enabled: activeTab === 'monitor' && monitorSubTab === 'compare' && compareIds.length > 0,
+  });
 
-  // Real-time SignalR push updates query cache directly (zero extra HTTP polling jitter!)
-  const handleLiveSnapshot = useCallback(
+  const strategyDetailQuery = useQuery({
+    queryKey: ['detail', conn.apiBaseUrl, conn.apiKey, selectedStrategyId],
+    queryFn: () => quantApi.getStrategyDetail(conn, selectedStrategyId),
+    enabled: activeTab === 'monitor' && monitorSubTab === 'detail' && Boolean(selectedStrategyId),
+  });
+
+  const strategyDealsQuery = useQuery({
+    queryKey: ['deals', conn.apiBaseUrl, conn.apiKey, selectedStrategyId],
+    queryFn: () => quantApi.getStrategyDeals(conn, selectedStrategyId, 500),
+    enabled: activeTab === 'monitor' && monitorSubTab === 'detail' && Boolean(selectedStrategyId),
+  });
+
+  const strategyCandlesQuery = useQuery({
+    queryKey: ['candles', conn.apiBaseUrl, conn.apiKey, selectedStrategyId, strategyCandleTf],
+    queryFn: () => quantApi.getStrategyCandles(conn, selectedStrategyId, strategyCandleTf, 320),
+    enabled: activeTab === 'monitor' && monitorSubTab === 'detail' && Boolean(selectedStrategyId),
+  });
+
+  // ================= LIVE SIGNALR DUAL PUSH =================
+  const handlePortfolioSnapshot = useCallback(
     (snapshot: LiveSnapshotBroadcastDto) => {
       queryClient.setQueryData(['overview', conn.apiBaseUrl, conn.apiKey], snapshot.overview);
       queryClient.setQueryData(['strategies', conn.apiBaseUrl, conn.apiKey], snapshot.strategies);
@@ -78,233 +196,574 @@ export const App: React.FC = () => {
     [queryClient, conn.apiBaseUrl, conn.apiKey],
   );
 
-  const { status: signalRStatus } = useLiveMonitor(conn, handleLiveSnapshot);
+  const handleArenaTick = useCallback(
+    (tick: ArenaLiveTickDto) => {
+      queryClient.setQueryData(['arena-markets', conn.apiBaseUrl, conn.apiKey, 'ALL'], tick.markets);
+      queryClient.setQueryData(['paper-account', conn.apiBaseUrl, conn.apiKey], tick.paperAccount);
+      queryClient.setQueryData(['paper-positions', conn.apiBaseUrl, conn.apiKey], tick.openPositions);
+      if (tick.surgeToastMessage) {
+        setSurgeToast(tick.surgeToastMessage);
+      }
+    },
+    [queryClient, conn.apiBaseUrl, conn.apiKey],
+  );
 
-  const compareQuery = useQuery({
-    queryKey: ['compare', conn.apiBaseUrl, conn.apiKey, compareIds.join(',')],
-    queryFn: () => quantApi.compareStrategies(conn, compareIds),
-    enabled: activeTab === 'compare' && compareIds.length > 0,
-  });
+  const { status: signalRStatus, latencyMs } = useLiveMonitor(
+    conn,
+    handlePortfolioSnapshot,
+    handleArenaTick,
+  );
 
-  const detailQuery = useQuery({
-    queryKey: ['detail', conn.apiBaseUrl, conn.apiKey, selectedStrategyId],
-    queryFn: () => quantApi.getStrategyDetail(conn, selectedStrategyId),
-    enabled: activeTab === 'detail' && Boolean(selectedStrategyId),
-    refetchInterval: 5_000,
-  });
+  // Global `/` search shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
+        e.preventDefault();
+        document.getElementById('gmfx-global-search')?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
-  const dealsQuery = useQuery({
-    queryKey: ['deals', conn.apiBaseUrl, conn.apiKey, selectedStrategyId],
-    queryFn: () => quantApi.getStrategyDeals(conn, selectedStrategyId, 500),
-    enabled: activeTab === 'detail' && Boolean(selectedStrategyId),
-  });
+  // ================= ACTIONS =================
+  const refreshPaperQueries = useCallback(async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['paper-account'] }),
+      queryClient.invalidateQueries({ queryKey: ['paper-positions'] }),
+      queryClient.invalidateQueries({ queryKey: ['paper-trades'] }),
+      queryClient.invalidateQueries({ queryKey: ['arena-terminal'] }),
+      queryClient.invalidateQueries({ queryKey: ['arena-copy-tasks'] }),
+    ]);
+  }, [queryClient]);
 
-  const candlesQuery = useQuery({
-    queryKey: ['candles', conn.apiBaseUrl, conn.apiKey, selectedStrategyId, candleTimeframe],
-    queryFn: () => quantApi.getStrategyCandles(conn, selectedStrategyId, candleTimeframe, 360),
-    enabled: activeTab === 'detail' && Boolean(selectedStrategyId),
-    refetchInterval: 10_000,
-  });
+  const handleOpenSymbol = useCallback((symbol: string) => {
+    setActiveSymbol(symbol.toUpperCase());
+    setActiveTab('terminal');
+  }, []);
 
+  const handlePlaceOrder = useCallback(
+    async (payload: {
+      symbol: string;
+      side: 'LONG' | 'SHORT';
+      lots: number;
+      stopLoss?: number | null;
+      takeProfit?: number | null;
+      zeroOvernight: boolean;
+      preset: string;
+    }) => {
+      try {
+        const res = await arenaApi.placeOrder(conn, payload);
+        pushToast(
+          `✅ 模拟成交: ${res.position.symbol} ${res.position.side} ${res.position.lots}L @ ${res.position.entryPrice} (${res.position.zeroOvernight ? '零过夜护盾ON' : '常规'})`,
+          true,
+        );
+        await refreshPaperQueries();
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '下单失败', false);
+      }
+    },
+    [conn, pushToast, refreshPaperQueries],
+  );
+
+  const handleClosePosition = useCallback(
+    async (positionId: string, closePercent: number) => {
+      try {
+        const res = await arenaApi.closePosition(conn, positionId, closePercent);
+        const t = res.closedTrade;
+        pushToast(
+          `⚡ 已平仓 ${closePercent}% · ${t.symbol} 净盈亏 ${fmtUsd(t.netPnl, true)} (仓息 ${fmtUsd(t.swap)})`,
+          t.netPnl >= 0,
+        );
+        await refreshPaperQueries();
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '平仓失败', false);
+      }
+    },
+    [conn, pushToast, refreshPaperQueries],
+  );
+
+  const handleQuickCopyTrader = useCallback(
+    async (traderId: string) => {
+      try {
+        const task = await arenaApi.createCopyTask(conn, {
+          targetTraderId: traderId,
+          sizingMode: 'FIXED_LOT',
+          fixedLots: 0.5,
+          maxRiskUsd: 500,
+          exitMode: 'MIRROR_AUTO',
+          forceZeroOvernight: true,
+        });
+        pushToast(`🤖 已开启模拟跟单 ${task.targetHandle} (0.50 Lot · 强制零过夜)`, true);
+        await queryClient.invalidateQueries({ queryKey: ['arena-copy-tasks'] });
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '创建跟单失败', false);
+      }
+    },
+    [conn, pushToast, queryClient],
+  );
+
+  const handleCreateCallout = useCallback(
+    async (symbol: string, side: string, content: string, positionId?: string) => {
+      try {
+        await arenaApi.createCallout(conn, { symbol, side, content, positionId });
+        pushToast(`📢 实仓绑定喊单已发布 (${symbol} ${side})`, true);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['arena-callouts'] }),
+          queryClient.invalidateQueries({ queryKey: ['arena-terminal'] }),
+        ]);
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '发布喊单失败', false);
+      }
+    },
+    [conn, pushToast, queryClient],
+  );
+
+  const handleGlobalSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = globalSearch.trim().toUpperCase();
+    if (!q) return;
+    const allM = allMarketsQuery.data ?? [];
+    const hit = allM.find((m) => m.symbol.includes(q) || m.displayName.toUpperCase().includes(q));
+    if (hit) {
+      handleOpenSymbol(hit.symbol);
+      setGlobalSearch('');
+    } else {
+      setActiveTab('monitor');
+      setGlobalSearch('');
+    }
+  };
+
+  const allMarkets = allMarketsQuery.data ?? [];
+  const filteredMarkets = category === 'ALL' ? allMarkets : (marketsQuery.data ?? []);
+  const paperAccount = paperAccountQuery.data;
+  const openPositions = openPositionsQuery.data ?? [];
   const strategies = strategiesQuery.data ?? [];
 
-  const handleToggleCompare = (id: string) => {
-    setCompareIds((prev) => {
-      if (prev.includes(id)) return prev.filter((x) => x !== id);
-      if (prev.length >= 12) return [...prev.slice(1), id];
-      return [...prev, id];
-    });
-  };
-
-  const handleOpenStrategy = (id: string) => {
-    const found = strategies.find((s) => s.strategyId === id);
-    setSelectedStrategyId(id);
-    if (found?.timeframe) {
-      setCandleTimeframe(found.timeframe);
+  const handleOpenPnlCardFromBar = () => {
+    const pos = openPositions[0];
+    if (pos) {
+      setShareTrade({
+        symbol: pos.symbol,
+        side: pos.side,
+        lots: pos.lots,
+        entryPrice: pos.entryPrice,
+        exitPrice: pos.currentPrice,
+        netPnl: pos.floatingPnl,
+        returnPct: pos.returnOnMarginPct,
+        zeroSwap: pos.zeroOvernight,
+      });
+    } else if (paperAccount) {
+      setShareTrade({
+        symbol: 'PORTFOLIO',
+        side: 'LONG',
+        lots: 1.0,
+        entryPrice: paperAccount.initialCapital,
+        exitPrice: paperAccount.equity,
+        netPnl: paperAccount.equity - paperAccount.initialCapital,
+        returnPct: paperAccount.cumulativeReturnPct,
+        zeroSwap: Math.abs(paperAccount.totalSwapPaid) < 0.01,
+      });
     }
-    setActiveTab('detail');
   };
-
-  const handleSelectTopN = (n: number) => {
-    const top = [...strategies]
-      .sort((a, b) => b.returnPct - a.returnPct)
-      .slice(0, n)
-      .map((s) => s.strategyId);
-    setCompareIds(top);
-  };
-
-  const handleSaveConn = (next: ConnectionConfig) => {
-    saveConnectionConfig(next);
-    setConn(next);
-    void queryClient.invalidateQueries();
-  };
-
-  const health = healthQuery.data;
-  const apiError = overviewQuery.error || strategiesQuery.error;
 
   return (
-    <div className="min-h-screen pb-10">
-      {/* Top Glass Header */}
-      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#080b12]/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1620px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-500 to-indigo-600 shadow-lg shadow-cyan-500/20">
-              <Activity className="h-5 w-5 text-white" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm font-bold tracking-tight text-white sm:text-base">
-                  QuantMonitor · MT5 多策略量化监控系统
-                </h1>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
-                    health?.mode === 'Live'
-                      ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
-                      : 'bg-indigo-500/15 text-indigo-300 ring-1 ring-indigo-500/40'
-                  }`}
-                >
-                  {health?.mode === 'Live' ? 'MT5 MANAGER LIVE' : 'DEMO SIMULATION'}
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-400">
-                .NET 10 LTS + Native MT5 Manager API (只读) · TradingView Lightweight Charts v5 + Apache ECharts
-              </p>
-            </div>
-          </div>
+    <div className="flex min-h-screen flex-col bg-[#111214] pb-[42px] text-[#F0F5F5]">
+      {/* ================= TOP GLOBAL GMGN BAR (48px) ================= */}
+      <header className="sticky top-0 z-40 flex h-[48px] items-center justify-between gap-2 border-b border-[#22242A] bg-[#0C0C0F]/95 px-3 backdrop-blur-md">
+        {/* Left: Brand Logo + 8 Main Nav Links */}
+        <div className="flex items-center gap-1 overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => setActiveTab('trenches')}
+            className="mr-2 flex shrink-0 items-center gap-1.5"
+          >
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#86D99F] font-mono-num text-xs font-black text-[#0C0C0F] shadow-[0_0_12px_rgba(134,217,159,0.4)]">
+              GM
+            </span>
+            <span className="hidden text-sm font-black tracking-tight text-[#F0F5F5] sm:inline">
+              GMFX
+            </span>
+          </button>
 
-          {/* Primary Navigation Tabs */}
-          <nav className="flex items-center rounded-xl border border-slate-800 bg-[#0d1320] p-1 text-xs">
-            <button
-              type="button"
-              onClick={() => setActiveTab('overview')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-                activeTab === 'overview'
-                  ? 'bg-cyan-500/20 text-cyan-200'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <LayoutGrid className="h-3.5 w-3.5" />
-              全策略榜单 ({strategies.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('compare')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-                activeTab === 'compare'
-                  ? 'bg-cyan-500/20 text-cyan-200'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <GitCompare className="h-3.5 w-3.5" />
-              曲线对比 &amp; 相关性
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('detail')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-                activeTab === 'detail'
-                  ? 'bg-cyan-500/20 text-cyan-200'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <CandlestickChart className="h-3.5 w-3.5" />
-              K线订单复盘 &amp; MQ报表
-            </button>
-          </nav>
+          {[
+            { id: 'trenches', label: '战壕', icon: Flame },
+            { id: 'markets', label: '热门', icon: Activity },
+            { id: 'terminal', label: '终端', icon: CandlestickChart },
+            { id: 'callouts', label: '喊单', icon: Megaphone },
+            { id: 'copytrade', label: '跟单', icon: Copy },
+            { id: 'monitor', label: '策略监控', icon: Radio },
+            { id: 'portfolio', label: '模拟资产', icon: Wallet },
+            { id: 'rewards', label: '赛季奖励', icon: Trophy, badge: '100x' },
+          ].map((nav) => {
+            const active = activeTab === nav.id;
+            return (
+              <button
+                key={nav.id}
+                type="button"
+                onClick={() => setActiveTab(nav.id as GmfxTab)}
+                className={`relative shrink-0 rounded-md px-2.5 py-1.5 text-xs font-bold transition ${
+                  active ? 'text-[#F0F5F5]' : 'text-[#757E80] hover:text-[#C4CCCC]'
+                }`}
+              >
+                <span>{nav.label}</span>
+                {nav.badge && (
+                  <span className="ml-1 rounded bg-[#86D99F]/20 px-1 py-0.2 font-mono-num text-[9px] font-extrabold text-[#86D99F]">
+                    {nav.badge}
+                  </span>
+                )}
+                {active && (
+                  <span className="absolute right-2 bottom-0 left-2 h-[2px] rounded-full bg-[#86D99F]" />
+                )}
+              </button>
+            );
+          })}
+        </div>
 
-          {/* Live SignalR Telemetry + Settings */}
-          <div className="flex items-center gap-2.5">
-            <div
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
-                signalRStatus === 'live'
-                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                  : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
-              }`}
-            >
-              {signalRStatus === 'live' ? (
-                <>
-                  <Radio className="h-3.5 w-3.5 animate-pulse text-emerald-400" />
-                  <span>SignalR 实时推送中</span>
-                </>
-              ) : (
-                <>
-                  <WifiOff className="h-3.5 w-3.5" />
-                  <span>{signalRStatus === 'connecting' ? '连接推送中...' : '轮询回退模式'}</span>
-                </>
-              )}
-            </div>
+        {/* Center-Right: Live Surge Toast Pill + Global Search (/) */}
+        <div className="hidden items-center gap-2 lg:flex">
+          <button
+            type="button"
+            onClick={() => handleOpenSymbol('XAUUSD')}
+            className="hidden max-w-[270px] truncate rounded-full border border-[#86D99F]/25 bg-[#17181B] px-3 py-1 text-[11px] font-semibold text-[#86D99F] hover:border-[#86D99F]/60 2xl:inline-block"
+          >
+            {surgeToast}
+          </button>
 
+          <form onSubmit={handleGlobalSearchSubmit} className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#757E80]" />
+            <input
+              id="gmfx-global-search"
+              type="text"
+              value={globalSearch}
+              onChange={(e) => setGlobalSearch(e.target.value)}
+              placeholder="搜索 XAUUSD / NAS100 / 策略..."
+              className="w-48 rounded-lg border border-[#252830] bg-[#15161A] py-1 pr-7 pl-8 text-xs text-[#F0F5F5] placeholder-[#5D6466] focus:border-[#86D99F] focus:outline-none"
+            />
+            <span className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded border border-[#2F333D] bg-[#0C0C0F] px-1 font-mono-num text-[9px] text-[#757E80]">
+              /
+            </span>
+          </form>
+        </div>
+
+        {/* Right: Paper Equity Pill + Settings + High-Contrast CTA */}
+        <div className="flex shrink-0 items-center gap-2">
+          {dockCollapsed && (
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#0f1522] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-cyan-500 hover:text-cyan-200"
+              onClick={() => setDockCollapsed(false)}
+              title="展开左侧雷达栏"
+              className="hidden rounded-lg border border-[#252830] bg-[#15161A] p-1.5 text-[#C4CCCC] hover:text-white xl:inline-flex"
             >
-              <Settings className="h-3.5 w-3.5" />
-              连接设置
+              <ChevronRight className="h-3.5 w-3.5" />
             </button>
-          </div>
+          )}
+
+          {paperAccount && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('portfolio')}
+              className="font-mono-num hidden items-center gap-2 rounded-lg border border-[#252830] bg-[#15161A] px-2.5 py-1 text-xs transition hover:border-[#86D99F]/50 md:inline-flex"
+            >
+              <span className="rounded bg-[#86D99F]/15 px-1.5 py-0.2 text-[9.5px] font-extrabold text-[#86D99F]">
+                PAPER {paperAccount.leverage}x
+              </span>
+              <span className="font-bold text-[#F0F5F5]">{fmtCompactUsd(paperAccount.equity)}</span>
+              <span
+                className={`text-[11px] font-bold ${
+                  paperAccount.cumulativeReturnPct >= 0 ? 'text-[#86D99F]' : 'text-[#F26682]'
+                }`}
+              >
+                {fmtPct(paperAccount.cumulativeReturnPct)}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            title={`后端模式: ${healthQuery.data?.mode ?? 'Demo'} · 点击配置连接`}
+            className="rounded-lg border border-[#252830] bg-[#15161A] p-1.5 text-[#C4CCCC] transition hover:border-[#86D99F] hover:text-white"
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenPnlCardFromBar}
+            className="inline-flex items-center gap-1 rounded-lg bg-[#F0F5F5] px-3 py-1.5 text-xs font-extrabold text-[#0C0C0F] transition hover:bg-white"
+          >
+            <Award className="h-3.5 w-3.5" /> 战报卡
+          </button>
         </div>
       </header>
 
-      {/* Main Content Container */}
-      <main className="mx-auto max-w-[1620px] space-y-5 px-4 pt-5 sm:px-6">
-        {apiError && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-xs text-rose-200">
-            <span>
-              无法连接后端 API ({apiError instanceof Error ? apiError.message : '网络错误'})。请点击右上角「连接设置」填入你的 .NET 10 后端地址与 API Key。
-            </span>
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              className="rounded-lg bg-rose-500/20 px-3 py-1 font-semibold text-rose-100 hover:bg-rose-500/30"
-            >
-              打开连接设置
-            </button>
-          </div>
-        )}
+      {/* Instant Order / Copy Feedback Toast */}
+      {actionToast && (
+        <div
+          className={`fixed top-14 right-4 z-50 flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold shadow-2xl ${
+            actionToast.ok
+              ? 'border-[#86D99F]/60 bg-[#132019] text-[#86D99F]'
+              : 'border-[#F26682]/60 bg-[#231418] text-[#F26682]'
+          }`}
+        >
+          <Zap className="h-3.5 w-3.5 shrink-0" />
+          <span>{actionToast.text}</span>
+        </div>
+      )}
 
-        <PortfolioKpiBar overview={overviewQuery.data} />
+      {/* ================= MAIN SHELL: LEFT DOCK + CENTER WORKSPACE ================= */}
+      <div className="flex flex-1 overflow-hidden">
+        <GmgnLeftDock
+          markets={allMarkets}
+          callouts={calloutsQuery.data ?? []}
+          activeSymbol={activeSymbol}
+          collapsed={dockCollapsed}
+          onToggleCollapse={() => setDockCollapsed(true)}
+          onSelectSymbol={handleOpenSymbol}
+          onQuickBuy={(sym, lots) =>
+            void handlePlaceOrder({
+              symbol: sym,
+              side: 'LONG',
+              lots,
+              zeroOvernight: true,
+              preset: 'P1',
+            })
+          }
+          onOpenCallouts={() => setActiveTab('callouts')}
+        />
 
-        {activeTab === 'overview' && (
-          <StrategyLeaderboard
-            strategies={strategies}
-            selectedForCompare={compareIds}
-            onToggleCompare={handleToggleCompare}
-            onOpenStrategy={handleOpenStrategy}
-            onJumpToCompare={() => setActiveTab('compare')}
-          />
-        )}
+        <main className="min-w-0 flex-1 overflow-y-auto p-3">
+          {activeTab === 'trenches' && (
+            <TrenchesView
+              board={trenchesQuery.data}
+              category={category}
+              onCategoryChange={setCategory}
+              onOpenSymbol={handleOpenSymbol}
+              onQuickOrder={(sym, side, lots, preset) =>
+                void handlePlaceOrder({ symbol: sym, side, lots, zeroOvernight: true, preset })
+              }
+            />
+          )}
 
-        {activeTab === 'compare' && (
-          <MultiStrategyComparePanel
-            data={compareQuery.data}
-            allStrategies={strategies}
-            selectedIds={compareIds}
-            onToggleId={handleToggleCompare}
-            onSelectTopN={handleSelectTopN}
-          />
-        )}
+          {activeTab === 'markets' && (
+            <HotMarketsView
+              markets={filteredMarkets}
+              category={category}
+              onCategoryChange={setCategory}
+              onOpenSymbol={handleOpenSymbol}
+              onQuickOrder={(sym, side, lots, preset) =>
+                void handlePlaceOrder({ symbol: sym, side, lots, zeroOvernight: true, preset })
+              }
+            />
+          )}
 
-        {activeTab === 'detail' && (
-          <StrategyDetailView
-            allStrategies={strategies}
-            detail={detailQuery.data}
-            deals={dealsQuery.data}
-            candles={candlesQuery.data}
-            candlesLoading={candlesQuery.isLoading}
-            timeframe={candleTimeframe}
-            onTimeframeChange={setCandleTimeframe}
-            onSelectStrategy={handleOpenStrategy}
-            onBack={() => setActiveTab('overview')}
-          />
-        )}
-      </main>
+          {activeTab === 'terminal' && (
+            <BattleTerminalView
+              terminal={terminalQuery.data}
+              paperAccount={paperAccount}
+              loading={terminalQuery.isLoading}
+              timeframe={terminalTf}
+              onTimeframeChange={setTerminalTf}
+              onPlaceOrder={handlePlaceOrder}
+              onClosePosition={handleClosePosition}
+              onQuickCopyTrader={handleQuickCopyTrader}
+              onCreateCallout={handleCreateCallout}
+              onShareTradePnl={setShareTrade}
+            />
+          )}
 
+          {activeTab === 'callouts' && (
+            <CalloutsView
+              callouts={calloutsQuery.data ?? []}
+              markets={allMarkets}
+              openPositions={openPositions}
+              onCreateCallout={handleCreateCallout}
+              onFollowCalloutOrder={async (sym, side, lots) =>
+                handlePlaceOrder({ symbol: sym, side, lots, zeroOvernight: true, preset: 'P1' })
+              }
+              onOpenSymbol={handleOpenSymbol}
+            />
+          )}
+
+          {activeTab === 'copytrade' && (
+            <CopyTradeView
+              tasks={copyTasksQuery.data ?? []}
+              traders={tradersQuery.data ?? []}
+              onCreateTask={async (payload) => {
+                try {
+                  const t = await arenaApi.createCopyTask(conn, payload);
+                  pushToast(`✅ 已启动跟单任务 ${t.targetHandle}`, true);
+                  await queryClient.invalidateQueries({ queryKey: ['arena-copy-tasks'] });
+                } catch (err) {
+                  pushToast(err instanceof Error ? err.message : '创建跟单失败', false);
+                }
+              }}
+              onToggleTask={async (id, active) => {
+                await arenaApi.toggleCopyTask(conn, id, active);
+                pushToast(active ? '▶ 跟单已恢复运行' : '⏸ 跟单已暂停', true);
+                await queryClient.invalidateQueries({ queryKey: ['arena-copy-tasks'] });
+              }}
+              onDeleteTask={async (id) => {
+                await arenaApi.deleteCopyTask(conn, id);
+                pushToast('🗑 已删除跟单任务', true);
+                await queryClient.invalidateQueries({ queryKey: ['arena-copy-tasks'] });
+              }}
+            />
+          )}
+
+          {(activeTab === 'portfolio' || activeTab === 'rewards') && (
+            <PaperPortfolioView
+              mode={activeTab}
+              account={paperAccount}
+              openPositions={openPositions}
+              closedTrades={closedTradesQuery.data ?? []}
+              traders={tradersQuery.data ?? []}
+              onSwitchMode={async (accountMode, resetBalance) => {
+                await arenaApi.switchAccountMode(conn, accountMode, resetBalance);
+                pushToast(
+                  resetBalance
+                    ? `🔄 账户已重置为 $100,000 (${accountMode})`
+                    : `⚡ 已切换至 ${accountMode} 账户模式`,
+                  true,
+                );
+                await refreshPaperQueries();
+              }}
+              onClosePosition={handleClosePosition}
+              onOpenSymbol={handleOpenSymbol}
+              onSharePnl={setShareTrade}
+            />
+          )}
+
+          {/* Full 10-100 MT5 Strategy QuantMonitor Workspace inside `策略监控` Tab */}
+          {activeTab === 'monitor' && (
+            <div className="space-y-3">
+              <div className="gm-panel flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-2.5">
+                <div className="flex items-center gap-2">
+                  <Radio className="h-4 w-4 text-[#86D99F]" />
+                  <h2 className="text-sm font-extrabold text-[#F0F5F5]">
+                    MT5 多策略量化监控中心（支持 10–100+ EA · 原生 MQ 权威结算）
+                  </h2>
+                </div>
+                <div className="flex items-center gap-1 rounded-lg bg-[#0C0C0F] p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setMonitorSubTab('list')}
+                    className={`rounded px-2.5 py-1 font-bold ${
+                      monitorSubTab === 'list' ? 'bg-[#252830] text-[#86D99F]' : 'text-[#757E80]'
+                    }`}
+                  >
+                    策略榜单 ({strategies.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMonitorSubTab('compare')}
+                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 font-bold ${
+                      monitorSubTab === 'compare' ? 'bg-[#252830] text-[#86D99F]' : 'text-[#757E80]'
+                    }`}
+                  >
+                    <GitCompare className="h-3 w-3" /> 曲线对比 &amp; 相关性
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMonitorSubTab('detail')}
+                    className={`inline-flex items-center gap-1 rounded px-2.5 py-1 font-bold ${
+                      monitorSubTab === 'detail' ? 'bg-[#252830] text-[#86D99F]' : 'text-[#757E80]'
+                    }`}
+                  >
+                    <CandlestickChart className="h-3 w-3" /> MQ K线复盘
+                  </button>
+                </div>
+              </div>
+
+              <PortfolioKpiBar overview={overviewQuery.data} />
+
+              {monitorSubTab === 'list' && (
+                <StrategyLeaderboard
+                  strategies={strategies}
+                  selectedForCompare={compareIds}
+                  onToggleCompare={(id) =>
+                    setCompareIds((prev) =>
+                      prev.includes(id)
+                        ? prev.filter((x) => x !== id)
+                        : prev.length >= 12
+                          ? [...prev.slice(1), id]
+                          : [...prev, id],
+                    )
+                  }
+                  onOpenStrategy={(id) => {
+                    const f = strategies.find((s) => s.strategyId === id);
+                    setSelectedStrategyId(id);
+                    if (f?.timeframe) setStrategyCandleTf(f.timeframe);
+                    setMonitorSubTab('detail');
+                  }}
+                  onJumpToCompare={() => setMonitorSubTab('compare')}
+                />
+              )}
+
+              {monitorSubTab === 'compare' && (
+                <MultiStrategyComparePanel
+                  data={compareQuery.data}
+                  allStrategies={strategies}
+                  selectedIds={compareIds}
+                  onToggleId={(id) =>
+                    setCompareIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+                  }
+                  onSelectTopN={(n) =>
+                    setCompareIds(
+                      [...strategies]
+                        .sort((a, b) => b.returnPct - a.returnPct)
+                        .slice(0, n)
+                        .map((s) => s.strategyId),
+                    )
+                  }
+                />
+              )}
+
+              {monitorSubTab === 'detail' && (
+                <StrategyDetailView
+                  allStrategies={strategies}
+                  detail={strategyDetailQuery.data}
+                  deals={strategyDealsQuery.data}
+                  candles={strategyCandlesQuery.data}
+                  candlesLoading={strategyCandlesQuery.isLoading}
+                  timeframe={strategyCandleTf}
+                  onTimeframeChange={setStrategyCandleTf}
+                  onSelectStrategy={(id) => setSelectedStrategyId(id)}
+                  onBack={() => setMonitorSubTab('list')}
+                />
+              )}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Dismissible GMGN Bottom-Left Season Promo Card */}
+      <ArenaPromoBanner onJoin={() => setActiveTab('rewards')} />
+
+      {/* Persistent 34px GMGN Bottom Telemetry Bar */}
+      <GmgnBottomBar
+        activeTab={activeTab}
+        onNavigate={setActiveTab}
+        markets={allMarkets}
+        onSelectSymbol={handleOpenSymbol}
+        paperAccount={paperAccount}
+        signalRStatus={signalRStatus}
+        latencyMs={latencyMs}
+        onOpenPnlShare={handleOpenPnlCardFromBar}
+      />
+
+      {/* Modals */}
+      <PnlShareCardModal trade={shareTrade} onClose={() => setShareTrade(null)} />
       <ConnectionModal
         open={settingsOpen}
         config={conn}
         onClose={() => setSettingsOpen(false)}
-        onSave={handleSaveConn}
+        onSave={(next) => {
+          saveConnectionConfig(next);
+          setConn(next);
+          void queryClient.invalidateQueries();
+        }}
       />
     </div>
   );

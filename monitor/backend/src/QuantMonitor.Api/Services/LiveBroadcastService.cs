@@ -13,6 +13,7 @@ namespace QuantMonitor.Api.Services;
 /// </summary>
 public sealed class LiveBroadcastService(
     IMt5MonitorDataSource dataSource,
+    PaperTradingArenaService arenaService,
     IHubContext<StrategyMonitorHub> hubContext,
     SnapshotRepository snapshotRepository,
     IOptions<MonitorOptions> options,
@@ -37,6 +38,9 @@ public sealed class LiveBroadcastService(
             {
                 var snapshot = await dataSource.RefreshAndBuildLiveSnapshotAsync(stoppingToken);
                 await hubContext.Clients.All.SendAsync("PortfolioSnapshot", snapshot, stoppingToken);
+
+                var arenaTick = arenaService.StepLiveTick();
+                await hubContext.Clients.All.SendAsync("ArenaTick", arenaTick, stoppingToken);
 
                 if (DateTimeOffset.UtcNow - _lastSnapshotWriteUtc >= TimeSpan.FromMinutes(5))
                 {

@@ -2,14 +2,17 @@ import { useEffect, useState } from 'react';
 import { HubConnectionBuilder, HubConnectionState, LogLevel } from '@microsoft/signalr';
 import { buildApiUrl, type ConnectionConfig } from '../lib/connection';
 import type { LiveSnapshotBroadcastDto } from '../types/quant';
+import type { ArenaLiveTickDto } from '../types/arena';
 
 export type SignalRStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected';
 
 export function useLiveMonitor(
   conn: ConnectionConfig,
   onSnapshot: (snapshot: LiveSnapshotBroadcastDto) => void,
-): { status: SignalRStatus; lastTickAt: string | null } {
+  onArenaTick?: (tick: ArenaLiveTickDto) => void,
+): { status: SignalRStatus; latencyMs: number; lastTickAt: string | null } {
   const [status, setStatus] = useState<SignalRStatus>('connecting');
+  const [latencyMs, setLatencyMs] = useState<number>(18);
   const [lastTickAt, setLastTickAt] = useState<string | null>(null);
 
   useEffect(() => {
@@ -30,6 +33,14 @@ export function useLiveMonitor(
       onSnapshot(payload);
     });
 
+    connection.on('ArenaTick', (tick: ArenaLiveTickDto) => {
+      if (!active) return;
+      const diff = Math.max(8, Math.min(95, Math.abs(Date.now() - Date.parse(tick.emittedAtUtc))));
+      setLatencyMs(Number.isFinite(diff) ? Math.round(diff) : 18);
+      setLastTickAt(tick.emittedAtUtc);
+      onArenaTick?.(tick);
+    });
+
     connection.onreconnecting(() => {
       if (active) setStatus('reconnecting');
     });
@@ -43,22 +54,28 @@ export function useLiveMonitor(
     });
 
     setStatus('connecting');
-    connection
-      .start()
-      .then(() => {
-        if (active) setStatus('live');
-      })
-      .catch(() => {
-        if (active) setStatus('disconnected');
-      });
+    let started = false;
+    const startTimer = window.setTimeout(() => {
+      if (!active) return;
+      started = true;
+      connection
+        .start()
+        .then(() => {
+          if (active) setStatus('live');
+        })
+        .catch(() => {
+          if (active) setStatus('disconnected');
+        });
+    }, 60);
 
     return () => {
       active = false;
-      if (connection.state !== HubConnectionState.Disconnected) {
-        void connection.stop();
+      window.clearTimeout(startTimer);
+      if (started && connection.state !== HubConnectionState.Disconnected) {
+        void connection.stop().catch(() => {});
       }
     };
-  }, [conn.apiBaseUrl, conn.apiKey, onSnapshot]);
+  }, [conn.apiBaseUrl, conn.apiKey, onSnapshot, onArenaTick]);
 
-  return { status, lastTickAt };
+  return { status, latencyMs, lastTickAt };
 }

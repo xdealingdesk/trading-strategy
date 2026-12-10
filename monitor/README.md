@@ -1,9 +1,9 @@
-# QuantMonitor — Multi-Strategy MT5 Surveillance System
+# GMFX / QuantMonitor — GMGN-Style CFD Paper Trading & Multi-Strategy MT5 Surveillance System
 
-Decoupled full-stack quantitative strategy monitoring platform built for **10 → 100+ MT5 strategies**:
+Decoupled full-stack platform combining a **GMGN.ai-style high-velocity CFD Paper Trading Arena (GMFX)** with a **10 → 100+ MT5 Multi-Strategy Surveillance Cockpit**:
 
-- **Backend (`monitor/backend`)**: **C# `.NET 10 LTS`** (`net10.0`, x64) — ASP.NET Core Minimal API + SignalR WebSocket push + SQLite WAL snapshot persistence + **strictly read-only native MetaQuotes MT5 Manager API** adapter (`LiveMt5ManagerDataSource`) + realistic multi-strategy simulator (`DemoSimulationDataSource`).
-- **Frontend (`monitor/frontend`)**: **React 19 + TypeScript + Vite + Tailwind CSS v4** + **TradingView `lightweight-charts` v5** (K-line candlestick replay with MQ Buy/Sell/Close markers, P&L trade connectors, live SL/TP price lines) + **Apache `echarts`** (normalized multi-strategy equity curve overlay, underwater drawdown, pairwise daily-return correlation matrix). Designed for one-click deployment to **Netlify**.
+- **Backend (`monitor/backend`)**: **C# `.NET 10 LTS`** (`net10.0`, x64) — ASP.NET Core Minimal API + SignalR dual live streams (`PortfolioSnapshot` + `ArenaTick`) + SQLite WAL persistence + **strictly read-only native MetaQuotes MT5 Manager API** adapter (`LiveMt5ManagerDataSource`) + **ECN CFD Paper Trading & Copy-Trade Engine** (`PaperTradingArenaService` with Bid/Ask spread fills, leverage margin/50% Stop-Out, 10%–100% partial close, Zero-Overnight auto-flat shield, 3-column Trenches signal radar, Smart Money K-line avatar feed, verified Callouts, and up to 10 concurrent Copy-Trade tasks).
+- **Frontend (`monitor/frontend`)**: **React 19 + TypeScript + Vite + Tailwind CSS v4** styled in exact GMGN obsidian dark terminal tokens (`#0C0C0F` / `#111214` / `#86D99F` / `#F26682` / `#F2C366`) + **TradingView `lightweight-charts` v5** (K-line candlestick replay with overlaid circular Smart Money & Official EA avatars, live Entry/SL/TP lines) + **Apache `echarts`** (normalized multi-strategy equity curve overlay, underwater drawdown, pairwise daily-return correlation matrix) + HTML5 Canvas PNG PnL Share Card exporter. Designed for one-click deployment to **Netlify**.
 
 ---
 
