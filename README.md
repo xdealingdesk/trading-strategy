@@ -40,6 +40,10 @@ trading-strategy/
     │   ├── fetch_london_ea_daily_report.py        # AWS SSM daily PnL, return %, win rate & zero-swap auditor
     │   └── configure_london_accounts.py           # Remote SSM MT5 startup INI provisioning helper
     └── tests/test_tv_mt5_bridge.py                # Unit & WebSocket integration tests
+└── monitor/                                       # Decoupled Multi-Strategy Quant Surveillance System (10-100+ strategies)
+    ├── README.md                                  # Windows Service & Netlify deployment guide
+    ├── backend/                                   # C# .NET 10 LTS + Native MT5 Manager API (read-only) + SignalR + SQLite WAL
+    └── frontend/                                  # React 19 + TS + Vite + TradingView Lightweight Charts v5 + Apache ECharts (Netlify)
 ```
 
 ---

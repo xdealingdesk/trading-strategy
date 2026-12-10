@@ -1,0 +1,221 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Options;
+using QuantMonitor.Api.Configuration;
+using QuantMonitor.Api.DataSources;
+using QuantMonitor.Api.Hubs;
+using QuantMonitor.Api.Services;
+using QuantMonitor.Api.Storage;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// Support running natively as a Windows Service on AWS London Windows Server 2025
+builder.Host.UseWindowsService(opts => opts.ServiceName = "QuantMonitorApi");
+
+// Load optional gitignored local override file for production Manager credentials
+builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: true);
+
+builder.Services.Configure<MonitorOptions>(builder.Configuration.GetSection(MonitorOptions.SectionName));
+var monitorOptions = builder.Configuration.GetSection(MonitorOptions.SectionName).Get<MonitorOptions>() ?? new MonitorOptions();
+
+builder.Services.ConfigureHttpJsonOptions(o =>
+{
+    o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+});
+
+builder.Services.AddSignalR().AddJsonProtocol(o =>
+{
+    o.PayloadSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+});
+
+builder.Services.AddSingleton<SnapshotRepository>();
+
+// Bind strictly read-only DataSource based on Monitor:Mode ("Live" vs "Demo")
+if (string.Equals(monitorOptions.Mode, "Live", StringComparison.OrdinalIgnoreCase))
+{
+    builder.Services.AddSingleton<IMt5MonitorDataSource, LiveMt5ManagerDataSource>();
+}
+else
+{
+    builder.Services.AddSingleton<IMt5MonitorDataSource, DemoSimulationDataSource>();
+}
+
+builder.Services.AddHostedService<LiveBroadcastService>();
+
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("QuantMonitorCors", policy =>
+    {
+        var allowed = monitorOptions.Cors.AllowedOrigins ?? [];
+        var allowNetlify = monitorOptions.Cors.AllowNetlifyPreviewSubdomains;
+
+        policy.SetIsOriginAllowed(origin =>
+        {
+            if (string.IsNullOrWhiteSpace(origin)) return false;
+            if (allowed.Any(o => string.Equals(o.TrimEnd('/'), origin.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))
+                return true;
+
+            if (allowNetlify && Uri.TryCreate(origin, UriKind.Absolute, out var uri))
+            {
+                return uri.Scheme == Uri.UriSchemeHttps && uri.Host.EndsWith(".netlify.app", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
+        })
+        .AllowAnyHeader()
+        .AllowAnyMethod()
+        .AllowCredentials();
+    });
+});
+
+var app = builder.Build();
+
+app.UseCors("QuantMonitorCors");
+
+// Optional constant-time Bearer / X-API-Key guard for production deployments
+app.Use(async (context, next) =>
+{
+    var opts = context.RequestServices.GetRequiredService<IOptions<MonitorOptions>>().Value;
+    var path = context.Request.Path;
+
+    if (!opts.Auth.RequireApiKey
+        || string.IsNullOrWhiteSpace(opts.Auth.ApiKey)
+        || path.StartsWithSegments("/api/health", StringComparison.OrdinalIgnoreCase)
+        || HttpMethods.IsOptions(context.Request.Method))
+    {
+        await next();
+        return;
+    }
+
+    var provided = string.Empty;
+    if (context.Request.Headers.TryGetValue("Authorization", out var authHeader))
+    {
+        var raw = authHeader.ToString();
+        if (raw.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            provided = raw["Bearer ".Length..].Trim();
+        }
+    }
+
+    if (string.IsNullOrEmpty(provided) && context.Request.Headers.TryGetValue("X-API-Key", out var apiKeyHeader))
+    {
+        provided = apiKeyHeader.ToString().Trim();
+    }
+
+    // SignalR WebSockets pass token via ?access_token=...
+    if (string.IsNullOrEmpty(provided) && context.Request.Query.TryGetValue("access_token", out var qToken))
+    {
+        provided = qToken.ToString().Trim();
+    }
+
+    var expectedBytes = Encoding.UTF8.GetBytes(opts.Auth.ApiKey);
+    var providedBytes = Encoding.UTF8.GetBytes(provided);
+    var authorized = expectedBytes.Length == providedBytes.Length
+                     && CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
+
+    if (!authorized)
+    {
+        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        await context.Response.WriteAsJsonAsync(new { error = "Unauthorized. Provide a valid Bearer token or X-API-Key." });
+        return;
+    }
+
+    await next();
+});
+
+// ================= REST API ENDPOINTS =================
+
+app.MapGet("/api/health", async (IMt5MonitorDataSource ds, CancellationToken ct) =>
+    Results.Ok(await ds.GetHealthAsync(ct)));
+
+app.MapGet("/api/portfolio/overview", async (IMt5MonitorDataSource ds, CancellationToken ct) =>
+    Results.Ok(await ds.GetPortfolioOverviewAsync(ct)));
+
+app.MapGet("/api/strategies", async (
+    IMt5MonitorDataSource ds,
+    string? search,
+    string? tag,
+    string? symbol,
+    string? sortBy,
+    bool desc = true,
+    CancellationToken ct = default) =>
+{
+    var list = await ds.GetStrategiesAsync(ct);
+    IEnumerable<QuantMonitor.Api.Models.StrategySummaryDto> q = list;
+
+    if (!string.IsNullOrWhiteSpace(search))
+    {
+        q = q.Where(s =>
+            s.Name.Contains(search, StringComparison.OrdinalIgnoreCase)
+            || s.StrategyId.Contains(search, StringComparison.OrdinalIgnoreCase)
+            || s.PrimarySymbol.Contains(search, StringComparison.OrdinalIgnoreCase)
+            || s.MagicNumber.ToString().Contains(search, StringComparison.OrdinalIgnoreCase)
+            || s.AccountLogin.ToString().Contains(search, StringComparison.OrdinalIgnoreCase));
+    }
+
+    if (!string.IsNullOrWhiteSpace(tag) && !string.Equals(tag, "ALL", StringComparison.OrdinalIgnoreCase))
+    {
+        q = q.Where(s => string.Equals(s.Tag, tag, StringComparison.OrdinalIgnoreCase));
+    }
+
+    if (!string.IsNullOrWhiteSpace(symbol) && !string.Equals(symbol, "ALL", StringComparison.OrdinalIgnoreCase))
+    {
+        q = q.Where(s => string.Equals(s.PrimarySymbol, symbol, StringComparison.OrdinalIgnoreCase));
+    }
+
+    q = (sortBy ?? "returnPct").ToLowerInvariant() switch
+    {
+        "todaypnl" => desc ? q.OrderByDescending(s => s.TodayPnl) : q.OrderBy(s => s.TodayPnl),
+        "netprofit" => desc ? q.OrderByDescending(s => s.NetProfit) : q.OrderBy(s => s.NetProfit),
+        "winrate" => desc ? q.OrderByDescending(s => s.WinRatePct) : q.OrderBy(s => s.WinRatePct),
+        "profitfactor" => desc ? q.OrderByDescending(s => s.ProfitFactor) : q.OrderBy(s => s.ProfitFactor),
+        "sharpe" => desc ? q.OrderByDescending(s => s.SharpeRatio) : q.OrderBy(s => s.SharpeRatio),
+        "maxdd" => desc ? q.OrderByDescending(s => s.MaxDrawdownPct) : q.OrderBy(s => s.MaxDrawdownPct),
+        "trades" => desc ? q.OrderByDescending(s => s.TotalTrades) : q.OrderBy(s => s.TotalTrades),
+        "equity" => desc ? q.OrderByDescending(s => s.Equity) : q.OrderBy(s => s.Equity),
+        _ => desc ? q.OrderByDescending(s => s.ReturnPct) : q.OrderBy(s => s.ReturnPct)
+    };
+
+    return Results.Ok(q.ToList());
+});
+
+app.MapGet("/api/strategies/{id}", async (string id, IMt5MonitorDataSource ds, CancellationToken ct) =>
+{
+    var detail = await ds.GetStrategyDetailAsync(id, ct);
+    return detail is null ? Results.NotFound(new { error = $"Strategy '{id}' not found." }) : Results.Ok(detail);
+});
+
+app.MapGet("/api/strategies/{id}/deals", async (string id, int? limit, IMt5MonitorDataSource ds, CancellationToken ct) =>
+    Results.Ok(await ds.GetDealsAsync(id, limit ?? 500, ct)));
+
+app.MapGet("/api/strategies/{id}/trades", async (string id, int? limit, IMt5MonitorDataSource ds, CancellationToken ct) =>
+    Results.Ok(await ds.GetTradesAsync(id, limit ?? 500, ct)));
+
+app.MapGet("/api/strategies/{id}/candles", async (
+    string id,
+    string? symbol,
+    string? tf,
+    int? bars,
+    IMt5MonitorDataSource ds,
+    CancellationToken ct) =>
+{
+    var res = await ds.GetCandlesAsync(id, symbol, tf ?? "M30", bars ?? 320, ct);
+    return res is null ? Results.NotFound(new { error = $"Strategy '{id}' not found." }) : Results.Ok(res);
+});
+
+app.MapGet("/api/portfolio/compare", async (string? ids, IMt5MonitorDataSource ds, CancellationToken ct) =>
+{
+    var idList = string.IsNullOrWhiteSpace(ids)
+        ? Array.Empty<string>()
+        : ids.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    return Results.Ok(await ds.CompareStrategiesAsync(idList, ct));
+});
+
+// ================= SIGNALR REAL-TIME HUB =================
+app.MapHub<StrategyMonitorHub>("/hub/strategies");
+
+app.Run();
+
+public partial class Program;

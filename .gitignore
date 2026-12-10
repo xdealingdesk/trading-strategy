@@ -1,10 +1,18 @@
 # Secrets & Local Overrides
 .env
+.env.local
+.env.*.local
 *.pem
 *.ppk
 *.key
 bridge_config.json
 startup_*.ini
+appsettings.Local.json
+appsettings.*.Local.json
+
+# Proprietary MetaQuotes SDK Binaries (never commit)
+monitor/backend/libs/mt5/*.dll
+monitor/backend/libs/mt5/*.lib
 
 # Build / Compiled / Runtime Artifacts
 __pycache__/
@@ -14,6 +22,22 @@ __pycache__/
 data/
 logs/
 *.db
+*.db-shm
+*.db-wal
 *.sqlite3
 *.ex5
 *.log
+
+# .NET Build Outputs
+bin/
+obj/
+publish/
+.vs/
+*.user
+
+# Frontend / Node / Netlify
+node_modules/
+dist/
+.netlify/
+.vite/
+*.tsbuildinfo
