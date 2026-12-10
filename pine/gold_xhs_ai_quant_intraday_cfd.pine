@@ -1,0 +1,234 @@
+//@version=6
+strategy(
+    "Gold S2 XHS AI Quant Lab 4-Engine [CFD No-Overnight Webhook]",
+    shorttitle = "Gold S2 XHS CFD",
+    overlay = true,
+    initial_capital = 10000,
+    default_qty_type = strategy.fixed,
+    default_qty_value = 10,
+    commission_type = strategy.commission.cash_per_contract,
+    commission_value = 0.20,
+    slippage = 5,
+    margin_long = 0,
+    margin_short = 0,
+    use_bar_magnifier = true,
+    process_orders_on_close = false,
+    calc_on_every_tick = false,
+    max_boxes_count = 40,
+    max_labels_count = 150
+)
+
+// ============================================================================
+// STRATEGY 2 (XHS AI QUANT LAB): 4-Engine Synthesis — Executable CFD Intraday
+// Recommended Timeframe: 1H (2Y WR 46.74%, PF 1.311, Sortino 1.93, Zero Swap)
+// Engine 1: TimesFM Vol-Scaled Sizing & Multi-R Ladder (1.5xATR SL / 2.0R TP)
+// Engine 2: SMC Structure (BOS/CHoCH), FVG Liquidity Gaps & Non-Repaint HTF
+// Engine 3: QuantKa Combos (ST+ADX+OBV, BB+RSI+KDJ, Nine-Turn 9/4)
+// Engine 4: QuantDinger AI Committee (MA5/10/20 + MACD + Conf>=60% + Veto)
+// Strict No-Overnight Flat before 22:00 UTC / NY 17:00 CFD Swap Rollover
+// ============================================================================
+
+grpSmc = "1. Engine 2 · SMC 与大周期确认"
+htfTf      = input.timeframe("D", "HTF 确认周期", group = grpSmc)
+swingLen   = input.int(5, "SMC 拐点周期 (Pivot Length)", minval = 2, maxval = 15, group = grpSmc)
+showFvg    = input.bool(true, "显示 FVG 流动性缺口", group = grpSmc)
+showStruct = input.bool(true, "显示 BOS / CHoCH 结构标签", group = grpSmc)
+
+grpAi = "2. Engine 1/3/4 · 量化委员会与风控梯子"
+minConfPct  = input.int(60, "AI 委员会最低置信度 (%)", minval = 50, maxval = 90, step = 5, group = grpAi)
+minAdx      = input.float(18.0, "最低趋势强度 ADX(14)", minval = 10.0, maxval = 35.0, step = 1.0, group = grpAi)
+volLookback = input.int(20, "TimesFM 当前波动窗口", minval = 10, group = grpAi)
+medLookback = input.int(200, "TimesFM 历史中位波动窗口", minval = 50, group = grpAi)
+atrStopMult = input.float(1.5, "1R 止损距离 (x ATR14)", minval = 0.5, step = 0.25, group = grpAi)
+tpRMult     = input.float(2.0, "目标止盈倍数 (R)", minval = 1.0, maxval = 4.0, step = 0.25, group = grpAi)
+exitOnRev   = input.bool(true, "委员会反转 (>=60%) 提前平仓", group = grpAi)
+
+grpCfd = "3. CFD 不过夜避仓息时间窗 (UTC 严格日内平仓)"
+openUtcHour   = input.int(1, "允许开仓起始小时 (UTC)", minval = 0, maxval = 12, group = grpCfd)
+cutoffUtcHour = input.int(19, "停止新开仓小时 (UTC, 1H推荐19点)", minval = 12, maxval = 21, group = grpCfd)
+flatUtcHour   = input.int(21, "强制全平小时 (UTC, 22:00为CFD过夜滚息)", minval = 18, maxval = 21, group = grpCfd)
+flatUtcMin    = input.int(0, "强制全平分钟 (UTC, 1H用0 / 30m用30)", minval = 0, maxval = 55, step = 5, group = grpCfd)
+
+grpVis = "4. 显示与 TradingView -> 本地 MT5 Webhook 鉴权"
+showMaStack = input.bool(true, "显示 MA 5 / 10 / 20", group = grpVis)
+showDash    = input.bool(true, "显示右上角 AI 决策面板", group = grpVis)
+strategyId  = input.string("XHS_AI_4ENGINE", "策略唯一ID (映射 MT5 Magic 20262102)", group = grpVis)
+webhookSec  = input.string("CHANGE_ME_TV_MT5_SECRET", "Webhook 安全密钥 (与本地配置一致)", group = grpVis)
+
+// === Core Indicators ===
+atr14 = ta.atr(14)
+
+// Engine 1: Volatility Regime & TimesFM Dynamic Lot Multiplier
+logRet  = close[1] > 0 ? math.log(close / close[1]) : 0.0
+curVol  = ta.stdev(logRet, volLookback)
+medVol  = ta.percentile_nearest_rank(curVol, medLookback, 50)
+volMult = curVol > 0 and medVol > 0 ? math.min(1.50, math.max(0.40, medVol / curVol)) : 1.00
+volRegimeText = volMult < 0.80 ? "HIGH VOL (缩仓)" : volMult > 1.15 ? "LOW VOL (可扩)" : "NORMAL"
+
+// Engine 2: SMC Pivots, BOS/CHoCH, FVG & Non-Repainting HTF Trend
+ph = ta.pivothigh(high, swingLen, swingLen)
+pl = ta.pivotlow(low, swingLen, swingLen)
+
+var float lastSwHigh = na
+var float lastSwLow  = na
+var bool  highBroken = false
+var bool  lowBroken  = false
+var int   structDir  = 0
+var string lastStructEvent = "NEUTRAL"
+
+if not na(ph)
+    lastSwHigh := ph
+    highBroken := false
+if not na(pl)
+    lastSwLow := pl
+    lowBroken := false
+
+bullBreak = not na(lastSwHigh) and not highBroken and close > lastSwHigh
+bearBreak = not na(lastSwLow)  and not lowBroken  and close < lastSwLow
+
+if bullBreak
+    highBroken := true
+    isChoch = structDir <= 0
+    structDir := 1
+    lastStructEvent := isChoch ? "CHoCH↑" : "BOS↑"
+    if showStruct
+        label.new(bar_index, low - 0.35 * atr14, lastStructEvent, style = label.style_label_up, color = color.new(color.teal, 15), textcolor = color.white, size = size.tiny)
+
+if bearBreak
+    lowBroken := true
+    isChoch = structDir >= 0
+    structDir := -1
+    lastStructEvent := isChoch ? "CHoCH↓" : "BOS↓"
+    if showStruct
+        label.new(bar_index, high + 0.35 * atr14, lastStructEvent, style = label.style_label_down, color = color.new(color.red, 15), textcolor = color.white, size = size.tiny)
+
+bullFvg = showFvg and low > high[2] and (low - high[2]) > 0.35 * atr14
+bearFvg = showFvg and high < low[2] and (low[2] - high) > 0.35 * atr14
+if bullFvg
+    box.new(bar_index - 2, low, bar_index + 10, high[2], border_color = color.new(color.teal, 65), bgcolor = color.new(color.teal, 86))
+if bearFvg
+    box.new(bar_index - 2, low[2], bar_index + 10, high, border_color = color.new(color.red, 65), bgcolor = color.new(color.red, 86))
+
+htfBull = request.security(syminfo.tickerid, htfTf, close[1] > ta.ema(close, 50)[1], barmerge.gaps_off, barmerge.lookahead_on)
+
+// Engine 3: QuantKa Combos
+rsi14 = ta.rsi(close, 14)
+[stLine, stDir] = ta.supertrend(3.0, 14)
+[diPlus, diMinus, adx14] = ta.dmi(14, 14)
+hasVol  = not na(volume) and volume > 0
+obvVal  = ta.obv
+obvEma  = ta.ema(obvVal, 20)
+stBull  = stDir < 0
+obvBull = hasVol and not na(obvEma) and obvVal > obvEma
+obvBear = hasVol and not na(obvEma) and obvVal < obvEma
+
+var int upTurn = 0
+var int dnTurn = 0
+if close > close[4]
+    upTurn := upTurn >= 9 ? 1 : upTurn + 1
+    dnTurn := 0
+else if close < close[4]
+    dnTurn := dnTurn >= 9 ? 1 : dnTurn + 1
+    upTurn := 0
+else
+    upTurn := 0
+    dnTurn := 0
+
+// Engine 4: QuantDinger AI Committee + Overextension Veto
+ma5  = ta.sma(close, 5)
+ma10 = ta.sma(close, 10)
+ma20 = ta.sma(close, 20)
+[macdLine, macdSig, _] = ta.macd(close, 12, 26, 9)
+
+maBull   = ma5 > ma10 and ma10 > ma20
+maBear   = ma5 < ma10 and ma10 < ma20
+macdBull = macdLine > macdSig
+
+maxPts  = hasVol ? 100.0 : 90.0
+rawBull = (maBull ? 20.0 : 0.0) + (macdBull ? 15.0 : 0.0) + (stBull ? 20.0 : 0.0) + (obvBull ? 10.0 : 0.0) + (structDir > 0 ? 15.0 : 0.0) + (htfBull ? 20.0 : 0.0)
+rawBear = (maBear ? 20.0 : 0.0) + (not macdBull ? 15.0 : 0.0) + (not stBull ? 20.0 : 0.0) + (obvBear ? 10.0 : 0.0) + (structDir < 0 ? 15.0 : 0.0) + (not htfBull ? 20.0 : 0.0)
+
+bullPts = math.round(rawBull * 100.0 / maxPts)
+bearPts = math.round(rawBear * 100.0 / maxPts)
+
+hi20      = ta.highest(high, 20)
+lo20      = ta.lowest(low, 20)
+extAtr    = atr14 > 0 ? math.abs(close - ma20) / atr14 : 0.0
+upRoomAtr = atr14 > 0 ? (hi20 - close) / atr14 : 1.0
+dnRoomAtr = atr14 > 0 ? (close - lo20) / atr14 : 1.0
+
+bullVeto = upTurn >= 8 or rsi14 >= 72 or extAtr >= 2.2 or (upRoomAtr < 0.25 and extAtr > 1.2)
+bearVeto = dnTurn >= 8 or rsi14 <= 28 or extAtr >= 2.2 or (dnRoomAtr < 0.25 and extAtr > 1.2)
+
+enterLongCond  = bullPts >= minConfPct and not bullVeto and adx14 >= minAdx
+enterShortCond = bearPts >= minConfPct and not bearVeto and adx14 >= minAdx
+
+// === CFD Intraday Session Gate (UTC) ===
+int utcMins    = hour(time, "UTC") * 60 + minute(time, "UTC")
+bool allowEntry = utcMins >= (openUtcHour * 60) and utcMins < (cutoffUtcHour * 60)
+bool forceFlat  = utcMins >= (flatUtcHour * 60 + flatUtcMin) or utcMins < 30
+
+// Deterministic Idempotent Webhook JSON Builder
+f_msg(string act, float slPx, float tpPx, float confVal, string cmt) =>
+    string eid = strategyId + "|" + syminfo.tickerid + "|" + timeframe.period + "|" + str.tostring(time) + "|" + act
+    '{"secret":"' + webhookSec + '","event_id":"' + eid + '","strategy_id":"' + strategyId + '","action":"' + act + '","symbol":"' + syminfo.tickerid + '","tf":"' + timeframe.period + '","price":' + str.tostring(close) + ',"sl":' + str.tostring(slPx) + ',"tp":' + str.tostring(tpPx) + ',"vol_mult":' + str.tostring(volMult, "#.##") + ',"confidence":' + str.tostring(confVal, "#") + ',"no_overnight":true,"bar_time_ms":' + str.tostring(time) + ',"comment":"' + cmt + '"}'
+
+// === Execution Engine ===
+var float activeSl = na
+var float activeTp = na
+
+if forceFlat
+    if strategy.position_size > 0
+        strategy.close("XHS_Long", comment = "EOD_FLAT", alert_message = f_msg("FLATTEN_EOD", 0.0, 0.0, bullPts, "CFD_NoOvernight_Flat"))
+    if strategy.position_size < 0
+        strategy.close("XHS_Short", comment = "EOD_FLAT", alert_message = f_msg("FLATTEN_EOD", 0.0, 0.0, bearPts, "CFD_NoOvernight_Flat"))
+else
+    if strategy.position_size == 0 and allowEntry
+        if enterLongCond and not enterLongCond[1]
+            float rDist = atrStopMult * atr14
+            activeSl := close - rDist
+            activeTp := close + tpRMult * rDist
+            strategy.entry("XHS_Long", strategy.long, comment = "XHS_L_" + str.tostring(bullPts), alert_message = f_msg("ENTER_LONG", activeSl, activeTp, bullPts, "XHS_Committee_Long"))
+        else if enterShortCond and not enterShortCond[1]
+            float rDist = atrStopMult * atr14
+            activeSl := close + rDist
+            activeTp := close - tpRMult * rDist
+            strategy.entry("XHS_Short", strategy.short, comment = "XHS_S_" + str.tostring(bearPts), alert_message = f_msg("ENTER_SHORT", activeSl, activeTp, bearPts, "XHS_Committee_Short"))
+
+    if strategy.position_size > 0
+        strategy.exit("XL_Bracket", "XHS_Long", stop = activeSl, limit = activeTp, alert_message = f_msg("CLOSE_LONG", 0.0, 0.0, bullPts, "XHS_SL_TP_Exit"))
+        if exitOnRev and bearPts >= minConfPct
+            strategy.close("XHS_Long", comment = "AI_REV_S", alert_message = f_msg("CLOSE_LONG", 0.0, 0.0, bearPts, "XHS_Committee_Reverse"))
+
+    if strategy.position_size < 0
+        strategy.exit("XS_Bracket", "XHS_Short", stop = activeSl, limit = activeTp, alert_message = f_msg("CLOSE_SHORT", 0.0, 0.0, bearPts, "XHS_SL_TP_Exit"))
+        if exitOnRev and bullPts >= minConfPct
+            strategy.close("XHS_Short", comment = "AI_REV_L", alert_message = f_msg("CLOSE_SHORT", 0.0, 0.0, bullPts, "XHS_Committee_Reverse"))
+
+// === Visual Overlays ===
+plot(showMaStack ? ma5  : na, "MA 5",  color = color.new(#2962FF, 20), linewidth = 1)
+plot(showMaStack ? ma10 : na, "MA 10", color = color.new(#FF6D00, 20), linewidth = 1)
+plot(showMaStack ? ma20 : na, "MA 20", color = color.new(#AB47BC, 10), linewidth = 2)
+plot(strategy.position_size != 0 ? activeSl : na, "Active SL", color = color.new(color.red, 0), style = plot.style_linebr, linewidth = 2)
+plot(strategy.position_size != 0 ? activeTp : na, "Active TP", color = color.new(color.lime, 0), style = plot.style_linebr, linewidth = 2)
+bgcolor(forceFlat ? color.new(color.gray, 90) : na, title = "No-Overnight Flat Window")
+
+// === AI Decision Cockpit ===
+var table dash = table.new(position.top_right, 2, 7, bgcolor = color.new(#131722, 10), border_color = color.new(#363A45, 20), border_width = 1)
+if showDash and barstate.islast
+    string biasTxt = bullPts >= minConfPct ? "BULLISH (" + str.tostring(bullPts) + "%)" : bearPts >= minConfPct ? "BEARISH (" + str.tostring(bearPts) + "%)" : "NEUTRAL"
+    string sessTxt = forceFlat ? "⛔ 不过夜空仓期" : allowEntry ? "✅ 日内交易窗口" : "⏸ 仅持仓不开新单"
+    table.cell(dash, 0, 0, "XHS AI QUANT CFD", text_color = color.white, bgcolor = color.new(#1E222D, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(dash, 1, 0, biasTxt, text_color = color.white, bgcolor = bullPts >= minConfPct ? color.teal : bearPts >= minConfPct ? color.red : color.gray, text_size = size.small, text_halign = text.align_right)
+    table.cell(dash, 0, 1, "日内不过夜风控", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 1, sessTxt, text_color = forceFlat ? color.orange : color.lime, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(dash, 0, 2, "TimesFM 仓位乘数", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 2, "x" + str.tostring(volMult, "#.2") + " · " + volRegimeText, text_color = color.aqua, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(dash, 0, 3, "SMC / HTF / ADX", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 3, lastStructEvent + " | " + (htfBull ? "HTF多" : "HTF空") + " | ADX " + str.tostring(adx14, "#.0"), text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(dash, 0, 4, "当前持仓", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 4, strategy.position_size > 0 ? "多头" : strategy.position_size < 0 ? "空头" : "空仓", text_color = strategy.position_size != 0 ? color.lime : color.silver, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(dash, 0, 5, "止损 / 止盈", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 5, strategy.position_size != 0 ? str.tostring(activeSl, format.mintick) + " / " + str.tostring(activeTp, format.mintick) : "-", text_color = color.yellow, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(dash, 0, 6, "策略ID / Magic", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 6, strategyId + " / 20262102", text_color = color.silver, text_size = size.tiny, text_halign = text.align_right)

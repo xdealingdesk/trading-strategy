@@ -1,0 +1,19 @@
+# Secrets & Local Overrides
+.env
+*.pem
+*.ppk
+*.key
+bridge_config.json
+startup_*.ini
+
+# Build / Compiled / Runtime Artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+data/
+logs/
+*.db
+*.sqlite3
+*.ex5
+*.log

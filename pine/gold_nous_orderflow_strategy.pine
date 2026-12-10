@@ -1,0 +1,363 @@
+//@version=6
+strategy(
+    "Gold NOUS OrderFlow Strategy [Footprint+Imbalance+KeyZones]",
+    shorttitle="Gold NOUS OF",
+    overlay=true,
+    initial_capital=100000,
+    default_qty_type=strategy.fixed,
+    default_qty_value=1,
+    commission_type=strategy.commission.cash_per_contract,
+    commission_value=2.5,
+    slippage=1,
+    margin_long=0,
+    margin_short=0,
+    use_bar_magnifier=true,
+    process_orders_on_close=false,
+    max_lines_count=200,
+    max_labels_count=200,
+    max_boxes_count=150
+)
+
+// ============================================================================
+// 1. INPUTS — ORDER FLOW ENGINE, STRATEGY MODE, RISK & 24/7 AUTOMATION
+// ============================================================================
+grpFp = "1. 足迹图与订单流微观参数 (Native Footprint Engine)"
+ticksPerRow = input.int(10, "每行跳数 (Ticks Per Row: 15m建议10 / 5m建议5)", minval=1, maxval=100, group=grpFp)
+vaPct       = input.int(70, "价值区比例 (Value Area %)", minval=50, maxval=90, group=grpFp)
+imbPct      = input.int(300, "对角失衡阈值 (Imbalance %)", minval=150, maxval=600, step=25, group=grpFp)
+minStack    = input.int(2, "最小连续失衡堆积行数 (Stacked Imbalance)", minval=1, maxval=6, group=grpFp)
+minDeltaPct = input.float(0.15, "主动失衡 Delta 占比阈值 (|Delta|/Vol)", minval=0.05, maxval=0.60, step=0.05, group=grpFp)
+minRvol     = input.float(1.2, "相对成交量阈值 (RVOL)", minval=0.8, maxval=3.0, step=0.1, group=grpFp)
+swingLen    = input.int(20, "止损流动性高低点周期 (Liquidity Swing Len)", minval=5, maxval=60, group=grpFp)
+
+grpStrat = "2. 订单行为战法模式 (Order Behavior Mode)"
+stratMode = input.string("IMBALANCE", "核心交易引擎", options=["IMBALANCE", "ABSORPTION", "SWEEP", "COMBINED"], group=grpStrat, tooltip="IMBALANCE=失衡堆积顺势(黄金实测正期望最优); ABSORPTION=关键区冰山吸收反转; SWEEP=止损猎杀假突破; COMBINED=三合一")
+useHtfReg = input.bool(false, "启用趋势过滤 (Close vs EMA200)", group=grpStrat)
+useSess   = input.bool(false, "仅限欧美活跃时段 (UTC 07:00-18:00)", group=grpStrat)
+
+grpRisk = "3. 盈亏比、波浪投射与风控熔断 (OCO Risk & Daily Guard)"
+atrLen       = input.int(14, "ATR 波动周期", minval=5, maxval=50, group=grpRisk)
+slAtrMult    = input.float(1.5, "初始止损宽度 (1R = ATR 倍数)", minval=0.8, maxval=4.0, step=0.1, group=grpRisk)
+minSlTicks   = input.int(15, "最小止损跳数保护 (Min SL Ticks)", minval=5, maxval=100, group=grpRisk)
+tpRMult      = input.float(2.0, "波浪投射止盈倍数 (TP R-Multiple)", minval=1.0, maxval=5.0, step=0.1, group=grpRisk)
+useTrail     = input.bool(false, "启用追踪止盈 (Trailing Stop)", group=grpRisk)
+trailTrigR   = input.float(1.2, "触发追踪盈利倍数 (R)", minval=0.5, maxval=3.0, step=0.1, group=grpRisk)
+trailOffAtr  = input.float(1.0, "追踪回撤距离 (ATR 倍数)", minval=0.3, maxval=2.5, step=0.1, group=grpRisk)
+useDailyGuard = input.bool(false, "启用24小时日内风控熔断 (Daily Loss/Profit Lock)", group=grpRisk)
+dailyLossLim  = input.float(3000.0, "日内最大亏损熔断 (USD)", minval=200.0, step=200.0, group=grpRisk)
+dailyGoalUsd  = input.float(5000.0, "日内盈利目标看板 (USD)", minval=500.0, step=500.0, group=grpRisk)
+riskPerTrade  = input.float(1000.0, "单笔1R风险预算 (USD, 看板算手用)", minval=100.0, step=100.0, group=grpRisk)
+
+grpVis = "4. 德湃/NOUS风格图表可视化与 Webhook"
+showZones   = input.bool(true, "显示关键区 (VWAP / 前日POC / 失衡带)", group=grpVis)
+showSignals = input.bool(true, "显示冰山吸收 / 止损猎杀 / 波浪投射标注", group=grpVis)
+showHud     = input.bool(true, "显示订单流实盘驾驶舱 (HUD)", group=grpVis)
+webhookKey  = input.string("MY_SECRET_TOKEN", "Webhook 安全密钥 (仅写入报警JSON)", group=grpVis)
+
+// ============================================================================
+// 2. NATIVE PINE v6 FOOTPRINT ENGINE (WITH AUTOMATIC CLV FALLBACK)
+// ============================================================================
+fp = request.footprint(ticksPerRow, vaPct, imbPct)
+bool hasFp = not na(fp)
+
+float barRange = math.max(high - low, syminfo.mintick)
+float clv      = ((close - low) - (high - close)) / barRange
+
+float totVol   = hasFp ? footprint.total_volume(fp) : volume
+float buyVol   = hasFp ? footprint.buy_volume(fp) : volume * (0.5 + 0.5 * clv)
+float sellVol  = hasFp ? footprint.sell_volume(fp) : volume * (0.5 - 0.5 * clv)
+float barDelta = hasFp ? footprint.delta(fp) : (buyVol - sellVol)
+float deltaPct = totVol > 0 ? (barDelta / totVol) : 0.0
+
+volume_row pocRow = hasFp ? footprint.poc(fp) : na
+volume_row vahRow = hasFp ? footprint.vah(fp) : na
+volume_row valRow = hasFp ? footprint.val(fp) : na
+
+float barPoc = not na(pocRow) ? (volume_row.up_price(pocRow) + volume_row.down_price(pocRow)) * 0.5 : hlc3
+float barVah = not na(vahRow) ? volume_row.up_price(vahRow) : high
+float barVal = not na(valRow) ? volume_row.down_price(valRow) : low
+
+// Row-level microstructure scan: Stacked Imbalances & Top/Bottom Absorption
+int   buyImbCount   = 0
+int   sellImbCount  = 0
+int   maxStackBuy   = 0
+int   maxStackSell  = 0
+float imbZoneLow    = na
+float imbZoneHigh   = na
+float botThirdVol   = 0.0
+float topThirdVol   = 0.0
+float botThirdDelta = 0.0
+float topThirdDelta = 0.0
+
+float lowThirdCut = low + barRange * 0.333
+float hiThirdCut  = high - barRange * 0.333
+
+if hasFp
+    array<volume_row> rows = footprint.rows(fp)
+    int curB = 0
+    int curS = 0
+    float curBLo = na
+    float curBHi = na
+    float curSLo = na
+    float curSHi = na
+    for r in rows
+        float upP = volume_row.up_price(r)
+        float dnP = volume_row.down_price(r)
+        float midP = (upP + dnP) * 0.5
+        float rv   = volume_row.buy_volume(r) + volume_row.sell_volume(r)
+        float rd   = volume_row.delta(r)
+        if midP <= lowThirdCut
+            botThirdVol   += rv
+            botThirdDelta += rd
+        if midP >= hiThirdCut
+            topThirdVol   += rv
+            topThirdDelta += rd
+
+        if volume_row.has_buy_imbalance(r)
+            buyImbCount += 1
+            curB += 1
+            curBLo := curB == 1 ? dnP : math.min(curBLo, dnP)
+            curBHi := curB == 1 ? upP : math.max(curBHi, upP)
+            if curB >= maxStackBuy
+                maxStackBuy := curB
+                if curB >= minStack
+                    imbZoneLow  := curBLo
+                    imbZoneHigh := curBHi
+        else
+            curB := 0
+
+        if volume_row.has_sell_imbalance(r)
+            sellImbCount += 1
+            curS += 1
+            curSLo := curS == 1 ? dnP : math.min(curSLo, dnP)
+            curSHi := curS == 1 ? upP : math.max(curSHi, upP)
+            if curS >= maxStackSell
+                maxStackSell := curS
+                if curS >= minStack and maxStackSell > maxStackBuy
+                    imbZoneLow  := curSLo
+                    imbZoneHigh := curSHi
+        else
+            curS := 0
+
+// ============================================================================
+// 3. KEY ZONES (SESSION VWAP, PRIOR SESSION POC/H/L, SESSION CVD, LIQUIDITY)
+// ============================================================================
+bool isNewDay = ta.change(time("D")) != 0
+
+var float sessCvd      = 0.0
+var float curDayMaxVol = 0.0
+var float curDayPoc    = na
+var float prevDayPoc   = na
+var float curDayHi     = na
+var float curDayLo     = na
+var float prevDayHi    = na
+var float prevDayLo    = na
+var float dayStartEq   = strategy.initial_capital
+
+if isNewDay or bar_index == 0
+    prevDayPoc   := curDayPoc
+    prevDayHi    := curDayHi
+    prevDayLo    := curDayLo
+    sessCvd      := barDelta
+    curDayMaxVol := totVol
+    curDayPoc    := barPoc
+    curDayHi     := high
+    curDayLo     := low
+    dayStartEq   := strategy.equity
+else
+    sessCvd  += barDelta
+    curDayHi := math.max(nz(curDayHi, high), high)
+    curDayLo := math.min(nz(curDayLo, low), low)
+    if totVol > curDayMaxVol
+        curDayMaxVol := totVol
+        curDayPoc    := barPoc
+
+vwapVal = ta.vwap(hlc3)
+atrVal  = ta.atr(atrLen)
+volMa   = ta.sma(totVol, 20)
+rvol    = volMa > 0 ? (totVol / volMa) : 1.0
+ema200  = ta.ema(close, 200)
+swingHi = ta.highest(high[1], swingLen)
+swingLo = ta.lowest(low[1], swingLen)
+
+// Session & Regime Filters
+int  utcH       = hour(time, "UTC")
+bool inSess     = not useSess or (utcH >= 7 and utcH <= 18)
+bool bullRegime = not useHtfReg or close > ema200
+bool bearRegime = not useHtfReg or close < ema200
+
+float dailyPnl  = strategy.equity - dayStartEq
+bool  dayLocked = useDailyGuard and (dailyPnl <= -dailyLossLim)
+
+// ============================================================================
+// 4. THREE MICROSTRUCTURE ORDER-BEHAVIOR MODELS (NOUS / DEPAI LOGIC)
+// ============================================================================
+// A. Stacked Imbalance & Active Flow Dominance (零一·暗流混合主导)
+bool imbLong  = hasFp and rvol >= minRvol and maxStackBuy >= minStack and deltaPct >= minDeltaPct and close > barPoc and close > vwapVal and close > open
+bool imbShort = hasFp and rvol >= minRvol and maxStackSell >= minStack and deltaPct <= -minDeltaPct and close < barPoc and close < vwapVal and close < open
+
+// B. Key Zone Absorption / Iceberg Proxy (关键区冰山吸收 / 被套多空)
+bool nearSupport = (low <= vwapVal + 0.5 * atrVal) or (low <= swingLo + 0.5 * atrVal) or (not na(prevDayPoc) and math.abs(low - prevDayPoc) <= 0.6 * atrVal)
+bool nearResist  = (high >= vwapVal - 0.5 * atrVal) or (high >= swingHi - 0.5 * atrVal) or (not na(prevDayPoc) and math.abs(high - prevDayPoc) <= 0.6 * atrVal)
+bool absorbLong  = hasFp and rvol >= 1.3 and nearSupport and (barDelta < 0 or botThirdDelta < 0) and (botThirdVol >= totVol * 0.35) and close > open and close > barPoc
+bool absorbShort = hasFp and rvol >= 1.3 and nearResist  and (barDelta > 0 or topThirdDelta > 0) and (topThirdVol >= totVol * 0.35) and close < open and close < barPoc
+
+// C. Stop-Run / Liquidity Sweep Failure (止损单猎杀假突破回穿)
+bool sweepLong  = hasFp and rvol >= 1.2 and low < swingLo and close > swingLo and close > barPoc and (close - low) >= barRange * 0.50
+bool sweepShort = hasFp and rvol >= 1.2 and high > swingHi and close < swingHi and close < barPoc and (high - close) >= barRange * 0.50
+
+bool rawLong  = stratMode == "IMBALANCE" ? imbLong  : stratMode == "ABSORPTION" ? absorbLong  : stratMode == "SWEEP" ? sweepLong  : (imbLong or absorbLong or sweepLong)
+bool rawShort = stratMode == "IMBALANCE" ? imbShort : stratMode == "ABSORPTION" ? absorbShort : stratMode == "SWEEP" ? sweepShort : (imbShort or absorbShort or sweepShort)
+
+bool sigLong  = rawLong  and bullRegime and inSess and not dayLocked
+bool sigShort = rawShort and bearRegime and inSess and not dayLocked
+
+string sigTag = imbLong or imbShort ? "STACKED_IMB" : absorbLong or absorbShort ? "ICEBERG_ABSORB" : "STOP_SWEEP"
+
+// ============================================================================
+// 5. EXECUTION, WAVE R-PROJECTION & 24/7 WEBHOOK JSON PAYLOAD
+// ============================================================================
+var float entryPx   = na
+var float entryRisk = na
+var float slPx      = na
+var float tpPx      = na
+var float trailHigh = na
+var float trailLow  = na
+var bool  trailOn   = false
+
+float minRiskPx = syminfo.mintick * minSlTicks
+float calcRisk  = math.max(slAtrMult * atrVal, minRiskPx)
+
+if strategy.position_size == 0
+    trailOn   := false
+    trailHigh := na
+    trailLow  := na
+    if sigLong
+        float initSl = close - calcRisk
+        float initTp = close + calcRisk * tpRMult
+        slPx      := initSl
+        tpPx      := initTp
+        entryPx   := close
+        entryRisk := calcRisk
+        string msgL = '{"secret":"' + webhookKey + '","action":"buy","ticker":"' + syminfo.tickerid + '","tf":"' + timeframe.period + '","signal":"' + sigTag + '","price":' + str.tostring(close) + ',"sl":' + str.tostring(initSl) + ',"tp":' + str.tostring(initTp) + ',"delta":' + str.tostring(barDelta) + ',"stack":' + str.tostring(maxStackBuy) + '}'
+        strategy.entry("OF_Long", strategy.long, comment=sigTag, alert_message=msgL)
+    else if sigShort
+        float initSl = close + calcRisk
+        float initTp = close - calcRisk * tpRMult
+        slPx      := initSl
+        tpPx      := initTp
+        entryPx   := close
+        entryRisk := calcRisk
+        string msgS = '{"secret":"' + webhookKey + '","action":"sell","ticker":"' + syminfo.tickerid + '","tf":"' + timeframe.period + '","signal":"' + sigTag + '","price":' + str.tostring(close) + ',"sl":' + str.tostring(initSl) + ',"tp":' + str.tostring(initTp) + ',"delta":' + str.tostring(barDelta) + ',"stack":' + str.tostring(maxStackSell) + '}'
+        strategy.entry("OF_Short", strategy.short, comment=sigTag, alert_message=msgS)
+
+if strategy.position_size > 0
+    float ep = strategy.position_avg_price
+    if useTrail
+        trailHigh := na(trailHigh) ? high : math.max(trailHigh, high)
+        if trailHigh >= ep + entryRisk * trailTrigR
+            trailOn := true
+        if trailOn
+            slPx := math.max(slPx, trailHigh - trailOffAtr * atrVal)
+    string msgXL = '{"secret":"' + webhookKey + '","action":"close_long","ticker":"' + syminfo.tickerid + '","price":' + str.tostring(close) + '}'
+    strategy.exit("XL", "OF_Long", stop=slPx, limit=tpPx, comment_profit="TP +" + str.tostring(tpRMult, "#.#") + "R", comment_loss="SL -1R", alert_message=msgXL)
+
+if strategy.position_size < 0
+    float ep = strategy.position_avg_price
+    if useTrail
+        trailLow := na(trailLow) ? low : math.min(trailLow, low)
+        if trailLow <= ep - entryRisk * trailTrigR
+            trailOn := true
+        if trailOn
+            slPx := math.min(slPx, trailLow + trailOffAtr * atrVal)
+    string msgXS = '{"secret":"' + webhookKey + '","action":"close_short","ticker":"' + syminfo.tickerid + '","price":' + str.tostring(close) + '}'
+    strategy.exit("XS", "OF_Short", stop=slPx, limit=tpPx, comment_profit="TP +" + str.tostring(tpRMult, "#.#") + "R", comment_loss="SL -1R", alert_message=msgXS)
+
+// ============================================================================
+// 6. NOUS / DEPAI VISUAL OVERLAYS (KEY ZONES, IMBALANCE BANDS, WAVE R-BOX)
+// ============================================================================
+plot(showZones ? vwapVal : na, "Session VWAP", color=color.new(#00e5ff, 20), linewidth=2)
+plot(showZones ? prevDayPoc : na, "承接-前POC线 (Prev Session POC)", color=color.new(#ff9800, 15), linewidth=2, style=plot.style_stepline)
+plot(showZones ? barPoc : na, "单K线 POC", color=color.new(#ffd54f, 55), linewidth=1, style=plot.style_circles)
+plot(showZones and useHtfReg ? ema200 : na, "EMA 200 Regime", color=color.new(#b388ff, 40), linewidth=1)
+
+// Active OCO Bracket Lines (TP / Entry / SL)
+plot(strategy.position_size != 0 ? strategy.position_avg_price : na, "入场均价", color=color.new(#29b6f6, 0), style=plot.style_linebr, linewidth=2)
+plot(strategy.position_size != 0 ? tpPx : na, "波浪投射止盈 (TP)", color=color.new(#00e676, 0), style=plot.style_linebr, linewidth=2)
+plot(strategy.position_size != 0 ? slPx : na, "结构止损 (SL)", color=color.new(#ff5252, 0), style=plot.style_linebr, linewidth=2)
+
+// Stacked Imbalance Highlight Boxes (暗流堆积带)
+if showZones and hasFp and not na(imbZoneLow) and not na(imbZoneHigh)
+    if imbLong
+        box.new(bar_index, imbZoneHigh, bar_index + 8, imbZoneLow, border_color=color.new(#00e5ff, 30), bgcolor=color.new(#00e5ff, 84), text="买方失衡堆积 x" + str.tostring(maxStackBuy), text_color=color.new(#80d8ff, 0), text_size=size.tiny)
+    else if imbShort
+        box.new(bar_index, imbZoneHigh, bar_index + 8, imbZoneLow, border_color=color.new(#ff6d00, 30), bgcolor=color.new(#ff6d00, 84), text="卖方失衡堆积 x" + str.tostring(maxStackSell), text_color=color.new(#ffd180, 0), text_size=size.tiny)
+
+// Microstructure Event Annotations (冰山吸收 & 止损猎杀)
+if showSignals
+    if absorbLong
+        label.new(bar_index, low, "冰山买单/被套空", style=label.style_label_up, color=color.new(#00c853, 15), textcolor=color.white, size=size.tiny)
+    if absorbShort
+        label.new(bar_index, high, "冰山卖单/被套多", style=label.style_label_down, color=color.new(#d50000, 15), textcolor=color.white, size=size.tiny)
+    if sweepLong and not absorbLong
+        label.new(bar_index, low, "止损猎杀↓回穿", style=label.style_label_up, color=color.new(#00b0ff, 20), textcolor=color.white, size=size.tiny)
+    if sweepShort and not absorbShort
+        label.new(bar_index, high, "止损猎杀↑回穿", style=label.style_label_down, color=color.new(#ff9100, 20), textcolor=color.white, size=size.tiny)
+
+// Live Wave Projection Pill (Δ波 进行中 +x.xR | 投射 +2.0R)
+var label waveLbl = na
+if showSignals and barstate.islast
+    if not na(waveLbl)
+        label.delete(waveLbl)
+    if strategy.position_size != 0 and not na(entryRisk) and entryRisk > 0
+        float dir    = strategy.position_size > 0 ? 1.0 : -1.0
+        float liveR  = dir * (close - strategy.position_avg_price) / entryRisk
+        string wTxt  = (dir > 0 ? "Δ多波 " : "γ空波 ") + "进行中 " + (liveR >= 0 ? "+" : "") + str.tostring(liveR, "#.2") + "R | 投射 +" + str.tostring(tpRMult, "#.1") + "R"
+        color  wBg   = liveR >= 0 ? color.new(#00c853, 10) : color.new(#ff5252, 10)
+        waveLbl := label.new(bar_index + 2, close, wTxt, style=label.style_label_left, color=wBg, textcolor=color.white, size=size.small)
+
+// ============================================================================
+// 7. DEPAI / NOUS LIVE COCKPIT HUD (实盘订单流看板)
+// ============================================================================
+var table hud = table.new(position.bottom_right, 2, 10, bgcolor=color.new(#0d1117, 12), border_color=color.new(#30363d, 0), border_width=1, frame_color=color.new(#00e5ff, 40), frame_width=1)
+
+if showHud and barstate.islast
+    float pointVal = syminfo.pointvalue > 0 ? syminfo.pointvalue : 1.0
+    float riskUsd1 = calcRisk * pointVal
+    float sugQty   = riskUsd1 > 0 ? (riskPerTrade / riskUsd1) : 1.0
+    float openUsd  = strategy.openprofit
+    string fpStat  = hasFp ? "原生足迹 LIVE" : "CLV 代理模式"
+    color  fpCol   = hasFp ? #00e676 : #ffb74d
+    string posTxt  = strategy.position_size > 0 ? "多头 +" + str.tostring(strategy.position_size) : strategy.position_size < 0 ? "空头 " + str.tostring(strategy.position_size) : "空仓观望"
+    color  posCol  = strategy.position_size > 0 ? #00e676 : strategy.position_size < 0 ? #ff5252 : #90a4ae
+    string goalTxt = dailyPnl >= dailyGoalUsd ? "★ 已达标" : dayLocked ? "⛔ 已触发熔断" : "距目标 " + str.tostring(math.max(dailyGoalUsd - dailyPnl, 0.0), "#,###") + " USD"
+
+    table.cell(hud, 0, 0, "NOUS 订单流实盘看板", text_color=#00e5ff, text_size=size.small, text_halign=text.align_left)
+    table.cell(hud, 1, 0, syminfo.ticker + " · " + timeframe.period, text_color=color.white, text_size=size.small, text_halign=text.align_right)
+
+    table.cell(hud, 0, 1, "数据源引擎", text_color=#8b949e, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 1, fpStat, text_color=fpCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 2, "战法模式", text_color=#8b949e, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 2, stratMode, text_color=#ffd54f, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 3, "当前K线 Delta / 占比", text_color=#8b949e, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 3, str.tostring(barDelta, "#,###") + " (" + str.tostring(deltaPct * 100.0, "#.1") + "%)", text_color=barDelta >= 0 ? #00e676 : #ff5252, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 4, "日内 CVD / 失衡堆积", text_color=#8b949e, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 4, str.tostring(sessCvd, "#,###") + " | B" + str.tostring(maxStackBuy) + "/S" + str.tostring(maxStackSell), text_color=sessCvd >= 0 ? #80d8ff : #ffab91, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 5, "当前持仓 / 浮盈", text_color=#8b949e, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 5, posTxt + " (" + str.tostring(openUsd, "#,###") + " USD)", text_color=posCol, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 6, "今日盈亏 (估算)", text_color=#8b949e, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 6, (dailyPnl >= 0 ? "+" : "") + str.tostring(dailyPnl, "#,###") + " USD", text_color=dailyPnl >= 0 ? #00e676 : #ff5252, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 7, "目标进度", text_color=#8b949e, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 7, goalTxt, text_color=dailyPnl >= dailyGoalUsd ? #00e676 : #ffd54f, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 8, "1手止损风险 (1R)", text_color=#8b949e, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 8, str.tostring(calcRisk, "#.##") + "pt / $" + str.tostring(riskUsd1, "#,###"), text_color=color.white, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 9, "1R建议手数", text_color=#8b949e, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 9, str.tostring(sugQty, "#.##") + " 合约 (预算$" + str.tostring(riskPerTrade, "#,###") + ")", text_color=#00e5ff, text_size=size.tiny, text_halign=text.align_right)

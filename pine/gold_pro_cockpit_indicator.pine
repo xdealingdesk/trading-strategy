@@ -1,0 +1,282 @@
+//@version=6
+indicator("Gold Pro Cockpit — 黄金多空作战面板", shorttitle = "Gold Cockpit", overlay = true, max_labels_count = 150, max_lines_count = 20)
+
+// === Core Settings (Aligned 100% with Strategy 1 & Strategy 2) ===
+atrLen       = input.int(14, "SuperTrend ATR 周期", minval = 2, group = "策略1: 结构趋势 (ST+EMA)")
+stMult       = input.float(3.0, "SuperTrend 倍数", minval = 0.5, step = 0.1, group = "策略1: 结构趋势 (ST+EMA)")
+emaFastLen   = input.int(50, "中期均线 (EMA50)", minval = 5, group = "策略1: 结构趋势 (ST+EMA)")
+emaSlowLen   = input.int(200, "牛熊分界线 (EMA200)", minval = 20, group = "策略1: 结构趋势 (ST+EMA)")
+
+donEntryLen  = input.int(20, "入场突破周期 (Donchian)", minval = 5, group = "策略2: 跨市场宏观对冲")
+donExitLen   = input.int(10, "出场通道周期 (Donchian)", minval = 3, group = "策略2: 跨市场宏观对冲")
+s2StopAtrM   = input.float(3.0, "策略2 硬止损 (x ATR)", minval = 1.0, step = 0.25, group = "策略2: 跨市场宏观对冲")
+dxySymbol    = input.symbol("TVC:DXY", "美元指数代码", group = "策略2: 跨市场宏观对冲")
+y10Symbol    = input.symbol("TVC:US10Y", "美债10Y收益率代码", group = "策略2: 跨市场宏观对冲")
+
+showCloud    = input.bool(true, "显示 EMA50/200 牛熊云带", group = "图表显示")
+showPrevDay  = input.bool(true, "显示昨日高低点 (PDH/PDL)", group = "图表显示")
+showS1Labels = input.bool(true, "显示策略1 (入场+出场) 标签", group = "图表显示")
+showS2Labels = input.bool(true, "显示策略2 (入场+出场) 标签", group = "图表显示")
+showTable    = input.bool(true, "显示右上角中文作战面板", group = "图表显示")
+
+// === 1. Current Timeframe Structure ===
+[stLine, stDir] = ta.supertrend(stMult, atrLen)
+ema20  = ta.ema(close, 20)
+ema50  = ta.ema(close, emaFastLen)
+ema200 = ta.ema(close, emaSlowLen)
+atr14  = ta.atr(atrLen)
+rsi14  = ta.rsi(close, 14)
+[diPlus, diMinus, adx14] = ta.dmi(14, 14)
+
+bullRegime = close > ema200 and ema50 > ema200
+bearRegime = close < ema200 and ema50 < ema200
+
+flipLong  = stDir < 0 and stDir[1] > 0
+flipShort = stDir > 0 and stDir[1] < 0
+
+donEntryHigh = ta.highest(high, donEntryLen)[1]
+donEntryLow  = ta.lowest(low, donEntryLen)[1]
+donExitHigh  = ta.highest(high, donExitLen)[1]
+donExitLow   = ta.lowest(low, donExitLen)[1]
+
+// === 2. Higher-Timeframe & Cross-Market Context (Strictly Non-Repainting Closed Bars) ===
+[d1Close, d1Ema50, d1Ema200] = request.security(
+    syminfo.tickerid,
+    "1D",
+    [close[1], ta.ema(close, 50)[1], ta.ema(close, 200)[1]],
+    barmerge.gaps_off,
+    barmerge.lookahead_on
+)
+[pdh, pdl] = request.security(
+    syminfo.tickerid,
+    "1D",
+    [high[1], low[1]],
+    barmerge.gaps_off,
+    barmerge.lookahead_on
+)
+dxyClose = request.security(dxySymbol, timeframe.period, close, barmerge.gaps_off, barmerge.lookahead_off)
+dxyEma50 = ta.ema(dxyClose, 50)
+y10Close = request.security(y10Symbol, "1D", close[1], barmerge.gaps_off, barmerge.lookahead_on)
+y10Ema20 = ta.ema(y10Close, 20)
+
+d1Bull = d1Close > d1Ema200 and d1Ema50 > d1Ema200
+d1Bear = d1Close < d1Ema200 and d1Ema50 < d1Ema200
+
+dxyStrong  = dxyClose > dxyEma50
+y10Rising  = y10Close > y10Ema20
+macroLong  = (not dxyStrong) or (not y10Rising)
+macroShort = dxyStrong and y10Rising
+
+// === 3. Exact State Machines for Strategy 1 & Strategy 2 (Explicit Entry + Exit!) ===
+var int   s1Pos   = 0
+var float s1Entry = na
+
+bool s1ExitLong   = false
+bool s1ExitShort  = false
+bool s1EnterLong  = false
+bool s1EnterShort = false
+
+if flipLong
+    if s1Pos == -1
+        s1ExitShort := true
+        s1Pos := 0
+        s1Entry := na
+    if s1Pos == 0 and bullRegime
+        s1EnterLong := true
+        s1Pos := 1
+        s1Entry := close
+
+if flipShort
+    if s1Pos == 1
+        s1ExitLong := true
+        s1Pos := 0
+        s1Entry := na
+    if s1Pos == 0 and bearRegime
+        s1EnterShort := true
+        s1Pos := -1
+        s1Entry := close
+
+var int   s2Pos   = 0
+var float s2Entry = na
+var float s2Stop  = na
+
+bool s2ExitLong   = false
+bool s2ExitShort  = false
+bool s2EnterLong  = false
+bool s2EnterShort = false
+
+if s2Pos == 1
+    if low <= s2Stop or close < donExitLow
+        s2ExitLong := true
+        s2Pos := 0
+        s2Entry := na
+        s2Stop := na
+else if s2Pos == -1
+    if high >= s2Stop or close > donExitHigh
+        s2ExitShort := true
+        s2Pos := 0
+        s2Entry := na
+        s2Stop := na
+
+if s2Pos == 0
+    if close > donEntryHigh and macroLong
+        s2EnterLong := true
+        s2Pos := 1
+        s2Entry := close
+        s2Stop := close - s2StopAtrM * atr14
+    else if close < donEntryLow and macroShort
+        s2EnterShort := true
+        s2Pos := -1
+        s2Entry := close
+        s2Stop := close + s2StopAtrM * atr14
+
+// === 4. Clean On-Chart Overlays ===
+plot(stDir < 0 ? stLine : na, "多头生命线 (SuperTrend Up)", color = color.new(#00BFA5, 0), style = plot.style_linebr, linewidth = 2)
+plot(stDir > 0 ? stLine : na, "空头压制线 (SuperTrend Down)", color = color.new(#FF5252, 0), style = plot.style_linebr, linewidth = 2)
+
+pEma50  = plot(ema50, "EMA 50", color = color.new(#2962FF, 25), linewidth = 1)
+pEma200 = plot(ema200, "EMA 200 (牛熊线)", color = color.new(#FF9800, 0), linewidth = 2)
+fill(pEma50, pEma200, color = showCloud ? (ema50 >= ema200 ? color.new(#00BFA5, 88) : color.new(#FF5252, 88)) : na, title = "牛熊云带")
+
+plot(showPrevDay ? pdh : na, "昨日高点 (PDH)", color = color.new(#FFD54F, 35), style = plot.style_circles, linewidth = 1)
+plot(showPrevDay ? pdl : na, "昨日低点 (PDL)", color = color.new(#4FC3F7, 35), style = plot.style_circles, linewidth = 1)
+
+// === 5. Explicit Entry & Exit Labels ===
+if showS1Labels
+    if s1EnterLong
+        label.new(bar_index, low - atr14 * 0.35, "▲ S1 做多入场\n止损参考:" + str.tostring(stLine, "#.1"), style = label.style_label_up, color = #00897B, textcolor = color.white, size = size.small)
+    if s1EnterShort
+        label.new(bar_index, high + atr14 * 0.35, "▼ S1 做空入场\n止损参考:" + str.tostring(stLine, "#.1"), style = label.style_label_down, color = #D32F2F, textcolor = color.white, size = size.small)
+    if s1ExitLong and not s1EnterShort
+        label.new(bar_index, high + atr14 * 0.25, "✕ S1 平多出场", style = label.style_label_down, color = color.new(#546E7A, 10), textcolor = color.white, size = size.tiny)
+    if s1ExitShort and not s1EnterLong
+        label.new(bar_index, low - atr14 * 0.25, "✕ S1 平空出场", style = label.style_label_up, color = color.new(#546E7A, 10), textcolor = color.white, size = size.tiny)
+
+if showS2Labels
+    if s2EnterLong
+        label.new(bar_index, low - atr14 * 0.85, "▲ S2 宏观做多", style = label.style_label_up, color = #1976D2, textcolor = color.white, size = size.tiny)
+    if s2EnterShort
+        label.new(bar_index, high + atr14 * 0.85, "▼ S2 宏观做空", style = label.style_label_down, color = #8E24AA, textcolor = color.white, size = size.tiny)
+    if s2ExitLong
+        label.new(bar_index, high + atr14 * 0.65, "✕ S2 平多出场", style = label.style_label_down, color = color.new(#3949AB, 20), textcolor = color.white, size = size.tiny)
+    if s2ExitShort
+        label.new(bar_index, low - atr14 * 0.65, "✕ S2 平空出场", style = label.style_label_up, color = color.new(#6A1B9A, 20), textcolor = color.white, size = size.tiny)
+
+// === 6. Top-Right Plain-Chinese Trader Cockpit (10 Rows w/ Live S1 & S2 Exit Triggers) ===
+overbought = rsi14 >= 72
+oversold   = rsi14 <= 28
+trending   = adx14 >= 20
+
+var table hud = table.new(position.top_right, 2, 10, bgcolor = color.new(#12161F, 10), border_color = color.new(#363C4E, 0), border_width = 1, frame_color = color.new(#363C4E, 0), frame_width = 1)
+
+if showTable and barstate.islast
+    string verdict = "⚪ 震荡分歧 · 观望空仓"
+    color verdictBg = color.new(#455A64, 15)
+    string whyLine = "多空条件未对齐，禁止猜底猜顶"
+
+    if bullRegime and stDir < 0
+        if overbought
+            verdict := "🟡 强多但极度超买 · 勿追高，等回踩"
+            verdictBg := color.new(#F57F17, 10)
+            whyLine := "多头成立但 RSI≥72，等回踩 EMA20(" + str.tostring(ema20, "#.1") + ")"
+        else if macroLong
+            verdict := "🟢 顺势偏多 · 只做多 / 回调接多"
+            verdictBg := color.new(#00695C, 5)
+            whyLine := "价格>EMA200 + ST翻多 + 宏观顺风"
+        else
+            verdict := "🟢 偏多但宏观逆风 · 轻仓/收紧止损"
+            verdictBg := color.new(#2E7D32, 20)
+            whyLine := "技术面多头，但美元与美债同步走强"
+    else if bearRegime and stDir > 0
+        if oversold
+            verdict := "🟡 强空但极度超卖 · 勿地板追空，等反弹"
+            verdictBg := color.new(#F57F17, 10)
+            whyLine := "空头成立但 RSI≤28，等反弹近 EMA20(" + str.tostring(ema20, "#.1") + ")"
+        else if macroShort
+            verdict := "🔴 顺势偏空 · 只做空 / 反弹做空"
+            verdictBg := color.new(#B71C1C, 5)
+            whyLine := "价格<EMA200 + ST翻空 + 美元美债强压"
+        else
+            verdict := "🔴 偏空但宏观分歧 · 轻仓防反抽"
+            verdictBg := color.new(#C62828, 25)
+            whyLine := "技术面空头，但美元或美债未共振"
+    else if bullRegime and stDir > 0
+        verdict := "⚪ 多头回调洗盘 · 等 ST 重新翻绿再多"
+        verdictBg := color.new(#455A64, 15)
+        whyLine := "大势偏多但短线转弱，不逆势做空"
+    else if bearRegime and stDir < 0
+        verdict := "⚪ 空头反抽修复 · 等 ST 重新翻红再空"
+        verdictBg := color.new(#455A64, 15)
+        whyLine := "大势偏空但短线反抽，不逆势抄底"
+
+    string s1StateTxt = "空仓等待 ST 翻转"
+    if s1Pos == 1
+        s1StateTxt := "持多(入" + str.tostring(s1Entry, "#.0") + ") | 破" + str.tostring(stLine, "#.1") + "平"
+    else if s1Pos == -1
+        s1StateTxt := "持空(入" + str.tostring(s1Entry, "#.0") + ") | 破" + str.tostring(stLine, "#.1") + "平"
+    color s1StateCol = s1Pos == 1 ? #00E676 : s1Pos == -1 ? #FF5252 : #B0BEC5
+
+    string s2StateTxt = "空仓 | 破" + str.tostring(donEntryHigh, "#.0") + "多 / 破" + str.tostring(donEntryLow, "#.0") + "空"
+    if s2Pos == 1
+        s2StateTxt := "持多(入" + str.tostring(s2Entry, "#.0") + ") | 破" + str.tostring(math.max(donExitLow, s2Stop), "#.1") + "平"
+    else if s2Pos == -1
+        s2StateTxt := "持空(入" + str.tostring(s2Entry, "#.0") + ") | 破" + str.tostring(math.min(donExitHigh, s2Stop), "#.1") + "平"
+    color s2StateCol = s2Pos == 1 ? #64B5F6 : s2Pos == -1 ? #CE93D8 : #B0BEC5
+
+    string d1Txt = d1Bull ? "🟢 多头趋势" : d1Bear ? "🔴 空头趋势" : "⚪ 过渡震荡"
+    color d1Col  = d1Bull ? #00E676 : d1Bear ? #FF5252 : #B0BEC5
+
+    string stTxt = (stDir < 0 ? "🟢 多头支撑 @ " : "🔴 空头压制 @ ") + str.tostring(stLine, "#.2")
+    color stCol  = stDir < 0 ? #00E676 : #FF5252
+
+    string emaTxt = bullRegime ? "🟢 金叉多头区" : bearRegime ? "🔴 死叉空头区" : "⚪ 均线缠绕区"
+    color emaCol  = bullRegime ? #00E676 : bearRegime ? #FF5252 : #B0BEC5
+
+    string macroTxt = "DXY " + str.tostring(dxyClose, "#.2") + (dxyStrong ? "(强)" : "(弱)") + " | 10Y " + str.tostring(y10Close, "#.2") + "%" + (y10Rising ? "(升)" : "(降)")
+    color macroCol  = macroShort ? #FF5252 : macroLong ? #00E676 : #FFD54F
+
+    string momTxt = "ADX " + str.tostring(adx14, "#.1") + (trending ? "(强趋势)" : "(弱震荡)") + " | RSI " + str.tostring(rsi14, "#.1")
+    color momCol  = oversold or overbought ? #FFD54F : trending ? #80CBC4 : #B0BEC5
+
+    string lvlTxt = "PDH " + str.tostring(pdh, "#.1") + " / PDL " + str.tostring(pdl, "#.1")
+    string riskTxt = "ATR $" + str.tostring(atr14, "#.1") + " | 止损 ±$" + str.tostring(atr14 * 2.5, "#.1") + " (2R=±$" + str.tostring(atr14 * 5.0, "#.1") + ")"
+
+    table.cell(hud, 0, 0, "🏆 黄金多空作战面板 v2", text_color = color.white, bgcolor = verdictBg, text_halign = text.align_left, text_size = size.small)
+    table.cell(hud, 1, 0, verdict, text_color = color.white, bgcolor = verdictBg, text_halign = text.align_right, text_size = size.small)
+
+    table.cell(hud, 0, 1, "核心依据", text_color = #90A4AE, text_halign = text.align_left, text_size = size.tiny)
+    table.cell(hud, 1, 1, whyLine, text_color = #ECEFF1, text_halign = text.align_right, text_size = size.tiny)
+
+    table.cell(hud, 0, 2, "策略1 (ST趋势)", text_color = #90A4AE, text_halign = text.align_left, text_size = size.tiny)
+    table.cell(hud, 1, 2, s1StateTxt, text_color = s1StateCol, text_halign = text.align_right, text_size = size.tiny)
+
+    table.cell(hud, 0, 3, "策略2 (宏观突破)", text_color = #90A4AE, text_halign = text.align_left, text_size = size.tiny)
+    table.cell(hud, 1, 3, s2StateTxt, text_color = s2StateCol, text_halign = text.align_right, text_size = size.tiny)
+
+    table.cell(hud, 0, 4, "日线大势 (1D)", text_color = #90A4AE, text_halign = text.align_left, text_size = size.tiny)
+    table.cell(hud, 1, 4, d1Txt, text_color = d1Col, text_halign = text.align_right, text_size = size.tiny)
+
+    table.cell(hud, 0, 5, "4H 生命线 (ST)", text_color = #90A4AE, text_halign = text.align_left, text_size = size.tiny)
+    table.cell(hud, 1, 5, stTxt, text_color = stCol, text_halign = text.align_right, text_size = size.tiny)
+
+    table.cell(hud, 0, 6, "牛熊区 (50/200)", text_color = #90A4AE, text_halign = text.align_left, text_size = size.tiny)
+    table.cell(hud, 1, 6, emaTxt, text_color = emaCol, text_halign = text.align_right, text_size = size.tiny)
+
+    table.cell(hud, 0, 7, "跨市场宏观", text_color = #90A4AE, text_halign = text.align_left, text_size = size.tiny)
+    table.cell(hud, 1, 7, macroTxt, text_color = macroCol, text_halign = text.align_right, text_size = size.tiny)
+
+    table.cell(hud, 0, 8, "趋势强弱 / 超买超卖", text_color = #90A4AE, text_halign = text.align_left, text_size = size.tiny)
+    table.cell(hud, 1, 8, momTxt, text_color = momCol, text_halign = text.align_right, text_size = size.tiny)
+
+    table.cell(hud, 0, 9, "昨日关键位 / ATR风控", text_color = #90A4AE, text_halign = text.align_left, text_size = size.tiny)
+    table.cell(hud, 1, 9, lvlTxt + " | " + riskTxt, text_color = #FFD54F, text_halign = text.align_right, text_size = size.tiny)
+
+// === 7. Complete Entry & Exit Alerts for Paper Trading ===
+alertcondition(s1EnterLong,  title = "【S1入场做多】ST翻绿+多头区", message = "黄金4H [策略1 做多入场]：SuperTrend翻绿且处于多头区")
+alertcondition(s1EnterShort, title = "【S1入场做空】ST翻红+空头区", message = "黄金4H [策略1 做空入场]：SuperTrend翻红且处于空头区")
+alertcondition(s1ExitLong,   title = "【S1平多出场】ST翻红离场",    message = "黄金4H [策略1 平多出场]：SuperTrend翻红，平掉S1多单")
+alertcondition(s1ExitShort,  title = "【S1平空出场】ST翻绿离场",    message = "黄金4H [策略1 平空出场]：SuperTrend翻绿，平掉S1空单")
+alertcondition(s2EnterLong,  title = "【S2入场做多】宏观顺风突破",  message = "黄金4H [策略2 做多入场]：突破20柱高点+宏观顺风")
+alertcondition(s2EnterShort, title = "【S2入场做空】宏观强压破位",  message = "黄金4H [策略2 做空入场]：跌破20柱低点+美元美债双强")
+alertcondition(s2ExitLong,   title = "【S2平多出场】破10柱低/止损", message = "黄金4H [策略2 平多出场]：跌破10柱低点或触及3xATR止损")
+alertcondition(s2ExitShort,  title = "【S2平空出场】破10柱高/止损", message = "黄金4H [策略2 平空出场]：突破10柱高点或触及3xATR止损")

@@ -1,0 +1,58 @@
+{
+  "host": "127.0.0.1",
+  "port": 8788,
+  "webhook_secret": "CHANGE_ME_TV_MT5_SECRET",
+  "execution_mode": "shadow",
+  "confirm_live_account": null,
+  "allowed_demo_accounts": [10000011, 10000012],
+  "mt5_terminal_path": null,
+  "mt5_portable": false,
+  "default_broker_symbol": "XAUUSD",
+  "db_path": "data/tv_mt5_bridge.db",
+  "symbol_map": {
+    "OANDA:XAUUSD": "XAUUSD",
+    "TVC:GOLD": "XAUUSD",
+    "FX_IDC:XAUUSD": "XAUUSD",
+    "PEPPERSTONE:XAUUSD": "XAUUSD",
+    "COMEX:GC1!": "XAUUSD",
+    "XAUUSD": "XAUUSD",
+    "XAUUSD.a": "XAUUSD"
+  },
+  "strategies": {
+    "TRAD_ST_EMA": {
+      "strategy_id": "TRAD_ST_EMA",
+      "display_name": "S1 传统趋势 (SuperTrend+EMA50/200)",
+      "magic": 20262101,
+      "timeframe": "30m",
+      "base_lot": 0.05,
+      "max_lot": 0.10,
+      "use_vol_mult": false,
+      "enabled": true
+    },
+    "XHS_AI_4ENGINE": {
+      "strategy_id": "XHS_AI_4ENGINE",
+      "display_name": "S2 小红书量化 (XHS AI 4-Engine)",
+      "magic": 20262102,
+      "timeframe": "1h",
+      "base_lot": 0.05,
+      "max_lot": 0.10,
+      "use_vol_mult": true,
+      "enabled": true
+    }
+  },
+  "risk": {
+    "max_spread_points": 60,
+    "max_total_lot": 0.20,
+    "daily_loss_limit_usd": 300.0,
+    "max_signal_age_sec": 300,
+    "deviation_points": 30
+  },
+  "no_overnight": {
+    "enabled": true,
+    "entry_open_utc": "01:00",
+    "entry_cutoff_utc": "20:30",
+    "force_flatten_utc": "21:40",
+    "friday_early_flatten_utc": "20:45",
+    "watchdog_interval_sec": 10
+  }
+}
