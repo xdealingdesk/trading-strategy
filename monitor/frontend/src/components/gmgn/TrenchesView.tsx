@@ -23,12 +23,11 @@ interface TrenchesViewProps {
 }
 
 const CATEGORIES = [
-  { id: 'ALL', label: '全市场' },
-  { id: 'METALS', label: '贵金属 XAU' },
-  { id: 'INDICES', label: '美股指数' },
+  { id: 'ALL', label: '全部 CFD' },
+  { id: 'METALS', label: '贵金属 XAU/XAG' },
+  { id: 'INDICES', label: '欧美股指' },
   { id: 'FOREX', label: '主要外汇' },
-  { id: 'ENERGY', label: '原油大宗' },
-  { id: 'CRYPTO', label: '加密CFD' },
+  { id: 'ENERGY', label: '能源大宗' },
 ];
 
 const PRESET_LOTS: Record<string, number> = { P1: 0.25, P2: 0.6, P3: 1.5 };
@@ -196,7 +195,7 @@ export const TrenchesView: React.FC<TrenchesViewProps> = ({
                 card.audit.smartMoneyNetLots >= 0 ? 'gm-pill-green' : 'gm-pill-red'
               }`}
             >
-              聪明钱 {card.smartMoneyCount}
+              机构席位 {card.smartMoneyCount}
             </span>
             <span
               className={`rounded px-1 py-0.5 ${
@@ -244,7 +243,7 @@ export const TrenchesView: React.FC<TrenchesViewProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1.5 pr-2">
             <Flame className="h-4 w-4 text-[#86D99F]" />
-            <h2 className="text-sm font-extrabold text-[#F0F5F5]">CFD 战壕 · 实时异动三列雷达</h2>
+            <h2 className="text-sm font-extrabold text-[#F0F5F5]">CFD 异动雷达 · 三阶段机会流</h2>
           </div>
 
           <div className="flex flex-wrap items-center gap-1">

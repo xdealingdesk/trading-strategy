@@ -69,7 +69,7 @@ export const PnlShareCardModal: React.FC<PnlShareCardModalProps> = ({ trade, onC
     // Brand Header
     ctx.fillStyle = '#86D99F';
     ctx.font = '800 20px Inter, sans-serif';
-    ctx.fillText('GMFX · CFD PAPER ARENA', 36, 54);
+    ctx.fillText('TRADING X · CFD PAPER DESK', 36, 54);
 
     ctx.fillStyle = '#757E80';
     ctx.font = '600 12px Inter, sans-serif';
@@ -116,7 +116,7 @@ export const PnlShareCardModal: React.FC<PnlShareCardModalProps> = ({ trade, onC
     ctx.fillText(fmtPrice(trade.entryPrice, trade.symbol), 36, 332);
     ctx.fillText(fmtPrice(trade.exitPrice, trade.symbol), 210, 332);
     ctx.fillStyle = '#F2C366';
-    ctx.fillText('@You_QuantDesk', 385, 332);
+    ctx.fillText('@You_TradingX', 385, 332);
 
     // Decorative Mini Trajectory Curve on right side
     ctx.strokeStyle = accent;
@@ -141,7 +141,7 @@ export const PnlShareCardModal: React.FC<PnlShareCardModalProps> = ({ trade, onC
     const url = canvas.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    a.download = `GMFX_PnL_${trade.symbol}_${Math.round(trade.netPnl)}.png`;
+    a.download = `TradingX_PnL_${trade.symbol}_${Math.round(trade.netPnl)}.png`;
     a.click();
   };
 
@@ -151,7 +151,7 @@ export const PnlShareCardModal: React.FC<PnlShareCardModalProps> = ({ trade, onC
         <div className="mb-3 flex items-center justify-between border-b border-[#22242A] pb-2.5">
           <div className="flex items-center gap-2 text-sm font-extrabold text-[#F0F5F5]">
             <ShieldCheck className="h-4 w-4 text-[#86D99F]" />
-            GMGN 风格战报卡（可直接保存发小红书 / X / Telegram）
+            Trading X 权威战报卡（可直接保存分享至小红书 / X / Telegram）
           </div>
           <button
             type="button"

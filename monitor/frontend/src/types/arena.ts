@@ -21,7 +21,7 @@ export interface CfdAuditDto {
 export interface CfdMarketTickerDto {
   symbol: string;
   displayName: string;
-  category: 'METALS' | 'INDICES' | 'FOREX' | 'ENERGY' | 'CRYPTO' | string;
+  category: 'METALS' | 'INDICES' | 'FOREX' | 'ENERGY' | string;
   bid: number;
   ask: number;
   mid: number;
@@ -41,6 +41,13 @@ export interface CfdMarketTickerDto {
   activeTradersCount: number;
   longRatioPct: number;
   contractSize: number;
+  contractUnitLabel: string;
+  pipValuePerLotUsd: number;
+  marginPerLot100xUsd: number;
+  minLot: number;
+  lotStep: number;
+  maxLot: number;
+  quoteSource: 'LONDON_MT5' | 'LIVE_FEED' | 'ECN_SIM' | string;
   tickSize: number;
   digits: number;
   sparkline: number[];
@@ -261,4 +268,63 @@ export interface ArenaLiveTickDto {
   latestActivity: ArenaActivityItemDto | null;
   surgeToastMessage: string | null;
   emittedAtUtc: string;
+}
+
+export interface FlashSettledRoundDto {
+  roundNumber: number;
+  symbol: string;
+  openPrice: number;
+  closePrice: number;
+  outcome: 'UP' | 'DOWN' | 'FLAT' | string;
+  settledUnix: number;
+}
+
+export interface FlashBetDto {
+  betId: string;
+  roundNumber: number;
+  symbol: string;
+  direction: 'UP' | 'DOWN' | string;
+  stakePts: number;
+  strikePrice: number;
+  lockedMultiplier: number;
+  status: 'OPEN' | 'WON' | 'LOST' | 'PUSH' | string;
+  payoutPts: number;
+  placedUnix: number;
+}
+
+export interface FlashArenaStateDto {
+  symbol: string;
+  currentRoundNumber: number;
+  roundStartUnix: number;
+  roundEndUnix: number;
+  secondsRemaining: number;
+  strikePrice: number;
+  currentPrice: number;
+  priceDelta: number;
+  priceDeltaPct: number;
+  upPoolPts: number;
+  downPoolPts: number;
+  upMultiplier: number;
+  downMultiplier: number;
+  arenaPoints: number;
+  winStreak: number;
+  totalWins: number;
+  totalBets: number;
+  activeBets: FlashBetDto[];
+  recentBets: FlashBetDto[];
+  recentRounds: FlashSettledRoundDto[];
+  updatedAtUtc: string;
+}
+
+export interface BarReplayDatasetDto {
+  symbol: string;
+  displayName: string;
+  timeframe: string;
+  contractSize: number;
+  contractUnitLabel: string;
+  pipValuePerLotUsd: number;
+  spreadPts: number;
+  tickSize: number;
+  digits: number;
+  bars: OhlcBarDto[];
 }

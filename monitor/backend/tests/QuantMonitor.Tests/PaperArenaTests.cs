@@ -100,5 +100,23 @@ public sealed class PaperArenaTests : IClassFixture<WebApplicationFactory<Progra
             Side: "LONG",
             Content: "Integration test callout"));
         Assert.Equal(HttpStatusCode.OK, calloutResp.StatusCode);
+
+        // Verify pure institutional CFD contract fields & Phase 3 endpoints
+        Assert.DoesNotContain(markets, m => m.Symbol == "BTCUSD");
+        Assert.Contains(markets, m => m.Symbol == "XAGUSD" && m.ContractUnitLabel.Contains("oz"));
+        Assert.All(markets, m => Assert.True(m.MarginPerLot100xUsd > 0 && m.PipValuePerLotUsd > 0));
+
+        var flash = await client.GetFromJsonAsync<FlashArenaStateDto>("/api/arena/flash?symbol=XAUUSD");
+        Assert.NotNull(flash);
+        Assert.Equal("XAUUSD", flash.Symbol);
+        Assert.NotEmpty(flash.RecentRounds);
+
+        var betResp = await client.PostAsJsonAsync("/api/arena/flash/bet", new PlaceFlashBetRequest("XAUUSD", "UP", 100));
+        Assert.Equal(HttpStatusCode.OK, betResp.StatusCode);
+
+        var replay = await client.GetFromJsonAsync<BarReplayDatasetDto>("/api/arena/replay/XAUUSD?tf=M15&bars=240");
+        Assert.NotNull(replay);
+        Assert.Equal("XAUUSD", replay.Symbol);
+        Assert.True(replay.Bars.Count >= 120);
     }
 }

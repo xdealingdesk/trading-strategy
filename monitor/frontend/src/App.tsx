@@ -6,6 +6,7 @@ import {
   CandlestickChart,
   ChevronRight,
   Copy,
+  FastForward,
   Flame,
   GitCompare,
   Megaphone,
@@ -28,7 +29,7 @@ import type { LiveSnapshotBroadcastDto } from './types/quant';
 import type { ArenaLiveTickDto } from './types/arena';
 import { fmtCompactUsd, fmtPct, fmtUsd } from './lib/format';
 
-// GMGN-Style CFD Paper Trading Modules
+// Trading X CFD Paper Trading Modules
 import { GmgnLeftDock } from './components/gmgn/GmgnLeftDock';
 import { GmgnBottomBar, type GmfxTab } from './components/gmgn/GmgnBottomBar';
 import { ArenaPromoBanner } from './components/gmgn/ArenaPromoBanner';
@@ -38,9 +39,11 @@ import { BattleTerminalView } from './components/gmgn/BattleTerminalView';
 import { CopyTradeView } from './components/gmgn/CopyTradeView';
 import { CalloutsView } from './components/gmgn/CalloutsView';
 import { PaperPortfolioView } from './components/gmgn/PaperPortfolioView';
+import { FlashPredictView } from './components/gmgn/FlashPredictView';
+import { BarReplayView } from './components/gmgn/BarReplayView';
 import { PnlShareCardModal, type ShareableTradeData } from './components/gmgn/PnlShareCardModal';
 
-// Existing 10-100 Quant Strategy Monitor Modules (Seamlessly integrated in `策略监控` tab!)
+// Unified Pure-Obsidian 10-100 MT5 Strategy Monitor Modules
 import { PortfolioKpiBar } from './components/PortfolioKpiBar';
 import { StrategyLeaderboard } from './components/StrategyLeaderboard';
 import { MultiStrategyComparePanel } from './components/MultiStrategyComparePanel';
@@ -57,6 +60,9 @@ export const App: React.FC = () => {
   const [category, setCategory] = useState<string>('ALL');
   const [activeSymbol, setActiveSymbol] = useState<string>('XAUUSD');
   const [terminalTf, setTerminalTf] = useState<string>('M15');
+  const [flashSymbol, setFlashSymbol] = useState<string>('XAUUSD');
+  const [replaySymbol, setReplaySymbol] = useState<string>('XAUUSD');
+  const [replayTf, setReplayTf] = useState<string>('M15');
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
   const [globalSearch, setGlobalSearch] = useState<string>('');
   const [surgeToast, setSurgeToast] = useState<string>('⚡ XAUUSD 1H 突破 +0.48% · S1+S2 多头共振');
@@ -112,6 +118,19 @@ export const App: React.FC = () => {
     queryFn: () => arenaApi.getTerminal(conn, activeSymbol, terminalTf, 240),
     enabled: activeTab === 'terminal',
     refetchInterval: 4_000,
+  });
+
+  const flashQuery = useQuery({
+    queryKey: ['arena-flash', conn.apiBaseUrl, conn.apiKey, flashSymbol],
+    queryFn: () => arenaApi.getFlashState(conn, flashSymbol),
+    enabled: activeTab === 'flash',
+    refetchInterval: 2_000,
+  });
+
+  const replayQuery = useQuery({
+    queryKey: ['arena-replay', conn.apiBaseUrl, conn.apiKey, replaySymbol, replayTf],
+    queryFn: () => arenaApi.getBarReplay(conn, replaySymbol, replayTf, 420),
+    enabled: activeTab === 'replay',
   });
 
   const paperAccountQuery = useQuery({
@@ -219,7 +238,7 @@ export const App: React.FC = () => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
         e.preventDefault();
-        document.getElementById('gmfx-global-search')?.focus();
+        document.getElementById('tradingx-global-search')?.focus();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -307,13 +326,30 @@ export const App: React.FC = () => {
     async (symbol: string, side: string, content: string, positionId?: string) => {
       try {
         await arenaApi.createCallout(conn, { symbol, side, content, positionId });
-        pushToast(`📢 实仓绑定喊单已发布 (${symbol} ${side})`, true);
+        pushToast(`📢 实仓绑定观点已发布 (${symbol} ${side})`, true);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ['arena-callouts'] }),
           queryClient.invalidateQueries({ queryKey: ['arena-terminal'] }),
         ]);
       } catch (err) {
-        pushToast(err instanceof Error ? err.message : '发布喊单失败', false);
+        pushToast(err instanceof Error ? err.message : '发布失败', false);
+      }
+    },
+    [conn, pushToast, queryClient],
+  );
+
+  const handlePlaceFlashBet = useCallback(
+    async (symbol: string, direction: 'UP' | 'DOWN', stakePts: number) => {
+      try {
+        const res = await arenaApi.placeFlashBet(conn, { symbol, direction, stakePts });
+        pushToast(
+          `⚡ 已下注 ${symbol} 5m ${direction === 'UP' ? '看涨 ↑' : '看跌 ↓'} · ${stakePts} PTS (锁定赔率 ${res.bet.lockedMultiplier.toFixed(2)}x)`,
+          true,
+        );
+        queryClient.setQueryData(['arena-flash', conn.apiBaseUrl, conn.apiKey, symbol], res.state);
+        await queryClient.invalidateQueries({ queryKey: ['paper-account'] });
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '下注失败', false);
       }
     },
     [conn, pushToast, queryClient],
@@ -369,32 +405,34 @@ export const App: React.FC = () => {
 
   return (
     <div className="flex min-h-screen flex-col bg-[#111214] pb-[42px] text-[#F0F5F5]">
-      {/* ================= TOP GLOBAL GMGN BAR (48px) ================= */}
+      {/* ================= TOP GLOBAL TRADING X BAR (48px) ================= */}
       <header className="sticky top-0 z-40 flex h-[48px] items-center justify-between gap-2 border-b border-[#22242A] bg-[#0C0C0F]/95 px-3 backdrop-blur-md">
-        {/* Left: Brand Logo + 8 Main Nav Links */}
-        <div className="flex items-center gap-1 overflow-x-auto">
+        {/* Left: Trading X Emblem + Pure CFD Navigation */}
+        <div className="flex items-center gap-0.5 overflow-x-auto">
           <button
             type="button"
             onClick={() => setActiveTab('trenches')}
             className="mr-2 flex shrink-0 items-center gap-1.5"
           >
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#86D99F] font-mono-num text-xs font-black text-[#0C0C0F] shadow-[0_0_12px_rgba(134,217,159,0.4)]">
-              GM
+              TX
             </span>
             <span className="hidden text-sm font-black tracking-tight text-[#F0F5F5] sm:inline">
-              GMFX
+              Trading X
             </span>
           </button>
 
           {[
-            { id: 'trenches', label: '战壕', icon: Flame },
-            { id: 'markets', label: '热门', icon: Activity },
-            { id: 'terminal', label: '终端', icon: CandlestickChart },
-            { id: 'callouts', label: '喊单', icon: Megaphone },
-            { id: 'copytrade', label: '跟单', icon: Copy },
-            { id: 'monitor', label: '策略监控', icon: Radio },
+            { id: 'trenches', label: '异动雷达', icon: Flame },
+            { id: 'markets', label: 'CFD行情', icon: Activity },
+            { id: 'terminal', label: '交易终端', icon: CandlestickChart },
+            { id: 'flash', label: '5m预测', icon: Zap, badge: 'NEW' },
+            { id: 'replay', label: 'K线回放', icon: FastForward },
+            { id: 'callouts', label: '实仓观点', icon: Megaphone },
+            { id: 'copytrade', label: '模拟跟单', icon: Copy },
+            { id: 'monitor', label: 'EA监控', icon: Radio },
             { id: 'portfolio', label: '模拟资产', icon: Wallet },
-            { id: 'rewards', label: '赛季奖励', icon: Trophy, badge: '100x' },
+            { id: 'rewards', label: '赛季奖励', icon: Trophy },
           ].map((nav) => {
             const active = activeTab === nav.id;
             return (
@@ -402,30 +440,30 @@ export const App: React.FC = () => {
                 key={nav.id}
                 type="button"
                 onClick={() => setActiveTab(nav.id as GmfxTab)}
-                className={`relative shrink-0 rounded-md px-2.5 py-1.5 text-xs font-bold transition ${
+                className={`relative shrink-0 rounded-md px-2 py-1.5 text-[11.5px] font-bold transition ${
                   active ? 'text-[#F0F5F5]' : 'text-[#757E80] hover:text-[#C4CCCC]'
                 }`}
               >
                 <span>{nav.label}</span>
                 {nav.badge && (
-                  <span className="ml-1 rounded bg-[#86D99F]/20 px-1 py-0.2 font-mono-num text-[9px] font-extrabold text-[#86D99F]">
+                  <span className="ml-1 rounded bg-[#F2C366]/20 px-1 py-0.2 font-mono-num text-[8.5px] font-extrabold text-[#F2C366]">
                     {nav.badge}
                   </span>
                 )}
                 {active && (
-                  <span className="absolute right-2 bottom-0 left-2 h-[2px] rounded-full bg-[#86D99F]" />
+                  <span className="absolute right-1.5 bottom-0 left-1.5 h-[2px] rounded-full bg-[#86D99F]" />
                 )}
               </button>
             );
           })}
         </div>
 
-        {/* Center-Right: Live Surge Toast Pill + Global Search (/) */}
-        <div className="hidden items-center gap-2 lg:flex">
+        {/* Center-Right: Live Surge Pill + Global Search */}
+        <div className="hidden items-center gap-2 xl:flex">
           <button
             type="button"
             onClick={() => handleOpenSymbol('XAUUSD')}
-            className="hidden max-w-[270px] truncate rounded-full border border-[#86D99F]/25 bg-[#17181B] px-3 py-1 text-[11px] font-semibold text-[#86D99F] hover:border-[#86D99F]/60 2xl:inline-block"
+            className="hidden max-w-[230px] truncate rounded-full border border-[#86D99F]/25 bg-[#17181B] px-2.5 py-1 text-[10.5px] font-semibold text-[#86D99F] hover:border-[#86D99F]/60 2xl:inline-block"
           >
             {surgeToast}
           </button>
@@ -433,12 +471,12 @@ export const App: React.FC = () => {
           <form onSubmit={handleGlobalSearchSubmit} className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#757E80]" />
             <input
-              id="gmfx-global-search"
+              id="tradingx-global-search"
               type="text"
               value={globalSearch}
               onChange={(e) => setGlobalSearch(e.target.value)}
-              placeholder="搜索 XAUUSD / NAS100 / 策略..."
-              className="w-48 rounded-lg border border-[#252830] bg-[#15161A] py-1 pr-7 pl-8 text-xs text-[#F0F5F5] placeholder-[#5D6466] focus:border-[#86D99F] focus:outline-none"
+              placeholder="搜索 XAUUSD / NAS100..."
+              className="w-40 rounded-lg border border-[#252830] bg-[#15161A] py-1 pr-6 pl-8 text-xs text-[#F0F5F5] placeholder-[#5D6466] focus:border-[#86D99F] focus:outline-none"
             />
             <span className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded border border-[#2F333D] bg-[#0C0C0F] px-1 font-mono-num text-[9px] text-[#757E80]">
               /
@@ -446,13 +484,13 @@ export const App: React.FC = () => {
           </form>
         </div>
 
-        {/* Right: Paper Equity Pill + Settings + High-Contrast CTA */}
-        <div className="flex shrink-0 items-center gap-2">
+        {/* Right: Paper Equity Pill + Settings + PnL Card CTA */}
+        <div className="flex shrink-0 items-center gap-1.5">
           {dockCollapsed && (
             <button
               type="button"
               onClick={() => setDockCollapsed(false)}
-              title="展开左侧雷达栏"
+              title="展开左侧栏"
               className="hidden rounded-lg border border-[#252830] bg-[#15161A] p-1.5 text-[#C4CCCC] hover:text-white xl:inline-flex"
             >
               <ChevronRight className="h-3.5 w-3.5" />
@@ -463,17 +501,13 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setActiveTab('portfolio')}
-              className="font-mono-num hidden items-center gap-2 rounded-lg border border-[#252830] bg-[#15161A] px-2.5 py-1 text-xs transition hover:border-[#86D99F]/50 md:inline-flex"
+              className="font-mono-num hidden items-center gap-1.5 rounded-lg border border-[#252830] bg-[#15161A] px-2 py-1 text-[11px] transition hover:border-[#86D99F]/50 md:inline-flex"
             >
-              <span className="rounded bg-[#86D99F]/15 px-1.5 py-0.2 text-[9.5px] font-extrabold text-[#86D99F]">
-                PAPER {paperAccount.leverage}x
+              <span className="rounded bg-[#86D99F]/15 px-1.5 py-0.2 text-[9px] font-extrabold text-[#86D99F]">
+                CFD {paperAccount.leverage}x
               </span>
               <span className="font-bold text-[#F0F5F5]">{fmtCompactUsd(paperAccount.equity)}</span>
-              <span
-                className={`text-[11px] font-bold ${
-                  paperAccount.cumulativeReturnPct >= 0 ? 'text-[#86D99F]' : 'text-[#F26682]'
-                }`}
-              >
+              <span className={`font-bold ${paperAccount.cumulativeReturnPct >= 0 ? 'text-[#86D99F]' : 'text-[#F26682]'}`}>
                 {fmtPct(paperAccount.cumulativeReturnPct)}
               </span>
             </button>
@@ -482,7 +516,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            title={`后端模式: ${healthQuery.data?.mode ?? 'Demo'} · 点击配置连接`}
+            title={`后端模式: ${healthQuery.data?.mode ?? 'Demo'} · 点击配置伦敦连接`}
             className="rounded-lg border border-[#252830] bg-[#15161A] p-1.5 text-[#C4CCCC] transition hover:border-[#86D99F] hover:text-white"
           >
             <Settings className="h-3.5 w-3.5" />
@@ -491,14 +525,14 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={handleOpenPnlCardFromBar}
-            className="inline-flex items-center gap-1 rounded-lg bg-[#F0F5F5] px-3 py-1.5 text-xs font-extrabold text-[#0C0C0F] transition hover:bg-white"
+            className="inline-flex items-center gap-1 rounded-lg bg-[#F0F5F5] px-2.5 py-1.5 text-[11px] font-extrabold text-[#0C0C0F] transition hover:bg-white"
           >
             <Award className="h-3.5 w-3.5" /> 战报卡
           </button>
         </div>
       </header>
 
-      {/* Instant Order / Copy Feedback Toast */}
+      {/* Instant Order / Copy / Flash Feedback Toast */}
       {actionToast && (
         <div
           className={`fixed top-14 right-4 z-50 flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold shadow-2xl ${
@@ -573,6 +607,27 @@ export const App: React.FC = () => {
             />
           )}
 
+          {activeTab === 'flash' && (
+            <FlashPredictView
+              symbol={flashSymbol}
+              onSymbolChange={setFlashSymbol}
+              state={flashQuery.data}
+              onPlaceBet={handlePlaceFlashBet}
+            />
+          )}
+
+          {activeTab === 'replay' && (
+            <BarReplayView
+              markets={allMarkets}
+              symbol={replaySymbol}
+              timeframe={replayTf}
+              dataset={replayQuery.data}
+              loading={replayQuery.isLoading}
+              onSymbolChange={setReplaySymbol}
+              onTimeframeChange={setReplayTf}
+            />
+          )}
+
           {activeTab === 'callouts' && (
             <CalloutsView
               callouts={calloutsQuery.data ?? []}
@@ -635,14 +690,14 @@ export const App: React.FC = () => {
             />
           )}
 
-          {/* Full 10-100 MT5 Strategy QuantMonitor Workspace inside `策略监控` Tab */}
+          {/* Unified Pure-Obsidian 10-100 MT5 Strategy Monitor */}
           {activeTab === 'monitor' && (
             <div className="space-y-3">
               <div className="gm-panel flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-2.5">
                 <div className="flex items-center gap-2">
                   <Radio className="h-4 w-4 text-[#86D99F]" />
                   <h2 className="text-sm font-extrabold text-[#F0F5F5]">
-                    MT5 多策略量化监控中心（支持 10–100+ EA · 原生 MQ 权威结算）
+                    Trading X · MT5 多策略 EA 监控中心（支持 10–100+ 策略 · 原生 MQ 结算）
                   </h2>
                 </div>
                 <div className="flex items-center gap-1 rounded-lg bg-[#0C0C0F] p-1 text-xs">
@@ -738,10 +793,8 @@ export const App: React.FC = () => {
         </main>
       </div>
 
-      {/* Dismissible GMGN Bottom-Left Season Promo Card */}
       <ArenaPromoBanner onJoin={() => setActiveTab('rewards')} />
 
-      {/* Persistent 34px GMGN Bottom Telemetry Bar */}
       <GmgnBottomBar
         activeTab={activeTab}
         onNavigate={setActiveTab}
@@ -753,7 +806,6 @@ export const App: React.FC = () => {
         onOpenPnlShare={handleOpenPnlCardFromBar}
       />
 
-      {/* Modals */}
       <PnlShareCardModal trade={shareTrade} onClose={() => setShareTrade(null)} />
       <ConnectionModal
         open={settingsOpen}

@@ -4,9 +4,9 @@ using QuantMonitor.Api.Models;
 namespace QuantMonitor.Api.Services;
 
 /// <summary>
-/// Institutional-grade CFD Paper Trading ECN Matching Engine + GMGN-style Trenches,
-/// Smart Money Avatar Markers, Verified Callouts, and Paper Copy-Trade Engine.
-/// Thread-safe singleton backing REST endpoints and real-time SignalR ticks.
+/// Trading X — Institutional CFD Paper Trading ECN Matching Engine + Signal Radar,
+/// Top Desk Avatar Markers, Verified Callouts, Copy-Trade Engine, 5m Flash Prediction,
+/// and Weekend Historical Bar Replay.
 /// </summary>
 public sealed class PaperTradingArenaService
 {
@@ -16,6 +16,8 @@ public sealed class PaperTradingArenaService
         public required string DisplayName { get; init; }
         public required string Category { get; init; }
         public required double ContractSize { get; init; }
+        public required string ContractUnitLabel { get; init; }
+        public required double PipValuePerLotUsd { get; init; }
         public required double TickSize { get; init; }
         public required int Digits { get; init; }
         public required double BaseSpreadPts { get; init; }
@@ -23,6 +25,8 @@ public sealed class PaperTradingArenaService
         public required double SwapLongPerLot { get; init; }
         public required double SwapShortPerLot { get; init; }
         public required List<OhlcBarDto> BaseM15Bars { get; init; }
+        public string QuoteSource { get; set; } = "ECN_SIM";
+        public DateTimeOffset LastExternalQuoteUtc { get; set; } = DateTimeOffset.MinValue;
         public double Mid { get; set; }
         public double Bid { get; set; }
         public double Ask { get; set; }
@@ -77,9 +81,24 @@ public sealed class PaperTradingArenaService
         public required DateTimeOffset CreatedAtUtc { get; init; }
     }
 
+    private sealed class FlashSymbolState
+    {
+        public required string Symbol { get; init; }
+        public long RoundNumber { get; set; }
+        public long RoundStartUnix { get; set; }
+        public long RoundEndUnix { get; set; }
+        public double StrikePrice { get; set; }
+        public int UpPoolPts { get; set; }
+        public int DownPoolPts { get; set; }
+        public List<FlashBetDto> ActiveBets { get; } = [];
+        public List<FlashBetDto> SettledBets { get; } = [];
+        public List<FlashSettledRoundDto> RecentRounds { get; } = [];
+    }
+
     private readonly object _sync = new();
     private readonly Random _rng = new(20261211);
     private readonly Dictionary<string, MarketState> _markets = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FlashSymbolState> _flashStates = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<SmartTraderProfileDto> _traders = [];
     private readonly Dictionary<string, List<SmartMoneyAvatarMarkerDto>> _markersBySymbol = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<ArenaActivityItemDto> _activities = [];
@@ -95,11 +114,15 @@ public sealed class PaperTradingArenaService
     private double _peakEquity = 100_000.0;
     private double _maxDrawdownPct = 1.42;
     private bool _zeroOvernightDefault = true;
-    private int _arenaPoints = 1_850;
+    private int _arenaPoints = 2_400;
+    private int _flashWinStreak = 2;
+    private int _flashTotalWins = 5;
+    private int _flashTotalBets = 8;
     private int _tickCounter;
     private int _nextOrderSeq = 5001;
     private int _nextTaskSeq = 101;
     private int _nextCalloutSeq = 301;
+    private int _nextBetSeq = 701;
 
     public PaperTradingArenaService()
     {
@@ -109,6 +132,79 @@ public sealed class PaperTradingArenaService
         InitializeCallouts();
         InitializeUserSeedAccount();
         InitializeSeedCopyTasks();
+        InitializeFlashArenas();
+    }
+
+    /// <summary>
+    /// Anchors internal market prices to live London MT5 Terminal or live institutional feeds.
+    /// </summary>
+    public void ApplyExternalLiveQuotes(
+        IReadOnlyDictionary<string, (double Bid, double Ask, string Source)> quotes)
+    {
+        if (quotes.Count == 0) return;
+
+        lock (_sync)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var nowUnix = now.ToUnixTimeSeconds();
+            var m15Bucket = nowUnix - (nowUnix % 900);
+
+            foreach (var (symbol, q) in quotes)
+            {
+                if (!_markets.TryGetValue(symbol, out var m)) continue;
+                if (q.Bid <= 0 || q.Ask <= 0) continue;
+
+                var mid = RoundPrice((q.Bid + q.Ask) * 0.5, m.TickSize, m.Digits);
+                var prevMid = m.Mid;
+                m.Bid = RoundPrice(q.Bid, m.TickSize, m.Digits);
+                m.Ask = RoundPrice(Math.Max(q.Ask, q.Bid + m.TickSize), m.TickSize, m.Digits);
+                m.Mid = mid;
+                m.SpreadPts = Math.Max(1.0, Math.Round((m.Ask - m.Bid) / m.TickSize, 1));
+                m.QuoteSource = q.Source;
+                m.LastExternalQuoteUtc = now;
+
+                // If first external anchor differs significantly from synthetic seed, shift historical bars cleanly
+                if (prevMid > 0 && Math.Abs(mid - prevMid) / prevMid > 0.015)
+                {
+                    var ratio = mid / prevMid;
+                    for (var i = 0; i < m.BaseM15Bars.Count; i++)
+                    {
+                        var b = m.BaseM15Bars[i];
+                        m.BaseM15Bars[i] = b with
+                        {
+                            Open = RoundPrice(b.Open * ratio, m.TickSize, m.Digits),
+                            High = RoundPrice(b.High * ratio, m.TickSize, m.Digits),
+                            Low = RoundPrice(b.Low * ratio, m.TickSize, m.Digits),
+                            Close = RoundPrice(b.Close * ratio, m.TickSize, m.Digits)
+                        };
+                    }
+
+                    // Keep flash strike aligned cleanly if newly anchored
+                    if (_flashStates.TryGetValue(symbol, out var fs))
+                    {
+                        fs.StrikePrice = mid;
+                    }
+                }
+                else
+                {
+                    var last = m.BaseM15Bars[^1];
+                    if (last.Time < m15Bucket)
+                    {
+                        m.BaseM15Bars.Add(new OhlcBarDto(m15Bucket, last.Close, Math.Max(last.Close, mid), Math.Min(last.Close, mid), mid, 150));
+                        if (m.BaseM15Bars.Count > 1400) m.BaseM15Bars.RemoveAt(0);
+                    }
+                    else
+                    {
+                        m.BaseM15Bars[^1] = last with
+                        {
+                            High = Math.Max(last.High, mid),
+                            Low = Math.Min(last.Low, mid),
+                            Close = mid
+                        };
+                    }
+                }
+            }
+        }
     }
 
     public IReadOnlyList<CfdMarketTickerDto> GetMarkets(string? category = null)
@@ -152,7 +248,7 @@ public sealed class PaperTradingArenaService
                 ("伦敦流动性池扫盘准备", "SMC Sweep", "GR-S2 XHS AI"),
                 ("VWAP 均值回归触及下轨", "均线乖离", "GR-S4 VWAP Revert"),
                 ("关键前低支撑二次测试", "双底酝酿", "GR-S6 SMC Quant"),
-                ("美盘开盘前订单簿失衡", "订单流异动", "GR-S13 CVD Alpha"),
+                ("欧盘开盘前报价失衡", "点差收窄", "GR-S13 CVD Alpha"),
             };
             var breakoutTemplates = new[]
             {
@@ -160,11 +256,11 @@ public sealed class PaperTradingArenaService
                 ("4引擎 AI 委员会共识度 88%", "AI 临门一脚", "GR-S2 XHS AI"),
                 ("美指现金开盘动能加速", "放量冲关", "GR-S5 Cash Open"),
                 ("FVG 缺口回补即将完成", "SMC 结构确认", "GR-S6 SMC Quant"),
-                ("多头情绪升温聪明钱扫货", "净流入加速", "GR-S16 Meta-Voter"),
+                ("机构席位多头净流入加速", "席位扫货", "GR-S16 Meta-Voter"),
             };
             var liveTemplates = new[]
             {
-                ("放量突破主升浪已启动", "12位聪明钱同向", "GR-S2 XHS AI"),
+                ("放量突破主升浪已启动", "12家席位同向", "GR-S2 XHS AI"),
                 ("SuperTrend 翻多 + EMA 多头", "趋势加速", "GR-S1 SuperTrend"),
                 ("机构大单连续推升创新高", "主浪爆发", "GR-S5 Cash Open"),
                 ("零过夜黄金高频突破主浪", "无仓息顺势", "GR-S3 London ORB"),
@@ -257,6 +353,142 @@ public sealed class PaperTradingArenaService
         }
     }
 
+    // ================= PHASE 3: 5M FLASH PREDICT =================
+
+    public FlashArenaStateDto GetFlashState(string symbol = "XAUUSD")
+    {
+        lock (_sync)
+        {
+            var key = string.IsNullOrWhiteSpace(symbol) ? "XAUUSD" : symbol.Trim().ToUpperInvariant();
+            if (!_flashStates.TryGetValue(key, out var fs))
+            {
+                fs = _flashStates["XAUUSD"];
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var nowUnix = now.ToUnixTimeSeconds();
+            EnsureFlashRoundCurrentUnlocked(fs, nowUnix);
+
+            var market = _markets[fs.Symbol];
+            var cur = market.Mid;
+            var delta = Math.Round(cur - fs.StrikePrice, market.Digits);
+            var deltaPct = fs.StrikePrice > 0 ? Math.Round((delta / fs.StrikePrice) * 100.0, 3) : 0.0;
+            var totalPool = Math.Max(1, fs.UpPoolPts + fs.DownPoolPts);
+            var upMult = Math.Clamp(Math.Round((totalPool * 0.96) / Math.Max(fs.UpPoolPts, 100), 2), 1.25, 3.80);
+            var dnMult = Math.Clamp(Math.Round((totalPool * 0.96) / Math.Max(fs.DownPoolPts, 100), 2), 1.25, 3.80);
+
+            return new FlashArenaStateDto(
+                Symbol: fs.Symbol,
+                CurrentRoundNumber: fs.RoundNumber,
+                RoundStartUnix: fs.RoundStartUnix,
+                RoundEndUnix: fs.RoundEndUnix,
+                SecondsRemaining: Math.Max(0, (int)(fs.RoundEndUnix - nowUnix)),
+                StrikePrice: fs.StrikePrice,
+                CurrentPrice: cur,
+                PriceDelta: delta,
+                PriceDeltaPct: deltaPct,
+                UpPoolPts: fs.UpPoolPts,
+                DownPoolPts: fs.DownPoolPts,
+                UpMultiplier: upMult,
+                DownMultiplier: dnMult,
+                ArenaPoints: _arenaPoints,
+                WinStreak: _flashWinStreak,
+                TotalWins: _flashTotalWins,
+                TotalBets: _flashTotalBets,
+                ActiveBets: fs.ActiveBets.ToList(),
+                RecentBets: fs.SettledBets.Take(20).ToList(),
+                RecentRounds: fs.RecentRounds.Take(16).ToList(),
+                UpdatedAtUtc: now);
+        }
+    }
+
+    public (bool Success, string? Error, FlashBetDto? Bet, FlashArenaStateDto State) PlaceFlashBet(PlaceFlashBetRequest req)
+    {
+        lock (_sync)
+        {
+            var key = string.IsNullOrWhiteSpace(req.Symbol) ? "XAUUSD" : req.Symbol.Trim().ToUpperInvariant();
+            if (!_flashStates.TryGetValue(key, out var fs))
+            {
+                return (false, $"暂不支持 {key} 的 5m 闪电预测。", null, GetFlashState("XAUUSD"));
+            }
+
+            var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            EnsureFlashRoundCurrentUnlocked(fs, nowUnix);
+
+            if (fs.RoundEndUnix - nowUnix < 10)
+            {
+                return (false, "本轮最后 10 秒已封盘，请等待下一轮开盘。", null, GetFlashState(fs.Symbol));
+            }
+
+            var stake = Math.Clamp(req.StakePts, 10, 5000);
+            if (stake > _arenaPoints)
+            {
+                return (false, $"可用赛季积分不足（当前 {_arenaPoints} PTS）。", null, GetFlashState(fs.Symbol));
+            }
+
+            var dir = string.Equals(req.Direction, "DOWN", StringComparison.OrdinalIgnoreCase) ? "DOWN" : "UP";
+            _arenaPoints -= stake;
+            if (dir == "UP") fs.UpPoolPts += stake;
+            else fs.DownPoolPts += stake;
+
+            var totalPool = Math.Max(1, fs.UpPoolPts + fs.DownPoolPts);
+            var mult = dir == "UP"
+                ? Math.Clamp(Math.Round((totalPool * 0.96) / Math.Max(fs.UpPoolPts, 100), 2), 1.25, 3.80)
+                : Math.Clamp(Math.Round((totalPool * 0.96) / Math.Max(fs.DownPoolPts, 100), 2), 1.25, 3.80);
+
+            var bet = new FlashBetDto(
+                BetId: $"FL-{_nextBetSeq++}",
+                RoundNumber: fs.RoundNumber,
+                Symbol: fs.Symbol,
+                Direction: dir,
+                StakePts: stake,
+                StrikePrice: fs.StrikePrice,
+                LockedMultiplier: mult,
+                Status: "OPEN",
+                PayoutPts: 0,
+                PlacedUnix: nowUnix);
+
+            fs.ActiveBets.Insert(0, bet);
+            return (true, null, bet, GetFlashState(fs.Symbol));
+        }
+    }
+
+    // ================= PHASE 3: WEEKEND HISTORICAL BAR REPLAY =================
+
+    public BarReplayDatasetDto? GetBarReplayDataset(string symbol, string timeframe = "M15", int bars = 420)
+    {
+        lock (_sync)
+        {
+            var key = string.IsNullOrWhiteSpace(symbol) ? "XAUUSD" : symbol.Trim().ToUpperInvariant();
+            if (!_markets.TryGetValue(key, out var m))
+            {
+                return null;
+            }
+
+            var normTf = BarAggregator.NormalizeTimeframe(timeframe);
+            var aggregated = normTf is "M1" or "M5"
+                ? SubdivideBars(m.BaseM15Bars, normTf)
+                : BarAggregator.Aggregate(m.BaseM15Bars, normTf);
+
+            var clamped = Math.Clamp(bars, 120, 1000);
+            var sliced = aggregated.Count > clamped
+                ? aggregated.Skip(aggregated.Count - clamped).ToList()
+                : aggregated.ToList();
+
+            return new BarReplayDatasetDto(
+                Symbol: m.Symbol,
+                DisplayName: m.DisplayName,
+                Timeframe: normTf,
+                ContractSize: m.ContractSize,
+                ContractUnitLabel: m.ContractUnitLabel,
+                PipValuePerLotUsd: m.PipValuePerLotUsd,
+                SpreadPts: m.SpreadPts,
+                TickSize: m.TickSize,
+                Digits: m.Digits,
+                Bars: sliced);
+        }
+    }
+
     public PaperAccountDto GetPaperAccount()
     {
         lock (_sync)
@@ -326,7 +558,7 @@ public sealed class PaperTradingArenaService
             var post = new CalloutPostDto(
                 CalloutId: $"call-{_nextCalloutSeq++}",
                 TraderId: "self-trader",
-                Handle: "@You_QuantDesk",
+                Handle: "@You_TradingX",
                 Badge: "SELF",
                 AvatarColor: "#158FFF",
                 Initials: "ME",
@@ -337,7 +569,7 @@ public sealed class PaperTradingArenaService
                 CurrentPnlUsd: pnl,
                 CurrentReturnPct: retPct,
                 Lots: lots,
-                Content: string.IsNullOrWhiteSpace(req.Content) ? $"{symbol} {side} 实盘模拟进场验证！" : req.Content.Trim(),
+                Content: string.IsNullOrWhiteSpace(req.Content) ? $"{symbol} {side} 实仓验证进场！" : req.Content.Trim(),
                 Likes: 1,
                 Views: 1,
                 CreatedUnix: DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
@@ -370,7 +602,6 @@ public sealed class PaperTradingArenaService
                          && !string.Equals(req.Side, "SELL", StringComparison.OrdinalIgnoreCase);
             var side = isLong ? "LONG" : "SHORT";
 
-            // Authentic ECN execution: LONG fills at Ask, SHORT fills at Bid
             var fillPrice = isLong ? market.Ask : market.Bid;
             var requiredMargin = ComputeRequiredMargin(fillPrice, lots, market.ContractSize, _leverage);
             var account = BuildPaperAccountUnlocked(now);
@@ -382,7 +613,7 @@ public sealed class PaperTradingArenaService
             var openCommission = Math.Round(-3.5 * lots, 2);
             _balance = Math.Round(_balance + openCommission, 2);
 
-            var posId = $"PP-{_nextOrderSeq++}";
+            var posId = $"TX-{_nextOrderSeq++}";
             var pos = new OpenPosInternal
             {
                 PositionId = posId,
@@ -405,7 +636,6 @@ public sealed class PaperTradingArenaService
 
             _openPositions.Add(pos);
 
-            // Emit into Activity Tape & K-Line Avatar Overlay
             AddActivityAndMarkerUnlocked(
                 market: market,
                 action: side,
@@ -413,7 +643,7 @@ public sealed class PaperTradingArenaService
                 lots: lots,
                 realizedPnl: null,
                 traderId: "self-trader",
-                handle: "@You_QuantDesk",
+                handle: "@You_TradingX",
                 badge: "SELF",
                 avatarColor: "#158FFF",
                 initials: "ME",
@@ -504,13 +734,13 @@ public sealed class PaperTradingArenaService
         {
             if (_copyTasks.Count >= 10)
             {
-                return (false, "最多支持同时运行 10 个并发模拟跟单任务（与 GMGN 一致）。", null);
+                return (false, "最多支持同时运行 10 个并发模拟跟单任务。", null);
             }
 
             var target = _traders.FirstOrDefault(t => string.Equals(t.TraderId, req.TargetTraderId, StringComparison.OrdinalIgnoreCase));
             if (target is null)
             {
-                return (false, $"未找到目标聪明钱/策略: {req.TargetTraderId}", null);
+                return (false, $"未找到目标席位/策略: {req.TargetTraderId}", null);
             }
 
             var task = new CopyTaskInternal
@@ -556,9 +786,6 @@ public sealed class PaperTradingArenaService
         }
     }
 
-    /// <summary>
-    /// Advances live ECN Bid/Ask quotes, triggers SL/TP/Stop-Out checks, and emits realistic Smart Money tape flow.
-    /// </summary>
     public ArenaLiveTickDto StepLiveTick()
     {
         lock (_sync)
@@ -573,7 +800,10 @@ public sealed class PaperTradingArenaService
 
             foreach (var m in _markets.Values)
             {
-                var step = NextGaussian(_rng) * m.VolPerBar * 0.11;
+                // Apply subtle micro-tick jitter around external live anchor (smaller jitter if fresh live quote)
+                var hasFreshExternal = (now - m.LastExternalQuoteUtc) < TimeSpan.FromSeconds(25);
+                var jitterScale = hasFreshExternal ? 0.025 : 0.11;
+                var step = NextGaussian(_rng) * m.VolPerBar * jitterScale;
                 var nextMid = Math.Max(m.TickSize * 20, RoundPrice(m.Mid + step, m.TickSize, m.Digits));
                 var movePct = Math.Abs((nextMid - m.Mid) / Math.Max(m.Mid, 1e-6)) * 100.0;
                 if (movePct > biggestMoveAbs)
@@ -583,7 +813,7 @@ public sealed class PaperTradingArenaService
                 }
 
                 m.Mid = nextMid;
-                var spreadJitter = m.BaseSpreadPts * (0.85 + _rng.NextDouble() * 0.35);
+                var spreadJitter = m.BaseSpreadPts * (0.88 + _rng.NextDouble() * 0.28);
                 m.SpreadPts = Math.Round(spreadJitter, 1);
                 var halfSpread = (m.SpreadPts * m.TickSize) * 0.5;
                 m.Bid = RoundPrice(m.Mid - halfSpread, m.TickSize, m.Digits);
@@ -615,6 +845,17 @@ public sealed class PaperTradingArenaService
                 m.Vol24hUsd += _rng.Next(8_000, 65_000);
                 if (_rng.NextDouble() >= 0.48) m.Buys24h++;
                 else m.Sells24h++;
+            }
+
+            // Advance 5m Flash Prediction rounds & auto-settle on rollover
+            foreach (var fs in _flashStates.Values)
+            {
+                EnsureFlashRoundCurrentUnlocked(fs, nowUnix);
+                if (_tickCounter % 3 == 0)
+                {
+                    if (_rng.NextDouble() >= 0.48) fs.UpPoolPts += _rng.Next(20, 120);
+                    else fs.DownPoolPts += _rng.Next(20, 120);
+                }
             }
 
             // Evaluate SL / TP triggers on live paper positions
@@ -650,7 +891,7 @@ public sealed class PaperTradingArenaService
                 ExecuteCloseUnlocked(worst, 100.0, "STOP_OUT", now);
             }
 
-            // Emit 1 realistic Smart Money / EA tape trade every 2 ticks
+            // Emit 1 realistic desk / EA tape trade every 2 ticks
             ArenaActivityItemDto? latestActivity = null;
             if (_tickCounter % 2 == 0)
             {
@@ -673,10 +914,9 @@ public sealed class PaperTradingArenaService
                     avatarColor: trader.AvatarColor,
                     initials: trader.Initials,
                     winRatePct: trader.WinRatePct,
-                    note: $"{action} {lots:F2}L · WR {trader.WinRatePct:F0}%",
+                    note: $"{action} {lots:F2}L · 胜率 {trader.WinRatePct:F0}%",
                     nowUnix: nowUnix);
 
-                // Mirror to any active user Copy-Trade task for this trader (capped to avoid spamming open positions)
                 var activeCopy = _copyTasks.FirstOrDefault(t => t.Active && t.TargetTraderId == trader.TraderId);
                 if (activeCopy is not null && _openPositions.Count < 8 && _tickCounter % 18 == 0)
                 {
@@ -729,6 +969,66 @@ public sealed class PaperTradingArenaService
         }
     }
 
+    private void EnsureFlashRoundCurrentUnlocked(FlashSymbolState fs, long nowUnix)
+    {
+        const long intervalSec = 300; // 5-minute rounds
+        var bucketStart = nowUnix - (nowUnix % intervalSec);
+        if (bucketStart <= fs.RoundStartUnix) return;
+
+        // Settle previous round
+        var market = _markets[fs.Symbol];
+        var closePrice = market.Mid;
+        var outcome = closePrice > fs.StrikePrice ? "UP" : (closePrice < fs.StrikePrice ? "DOWN" : "FLAT");
+
+        fs.RecentRounds.Insert(0, new FlashSettledRoundDto(
+            RoundNumber: fs.RoundNumber,
+            Symbol: fs.Symbol,
+            OpenPrice: fs.StrikePrice,
+            ClosePrice: closePrice,
+            Outcome: outcome,
+            SettledUnix: fs.RoundEndUnix));
+        if (fs.RecentRounds.Count > 30) fs.RecentRounds.RemoveAt(fs.RecentRounds.Count - 1);
+
+        foreach (var bet in fs.ActiveBets)
+        {
+            _flashTotalBets++;
+            string status;
+            int payout;
+            if (outcome == "FLAT")
+            {
+                status = "PUSH";
+                payout = bet.StakePts;
+                _arenaPoints += payout;
+            }
+            else if (bet.Direction == outcome)
+            {
+                status = "WON";
+                payout = (int)Math.Round(bet.StakePts * bet.LockedMultiplier);
+                _arenaPoints += payout;
+                _flashTotalWins++;
+                _flashWinStreak++;
+            }
+            else
+            {
+                status = "LOST";
+                payout = 0;
+                _flashWinStreak = 0;
+            }
+
+            fs.SettledBets.Insert(0, bet with { Status = status, PayoutPts = payout });
+        }
+        fs.ActiveBets.Clear();
+        if (fs.SettledBets.Count > 40) fs.SettledBets.RemoveRange(40, fs.SettledBets.Count - 40);
+
+        // Open new 5m round
+        fs.RoundNumber++;
+        fs.RoundStartUnix = bucketStart;
+        fs.RoundEndUnix = bucketStart + intervalSec;
+        fs.StrikePrice = market.Mid;
+        fs.UpPoolPts = 900 + _rng.Next(150, 900);
+        fs.DownPoolPts = 900 + _rng.Next(150, 900);
+    }
+
     private PaperClosedTradeDto ExecuteCloseUnlocked(
         OpenPosInternal pos,
         double closePercent,
@@ -744,7 +1044,6 @@ public sealed class PaperTradingArenaService
             isFull = true;
         }
 
-        // Authentic ECN close: LONG closes at Bid, SHORT closes at Ask
         var exitPrice = pos.Side == "LONG" ? market.Bid : market.Ask;
         var dir = pos.Side == "LONG" ? 1.0 : -1.0;
         var grossPnl = Math.Round((exitPrice - pos.EntryPrice) * dir * market.ContractSize * closeLots, 2);
@@ -754,7 +1053,6 @@ public sealed class PaperTradingArenaService
         var swapPortion = pos.ZeroOvernight ? 0.0 : Math.Round(pos.Swap * (closeLots / Math.Max(pos.Lots, 0.01)), 2);
         var netPnl = Math.Round(grossPnl + totalComm + swapPortion, 2);
 
-        // Credit GrossPnl + closeCommission + swap to balance (entryCommission was deducted at open)
         _balance = Math.Round(_balance + grossPnl + closeCommission + swapPortion, 2);
 
         if (netPnl > 0)
@@ -796,7 +1094,6 @@ public sealed class PaperTradingArenaService
             pos.Commission = Math.Round(pos.Commission - entryCommPortion, 2);
         }
 
-        // Update CopyTask stats if applicable
         if (pos.SourceTag.StartsWith("COPY:", StringComparison.OrdinalIgnoreCase))
         {
             var handle = pos.SourceTag["COPY:".Length..];
@@ -814,7 +1111,7 @@ public sealed class PaperTradingArenaService
             lots: closeLots,
             realizedPnl: netPnl,
             traderId: "self-trader",
-            handle: "@You_QuantDesk",
+            handle: "@You_TradingX",
             badge: "SELF",
             avatarColor: "#158FFF",
             initials: "ME",
@@ -958,6 +1255,13 @@ public sealed class PaperTradingArenaService
             ActiveTradersCount: m.ActiveTraders,
             LongRatioPct: m.LongRatioPct,
             ContractSize: m.ContractSize,
+            ContractUnitLabel: m.ContractUnitLabel,
+            PipValuePerLotUsd: m.PipValuePerLotUsd,
+            MarginPerLot100xUsd: ComputeRequiredMargin(m.Mid, 1.0, m.ContractSize, 100),
+            MinLot: 0.01,
+            LotStep: 0.01,
+            MaxLot: 50.0,
+            QuoteSource: m.QuoteSource,
             TickSize: m.TickSize,
             Digits: m.Digits,
             Sparkline: spark,
@@ -1101,40 +1405,30 @@ public sealed class PaperTradingArenaService
 
     private static PaperCopyTaskDto ToCopyTaskDto(CopyTaskInternal t) =>
         new(
-            t.TaskId,
-            t.TargetTraderId,
-            t.TargetHandle,
-            t.TargetBadge,
-            t.SizingMode,
-            t.FixedLots,
-            t.MaxRiskUsd,
-            t.ExitMode,
-            t.CustomTpPct,
-            t.CustomSlPct,
-            t.ForceZeroOvernight,
-            t.Active,
-            t.CopiedTradesCount,
-            t.CopiedNetPnlUsd,
-            t.CreatedAtUtc);
+            t.TaskId, t.TargetTraderId, t.TargetHandle, t.TargetBadge, t.SizingMode,
+            t.FixedLots, t.MaxRiskUsd, t.ExitMode, t.CustomTpPct, t.CustomSlPct,
+            t.ForceZeroOvernight, t.Active, t.CopiedTradesCount, t.CopiedNetPnlUsd, t.CreatedAtUtc);
 
     private void InitializeMarkets()
     {
         var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var endBucket = nowUnix - (nowUnix % 900);
 
-        AddMarket("XAUUSD", "现货黄金 Spot Gold", "METALS", 2816.40, 100.0, 0.01, 2, 16.0, 2.25, -18.5, 4.2, 64, 18.4, "S1多 + S2多共振", true, "2h内无高危数据", true, 48_200_000, 1284, 814, 312, 842, endBucket, 801);
-        AddMarket("NAS100", "纳斯达克100 US Tech", "INDICES", 21420.50, 20.0, 0.25, 2, 6.0, 24.0, -24.0, 5.5, 58, 12.6, "S5多 + S6多共振", true, "美盘开盘前 45m", true, 39_600_000, 962, 695, 248, 690, endBucket, 802);
-        AddMarket("US30", "道琼斯30 Wall St", "INDICES", 44180.0, 5.0, 1.0, 1, 2.0, 38.0, -19.0, 3.0, 54, 6.2, "S11多 趋势延续", true, "2h内无高危数据", true, 21_500_000, 512, 434, 134, 380, endBucket, 803);
-        AddMarket("EURUSD", "欧元/美元 Euro", "FOREX", 1.05920, 100_000.0, 0.00001, 5, 8.0, 0.00078, -9.2, 3.1, 47, -4.8, "S7空 亚盘回归", true, "欧央行讲话 1h⚠️", false, 31_800_000, 740, 822, 195, 540, endBucket, 804);
-        AddMarket("GBPUSD", "英镑/美元 Cable", "FOREX", 1.27380, 100_000.0, 0.00001, 5, 11.0, 0.00102, -7.8, 2.4, 52, 3.5, "S8多 伦敦动能", true, "2h内无高危数据", true, 18_900_000, 480, 441, 128, 310, endBucket, 805);
-        AddMarket("USDJPY", "美元/日元 Yen", "FOREX", 152.340, 660.0, 0.001, 3, 9.0, 0.12, 11.4, -22.5, 69, 9.8, "S9多 利差顺势", true, "日央行干预警戒⚠️", false, 24_300_000, 698, 310, 176, 465, endBucket, 806);
-        AddMarket("WTI", "美国原油 Crude Oil", "ENERGY", 70.85, 1000.0, 0.01, 2, 3.0, 0.21, -8.5, 1.2, 43, -7.4, "S12空 通道压制", true, "EIA库存倒计时⚠️", false, 16_400_000, 390, 520, 118, 295, endBucket, 807);
-        AddMarket("BTCUSD", "比特币 CFD Crypto", "CRYPTO", 96450.0, 1.0, 1.0, 1, 22.0, 275.0, -35.0, -12.0, 76, 15.2, "S10多 波动率突破", true, "24/7 高波时段", true, 52_700_000, 1540, 495, 428, 1120, endBucket, 808);
+        // Pure Institutional CFD Universe (Metals, Equity Indices, Major FX, Energy — zero crypto tokens)
+        AddMarket("XAUUSD", "现货黄金 Spot Gold", "METALS", 2816.40, 100.0, "100 oz / Lot", 1.0, 0.01, 2, 16.0, 2.25, -18.5, 4.2, 64, 18.4, "S1多 + S2多共振", true, "2h内无高危数据", true, 48_200_000, 1284, 814, 312, 842, endBucket, 801);
+        AddMarket("XAGUSD", "现货白银 Spot Silver", "METALS", 31.850, 5000.0, "5,000 oz / Lot", 5.0, 0.001, 3, 18.0, 0.09, -11.2, 2.6, 61, 11.2, "白银波动率突破", true, "2h内无高危数据", true, 22_900_000, 680, 440, 184, 510, endBucket, 809);
+        AddMarket("NAS100", "纳斯达克100 US Tech", "INDICES", 21420.50, 20.0, "20 指数点 / Lot", 5.0, 0.25, 2, 6.0, 24.0, -24.0, 5.5, 58, 12.6, "S5多 + S6多共振", true, "美盘开盘前 45m", true, 39_600_000, 962, 695, 248, 690, endBucket, 802);
+        AddMarket("US30", "道琼斯30 Wall St", "INDICES", 44180.0, 5.0, "5 指数点 / Lot", 5.0, 1.0, 1, 2.0, 38.0, -19.0, 3.0, 54, 6.2, "S11多 趋势延续", true, "2h内无高危数据", true, 21_500_000, 512, 434, 134, 380, endBucket, 803);
+        AddMarket("GER40", "德国DAX40 Frankfurt", "INDICES", 20380.0, 25.0, "25 欧元/点 · Lot", 27.0, 0.5, 1, 3.0, 22.0, -16.0, 2.8, 56, 8.4, "欧盘突破主浪", true, "法兰克福主力盘", true, 26_400_000, 620, 470, 162, 430, endBucket, 810);
+        AddMarket("EURUSD", "欧元/美元 Euro", "FOREX", 1.05920, 100_000.0, "100,000 EUR / Lot", 10.0, 0.00001, 5, 8.0, 0.00078, -9.2, 3.1, 47, -4.8, "S7空 亚盘回归", true, "欧央行讲话 1h⚠️", false, 31_800_000, 740, 822, 195, 540, endBucket, 804);
+        AddMarket("GBPUSD", "英镑/美元 Cable", "FOREX", 1.27380, 100_000.0, "100,000 GBP / Lot", 10.0, 0.00001, 5, 11.0, 0.00102, -7.8, 2.4, 52, 3.5, "S8多 伦敦动能", true, "2h内无高危数据", true, 18_900_000, 480, 441, 128, 310, endBucket, 805);
+        AddMarket("USDJPY", "美元/日元 Yen", "FOREX", 152.340, 100_000.0, "100,000 USD / Lot", 6.56, 0.001, 3, 9.0, 0.12, 11.4, -22.5, 69, 9.8, "S9多 利差顺势", true, "日央行干预警戒⚠️", false, 24_300_000, 698, 310, 176, 465, endBucket, 806);
+        AddMarket("WTI", "美国原油 Crude Oil", "ENERGY", 70.85, 1000.0, "1,000 桶 / Lot", 10.0, 0.01, 2, 3.0, 0.21, -8.5, 1.2, 43, -7.4, "S12空 通道压制", true, "EIA库存倒计时⚠️", false, 16_400_000, 390, 520, 118, 295, endBucket, 807);
     }
 
     private void AddMarket(
-        string symbol, string name, string category, double endMid, double contractSize, double tick, int digits,
-        double spreadPts, double volBar, double swapL, double swapS, double longRatio, double smNet,
+        string symbol, string name, string category, double endMid, double contractSize, string unitLabel, double pipVal,
+        double tick, int digits, double spreadPts, double volBar, double swapL, double swapS, double longRatio, double smNet,
         string eaLabel, bool eaPos, string macroLabel, bool macroSafe,
         double vol24h, int buys, int sells, int viewers, int traders, long endBucket, int seed)
     {
@@ -1171,6 +1465,8 @@ public sealed class PaperTradingArenaService
             DisplayName = name,
             Category = category,
             ContractSize = contractSize,
+            ContractUnitLabel = unitLabel,
+            PipValuePerLotUsd = pipVal,
             TickSize = tick,
             Digits = digits,
             BaseSpreadPts = spreadPts,
@@ -1203,12 +1499,12 @@ public sealed class PaperTradingArenaService
             new("ea-gr-s1", "@GR_S1_SuperTrend", "GR-Quant-S1 SuperTrend+EMA", "EA", "#158FFF", "S1", "XAUUSD", true, "gr-s1-supertrend-m30", 109_840, 9.84, 9_840, 310, 49.5, 1.34, 6.9, 986, 118, 0.50, 0.50, true),
             new("tr-london-sniper", "@LondonGoldSniper", "伦敦黄金狙击手", "TOP1", "#F2C366", "LG", "XAUUSD", false, null, 142_680, 42.68, 41_200, 1_480, 66.4, 2.31, 5.4, 3_812, 214, 1.50, 1.20, true),
             new("tr-nas-ghost", "@NasdaqGhost", "美指开盘幽灵", "TOP1", "#A78BFA", "NG", "NAS100", false, null, 134_920, 34.92, 33_900, 1_020, 61.8, 1.98, 6.2, 2_640, 188, 0.50, 0.45, true),
-            new("tr-smc-king", "@SMC_LiquidityKing", "SMC流动性猎人", "KOL", "#38BDF8", "SM", "XAUUSD", false, null, 128_410, 28.41, 28_410, 0, 58.9, 1.84, 8.1, 4_520, 165, 1.10, 1.00, true),
-            new("tr-zurich-whale", "@ZurichMacroDesk", "苏黎世宏观鲸鱼", "WHALE", "#34D399", "ZM", "EURUSD", false, null, 285_400, 18.92, 44_200, 1_120, 57.2, 1.72, 4.9, 1_910, 94, 3.00, 2.50, true),
+            new("tr-smc-king", "@SMC_LiquidityKing", "SMC流动性猎人", "DESK", "#38BDF8", "SM", "XAUUSD", false, null, 128_410, 28.41, 28_410, 0, 58.9, 1.84, 8.1, 4_520, 165, 1.10, 1.00, true),
+            new("tr-zurich-whale", "@ZurichMacroDesk", "苏黎世外汇宏观席位", "PROP", "#34D399", "ZM", "EURUSD", false, null, 285_400, 18.92, 44_200, 1_120, 57.2, 1.72, 4.9, 1_910, 94, 3.00, 2.50, true),
             new("ea-gr-s3", "@GR_S3_LondonORB", "GR-S3 London Open Breakout", "EA", "#2DD4BF", "S3", "XAUUSD", true, "gr-s3-gold-london-orb", 114_250, 14.25, 14_250, 0, 53.4, 1.52, 5.1, 740, 92, 0.40, 0.40, true),
-            new("tr-zero-monk", "@ZeroSwapMonk", "零仓息日内苦行僧", "KOL", "#F472B6", "ZM", "XAUUSD", false, null, 119_300, 19.30, 19_300, 0, 63.1, 1.89, 3.8, 2_190, 152, 0.80, 0.80, true),
-            new("tr-tokyo-yen", "@TokyoCarryWhale", "东京日元套息鲸", "WHALE", "#FB923C", "TC", "USDJPY", false, null, 196_800, 16.40, 26_900, 640, 55.6, 1.61, 6.5, 1_180, 82, 2.20, 1.80, false),
-            new("tr-btc-vol", "@CryptoVolAlpha", "BTC波动率收割机", "KOL", "#FACC15", "CV", "BTCUSD", false, null, 131_100, 31.10, 30_200, 900, 52.4, 1.77, 9.2, 2_980, 136, 0.60, 0.50, true),
+            new("tr-zero-monk", "@ZeroSwapMonk", "零仓息日内苦行僧", "DESK", "#F472B6", "ZS", "XAUUSD", false, null, 119_300, 19.30, 19_300, 0, 63.1, 1.89, 3.8, 2_190, 152, 0.80, 0.80, true),
+            new("tr-tokyo-yen", "@TokyoCarryDesk", "东京日元利差席位", "PROP", "#FB923C", "TC", "USDJPY", false, null, 196_800, 16.40, 26_900, 640, 55.6, 1.61, 6.5, 1_180, 82, 2.20, 1.80, false),
+            new("tr-dax-frankfurt", "@DAX_FrankfurtDesk", "法兰克福欧指自营盘", "TOP1", "#FACC15", "DF", "GER40", false, null, 131_100, 31.10, 30_200, 900, 56.4, 1.81, 6.8, 2_380, 136, 0.60, 0.50, true),
         ]);
     }
 
@@ -1274,16 +1570,16 @@ public sealed class PaperTradingArenaService
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var xau = _markets["XAUUSD"];
         var nas = _markets["NAS100"];
-        var btc = _markets["BTCUSD"];
+        var ger = _markets["GER40"];
         var eur = _markets["EURUSD"];
 
         _callouts.AddRange([
-            new("call-101", "tr-london-sniper", "@LondonGoldSniper", "TOP1", "#F2C366", "LG", 3812, "XAUUSD", "LONG", RoundPrice(xau.Mid - 6.4, xau.TickSize, xau.Digits), 960.0, 0.96, 1.50, "伦敦早盘回踩 M30 流动性低点确认反转，零过夜止盈先看前高 +$12，绝不过夜吃仓息！", 148, 2840, now - 420, true),
-            new("call-102", "ea-gr-s2", "@GR_S2_XHS_AI", "EA", "#86D99F", "S2", 1420, "XAUUSD", "LONG", RoundPrice(xau.Mid - 4.1, xau.TickSize, xau.Digits), 246.0, 0.25, 0.60, "[自动播报] 4引擎 AI 委员会达成 3/4 多头共识（SMC Sweep + TimesFM 低波动放大），自动开仓 0.60 手，21:30 UTC 自动强平。", 94, 1920, now - 980, true),
-            new("call-103", "tr-nas-ghost", "@NasdaqGhost", "TOP1", "#A78BFA", "NG", 2640, "NAS100", "LONG", RoundPrice(nas.Mid - 42.0, nas.TickSize, nas.Digits), 420.0, 0.42, 0.50, "纳指 M15 突破亚盘区间，科技权重股盘前领涨，先拿 0.5 手底仓，跌破 VWAP 立刻止损。", 112, 2190, now - 1650, true),
-            new("call-104", "tr-smc-king", "@SMC_LiquidityKing", "KOL", "#38BDF8", "SM", 4520, "XAUUSD", "LONG", RoundPrice(xau.Mid - 8.2, xau.TickSize, xau.Digits), 902.0, 0.90, 1.10, "刚刚把 50% 仓位用一键平仓落袋了，剩下半仓推保本 SL，这种 GMGN 手感做黄金真的太丝滑了。", 216, 4610, now - 2800, true),
-            new("call-105", "tr-zurich-whale", "@ZurichMacroDesk", "WHALE", "#34D399", "ZM", 1910, "EURUSD", "SHORT", RoundPrice(eur.Mid + 0.0018, eur.TickSize, eur.Digits), 540.0, 0.54, 3.00, "欧元区 PMI 偏弱 + 美债收益率反弹，轻仓试空 EURUSD，注意 1 小时后欧央行讲话风控红灯。", 67, 1340, now - 4100, true),
-            new("call-106", "tr-btc-vol", "@CryptoVolAlpha", "KOL", "#FACC15", "CV", 2980, "BTCUSD", "LONG", RoundPrice(btc.Mid - 620, btc.TickSize, btc.Digits), 372.0, 0.37, 0.60, "BTC 波动率挤压 12 小时后放量向上，CFD 无滑点直接干，止损放在箱体中轴。", 83, 1780, now - 5400, true),
+            new("call-101", "tr-london-sniper", "@LondonGoldSniper", "TOP1", "#F2C366", "LG", 3812, "XAUUSD", "LONG", RoundPrice(xau.Mid - 6.4, xau.TickSize, xau.Digits), 960.0, 0.96, 1.50, "伦敦早盘回踩 M30 流动性低点确认反转，1.50 手（150 oz 合约）零过夜止盈先看前高 +$12，绝不过夜吃仓息！", 148, 2840, now - 420, true),
+            new("call-102", "ea-gr-s2", "@GR_S2_XHS_AI", "EA", "#86D99F", "S2", 1420, "XAUUSD", "LONG", RoundPrice(xau.Mid - 4.1, xau.TickSize, xau.Digits), 246.0, 0.25, 0.60, "[EA 实仓同步] 4引擎 AI 委员会达成 3/4 多头共识（SMC Sweep + TimesFM 低波动放大），自动开仓 0.60 手，21:30 UTC 自动强平。", 94, 1920, now - 980, true),
+            new("call-103", "tr-nas-ghost", "@NasdaqGhost", "TOP1", "#A78BFA", "NG", 2640, "NAS100", "LONG", RoundPrice(nas.Mid - 42.0, nas.TickSize, nas.Digits), 420.0, 0.42, 0.50, "纳指 M15 突破亚盘区间，先拿 0.50 手底仓（每点价值 $10），跌破 VWAP 立刻止损。", 112, 2190, now - 1650, true),
+            new("call-104", "tr-smc-king", "@SMC_LiquidityKing", "DESK", "#38BDF8", "SM", 4520, "XAUUSD", "LONG", RoundPrice(xau.Mid - 8.2, xau.TickSize, xau.Digits), 902.0, 0.90, 1.10, "刚刚把 50% 黄金仓位用一键分批平仓落袋了，剩下 0.55 手推保本 SL，Trading X 的手数与保证金计算非常精准。", 216, 4610, now - 2800, true),
+            new("call-105", "tr-zurich-whale", "@ZurichMacroDesk", "PROP", "#34D399", "ZM", 1910, "EURUSD", "SHORT", RoundPrice(eur.Mid + 0.0018, eur.TickSize, eur.Digits), 540.0, 0.54, 3.00, "欧元区 PMI 偏弱 + 美债收益率反弹，3.00 标准手（30万欧元合约）做空 EURUSD，注意 1 小时后欧央行讲话风控红灯。", 67, 1340, now - 4100, true),
+            new("call-106", "tr-dax-frankfurt", "@DAX_FrankfurtDesk", "TOP1", "#FACC15", "DF", 2380, "GER40", "LONG", RoundPrice(ger.Mid - 34.0, ger.TickSize, ger.Digits), 510.0, 0.51, 0.60, "法兰克福开盘放量突破前日高点，GER40 点差仅 3 pts，0.60 手顺势跟进看欧洲午盘延续。", 83, 1780, now - 5400, true),
         ]);
     }
 
@@ -1294,7 +1590,6 @@ public sealed class PaperTradingArenaService
         var bars = xau.BaseM15Bars;
         var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-        // Seed 8 realistic zero-swap historical paper trades for immediate PnL card & report testing
         double runningBal = _initialCapital;
         var seedPnls = new[] { 640.0, -290.0, 820.0, 415.0, -340.0, 1180.0, -210.0, 745.0 };
         for (var i = 0; i < seedPnls.Length; i++)
@@ -1312,7 +1607,7 @@ public sealed class PaperTradingArenaService
 
             _closedTrades.Add(new PaperClosedTradeDto(
                 TradeId: $"TR-SEED-{i + 1}",
-                PositionId: $"PP-SEED-{i + 1}",
+                PositionId: $"TX-SEED-{i + 1}",
                 Symbol: "XAUUSD",
                 Side: isLong ? "LONG" : "SHORT",
                 Lots: lots,
@@ -1335,10 +1630,9 @@ public sealed class PaperTradingArenaService
         _balance = runningBal;
         _peakEquity = runningBal;
 
-        // Seed 2 live open paper positions (XAUUSD & NAS100) so right-panel quick close 10/25/50/100% works immediately
         _openPositions.Add(new OpenPosInternal
         {
-            PositionId = "PP-LIVE-1",
+            PositionId = "TX-LIVE-1",
             Symbol = "XAUUSD",
             Side = "LONG",
             Lots = 0.60,
@@ -1356,7 +1650,7 @@ public sealed class PaperTradingArenaService
 
         _openPositions.Add(new OpenPosInternal
         {
-            PositionId = "PP-LIVE-2",
+            PositionId = "TX-LIVE-2",
             Symbol = "NAS100",
             Side = "LONG",
             Lots = 0.25,
@@ -1410,6 +1704,47 @@ public sealed class PaperTradingArenaService
             CopiedNetPnlUsd = 1_445.00,
             CreatedAtUtc = DateTimeOffset.UtcNow.AddDays(-3)
         });
+    }
+
+    private void InitializeFlashArenas()
+    {
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        const long interval = 300;
+        var bucketStart = nowUnix - (nowUnix % interval);
+
+        foreach (var sym in new[] { "XAUUSD", "NAS100", "EURUSD", "WTI" })
+        {
+            var m = _markets[sym];
+            var fs = new FlashSymbolState
+            {
+                Symbol = sym,
+                RoundNumber = bucketStart / interval,
+                RoundStartUnix = bucketStart,
+                RoundEndUnix = bucketStart + interval,
+                StrikePrice = m.Mid,
+                UpPoolPts = 1280 + _rng.Next(100, 600),
+                DownPoolPts = 1140 + _rng.Next(100, 600)
+            };
+
+            // Seed 12 recent 5-minute settled rounds (bead road)
+            var p = m.Mid;
+            for (var i = 1; i <= 12; i++)
+            {
+                var diff = (NextGaussian(_rng) * m.VolPerBar * 0.45);
+                var openP = RoundPrice(p - diff, m.TickSize, m.Digits);
+                var closeP = RoundPrice(p, m.TickSize, m.Digits);
+                fs.RecentRounds.Add(new FlashSettledRoundDto(
+                    RoundNumber: fs.RoundNumber - i,
+                    Symbol: sym,
+                    OpenPrice: openP,
+                    ClosePrice: closeP,
+                    Outcome: closeP >= openP ? "UP" : "DOWN",
+                    SettledUnix: bucketStart - (i - 1) * interval));
+                p = openP;
+            }
+
+            _flashStates[sym] = fs;
+        }
     }
 
     private static IReadOnlyList<OhlcBarDto> SubdivideBars(IReadOnlyList<OhlcBarDto> m15Bars, string tf)

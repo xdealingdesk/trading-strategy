@@ -14,7 +14,7 @@ export const SparklineSvg: React.FC<SparklineSvgProps> = ({
   height = 30,
 }) => {
   if (!data || data.length < 2) {
-    return <div className="h-[30px] w-[112px] rounded bg-slate-800/40" />;
+    return <div className="h-[30px] w-[112px] rounded bg-[#22242A]" />;
   }
 
   const min = Math.min(...data);
@@ -28,7 +28,7 @@ export const SparklineSvg: React.FC<SparklineSvgProps> = ({
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
 
-  const stroke = positive ? '#10b981' : '#f43f5e';
+  const stroke = positive ? '#86D99F' : '#F26682';
   const fillId = `spark-${positive ? 'up' : 'dn'}-${data.length}-${Math.round(min * 10)}`;
   const areaPoints = `${pad},${height - pad} ${points.join(' ')} ${width - pad},${height - pad}`;
 

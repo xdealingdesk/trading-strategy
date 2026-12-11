@@ -1,8 +1,11 @@
 import { buildApiUrl, type ConnectionConfig } from './connection';
 import type {
+  BarReplayDatasetDto,
   BattleTerminalResponseDto,
   CalloutPostDto,
   CfdMarketTickerDto,
+  FlashArenaStateDto,
+  FlashBetDto,
   PaperAccountDto,
   PaperClosedTradeDto,
   PaperCopyTaskDto,
@@ -161,5 +164,23 @@ export const arenaApi = {
         method: 'POST',
         body: JSON.stringify(payload),
       },
+    ),
+
+  getFlashState: (conn: ConnectionConfig, symbol = 'XAUUSD') =>
+    requestJson<FlashArenaStateDto>(`/api/arena/flash?symbol=${encodeURIComponent(symbol)}`, conn),
+
+  placeFlashBet: (
+    conn: ConnectionConfig,
+    payload: { symbol: string; direction: 'UP' | 'DOWN'; stakePts: number },
+  ) =>
+    requestJson<{ bet: FlashBetDto; state: FlashArenaStateDto }>('/api/arena/flash/bet', conn, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getBarReplay: (conn: ConnectionConfig, symbol: string, tf = 'M15', bars = 420) =>
+    requestJson<BarReplayDatasetDto>(
+      `/api/arena/replay/${encodeURIComponent(symbol)}?tf=${encodeURIComponent(tf)}&bars=${bars}`,
+      conn,
     ),
 };

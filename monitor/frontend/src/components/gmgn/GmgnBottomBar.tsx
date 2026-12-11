@@ -5,7 +5,6 @@ import {
   CandlestickChart,
   Copy,
   Flame,
-  Megaphone,
   Radio,
   ShieldCheck,
   Wallet,
@@ -18,6 +17,8 @@ export type GmfxTab =
   | 'trenches'
   | 'markets'
   | 'terminal'
+  | 'flash'
+  | 'replay'
   | 'callouts'
   | 'copytrade'
   | 'monitor'
@@ -73,10 +74,11 @@ export const GmgnBottomBar: React.FC<GmgnBottomBarProps> = ({
       {/* Left Quick Drawers (exact GMGN bottom dock ergonomics) */}
       <div className="flex items-center gap-1 overflow-x-auto">
         {[
-          { id: 'trenches', label: '战壕', icon: Flame },
-          { id: 'markets', label: '热门', icon: Activity },
-          { id: 'terminal', label: '终端', icon: CandlestickChart },
-          { id: 'callouts', label: '喊单', icon: Megaphone },
+          { id: 'trenches', label: '异动雷达', icon: Flame },
+          { id: 'markets', label: 'CFD行情', icon: Activity },
+          { id: 'terminal', label: '交易终端', icon: CandlestickChart },
+          { id: 'flash', label: '5m预测', icon: Flame },
+          { id: 'replay', label: 'K线回放', icon: Activity },
           { id: 'copytrade', label: '跟单', icon: Copy },
           { id: 'monitor', label: 'EA监控', icon: Radio },
           { id: 'portfolio', label: `持仓(${paperAccount?.openPositionsCount ?? 0})`, icon: Wallet },

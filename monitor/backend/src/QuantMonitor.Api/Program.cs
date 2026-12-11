@@ -43,6 +43,7 @@ else
 }
 
 builder.Services.AddHostedService<LiveBroadcastService>();
+builder.Services.AddHostedService<LiveQuoteBridgeService>();
 
 builder.Services.AddCors(options =>
 {
@@ -280,6 +281,23 @@ app.MapPost("/api/paper/positions/{positionId}/modify", (string positionId, Quan
 {
     var (ok, err, pos) = arena.ModifyPaperPosition(positionId, req);
     return ok ? Results.Ok(pos) : Results.NotFound(new { error = err });
+});
+
+// ================= PHASE 3: 5M FLASH PREDICT & WEEKEND BAR REPLAY =================
+
+app.MapGet("/api/arena/flash", (string? symbol, PaperTradingArenaService arena) =>
+    Results.Ok(arena.GetFlashState(symbol ?? "XAUUSD")));
+
+app.MapPost("/api/arena/flash/bet", (QuantMonitor.Api.Models.PlaceFlashBetRequest req, PaperTradingArenaService arena) =>
+{
+    var (ok, err, bet, state) = arena.PlaceFlashBet(req);
+    return ok ? Results.Ok(new { bet, state }) : Results.BadRequest(new { error = err, state });
+});
+
+app.MapGet("/api/arena/replay/{symbol}", (string symbol, string? tf, int? bars, PaperTradingArenaService arena) =>
+{
+    var dataset = arena.GetBarReplayDataset(symbol, tf ?? "M15", bars ?? 420);
+    return dataset is null ? Results.NotFound(new { error = $"Unknown symbol '{symbol}'." }) : Results.Ok(dataset);
 });
 
 // ================= SIGNALR REAL-TIME HUB =================

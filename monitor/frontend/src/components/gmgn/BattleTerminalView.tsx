@@ -408,11 +408,11 @@ export const BattleTerminalView: React.FC<BattleTerminalViewProps> = ({
                 </span>
               </div>
               <div className="font-mono-num mt-0.5 flex flex-wrap items-center gap-3 text-[11px] text-[#757E80]">
-                <span>👁 {m.onlineViewers} 盯盘</span>
+                <span>合约 <b className="text-[#F0F5F5]">{m.contractUnitLabel}</b></span>
+                <span>点值 <b className="text-[#F2C366]">${m.pipValuePerLotUsd.toFixed(2)}/pt</b></span>
                 <span>点差 <b className="text-[#86D99F]">{m.spreadPts} pts</b></span>
-                <span>ATR(14) <b className="text-[#F0F5F5]">{m.atr14}</b></span>
-                <span>24h 模拟额 <b className="text-[#F0F5F5]">{fmtCompactUsd(m.vol24hUsd)}</b></span>
-                <span>EA 共振 <b className="text-[#86D99F]">{audit.eaResonanceLabel}</b></span>
+                <span>1手保证金(100x) <b className="text-[#F0F5F5]">${Math.round(m.marginPerLot100xUsd).toLocaleString()}</b></span>
+                <span>报价源 <b className="text-[#86D99F]">{m.quoteSource === 'LONDON_MT5' ? '伦敦MT5直连' : m.quoteSource === 'LIVE_FEED' ? '全球实时报价' : '伦敦ECN引擎'}</b></span>
               </div>
             </div>
           </div>
@@ -484,7 +484,7 @@ export const BattleTerminalView: React.FC<BattleTerminalViewProps> = ({
                   showSmartAvatars ? 'gm-pill-yellow' : 'bg-[#1A1B1F] text-[#757E80]'
                 }`}
               >
-                <Flame className="h-3 w-3" /> 聪明钱头像 ({positionedAvatars.length})
+                <Flame className="h-3 w-3" /> 顶级席位头像 ({positionedAvatars.length})
               </button>
             </div>
           </div>
@@ -582,9 +582,9 @@ export const BattleTerminalView: React.FC<BattleTerminalViewProps> = ({
               {[
                 { id: 'activity', label: `实时成交 (${terminal.recentActivity.length})` },
                 { id: 'positions', label: `我的持仓 (${terminal.userOpenPositions.length})` },
-                { id: 'traders', label: `聪明钱 & EA (${terminal.topTradersOnSymbol.length})` },
+                { id: 'traders', label: `顶级席位 & EA (${terminal.topTradersOnSymbol.length})` },
                 { id: 'history', label: `历史报表 (${terminal.userClosedTrades.length})` },
-                { id: 'callouts', label: `品种喊单 (${terminal.symbolCallouts.length})` },
+                { id: 'callouts', label: `实仓观点 (${terminal.symbolCallouts.length})` },
               ].map((t) => (
                 <button
                   key={t.id}
@@ -944,7 +944,7 @@ export const BattleTerminalView: React.FC<BattleTerminalViewProps> = ({
               <div className="font-bold text-[#F26682]">{m.sells24h}</div>
             </div>
             <div className="text-right">
-              <div className="text-[#757E80]">聪明钱净流</div>
+              <div className="text-[#757E80]">机构净流</div>
               <div className={`font-bold ${audit.smartMoneyNetLots >= 0 ? 'text-[#86D99F]' : 'text-[#F26682]'}`}>
                 {audit.smartMoneyNetLots >= 0 ? '+' : ''}
                 {audit.smartMoneyNetLots}L
@@ -1104,11 +1104,24 @@ export const BattleTerminalView: React.FC<BattleTerminalViewProps> = ({
                   : `${execTab === 'BUY' ? '极速模拟做多' : '极速模拟做空'} ${m.symbol} (${parsedLots} Lot)`}
               </button>
 
-              {/* GMGN-style Micro Fee & Margin Summary Row */}
-              <div className="font-mono-num flex items-center justify-between border-t border-[#22242A] pt-2 text-[10px] text-[#757E80]">
-                <span>保证金 {fmtUsd(estMargin)}</span>
-                <span>点差约 {fmtUsd(estSpreadCost)}</span>
-                <span className="text-[#86D99F]">ECN 真实滑点</span>
+              {/* CFD Contract & Margin Calculator Row */}
+              <div className="font-mono-num space-y-1 border-t border-[#22242A] pt-2 text-[10.5px] text-[#757E80]">
+                <div className="flex justify-between">
+                  <span>合约总量 / 点值</span>
+                  <span className="text-[#F0F5F5]">
+                    {(parsedLots * m.contractSize).toLocaleString()} · ${(parsedLots * m.pipValuePerLotUsd).toFixed(2)}/pt
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span>所需保证金 ({leverage}x)</span>
+                  <span className="font-bold text-[#F2C366]">{fmtUsd(estMargin)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>预估点差 / 佣金</span>
+                  <span className="text-[#86D99F]">
+                    {fmtUsd(estSpreadCost)} · {fmtUsd(3.5 * parsedLots)}
+                  </span>
+                </div>
               </div>
             </div>
           ) : (

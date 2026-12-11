@@ -22,7 +22,7 @@ public sealed record CfdAuditDto(
 public sealed record CfdMarketTickerDto(
     string Symbol,
     string DisplayName,
-    string Category,         // "METALS" | "INDICES" | "FOREX" | "ENERGY" | "CRYPTO"
+    string Category,         // "METALS" | "INDICES" | "FOREX" | "ENERGY"
     double Bid,
     double Ask,
     double Mid,
@@ -42,6 +42,13 @@ public sealed record CfdMarketTickerDto(
     int ActiveTradersCount,
     double LongRatioPct,
     double ContractSize,
+    string ContractUnitLabel,
+    double PipValuePerLotUsd,
+    double MarginPerLot100xUsd,
+    double MinLot,
+    double LotStep,
+    double MaxLot,
+    string QuoteSource,      // "LONDON_MT5" | "LIVE_FEED" | "ECN_SIM"
     double TickSize,
     int Digits,
     double[] Sparkline,
@@ -289,3 +296,65 @@ public sealed record ArenaLiveTickDto(
     ArenaActivityItemDto? LatestActivity,
     string? SurgeToastMessage,
     DateTimeOffset EmittedAtUtc);
+
+// ================= PHASE 3: 5M FLASH PREDICT & WEEKEND BAR REPLAY DTOs =================
+
+public sealed record FlashSettledRoundDto(
+    long RoundNumber,
+    string Symbol,
+    double OpenPrice,
+    double ClosePrice,
+    string Outcome,          // "UP" | "DOWN" | "FLAT"
+    long SettledUnix);
+
+public sealed record FlashBetDto(
+    string BetId,
+    long RoundNumber,
+    string Symbol,
+    string Direction,        // "UP" | "DOWN"
+    int StakePts,
+    double StrikePrice,
+    double LockedMultiplier,
+    string Status,           // "OPEN" | "WON" | "LOST" | "PUSH"
+    int PayoutPts,
+    long PlacedUnix);
+
+public sealed record FlashArenaStateDto(
+    string Symbol,
+    long CurrentRoundNumber,
+    long RoundStartUnix,
+    long RoundEndUnix,
+    int SecondsRemaining,
+    double StrikePrice,
+    double CurrentPrice,
+    double PriceDelta,
+    double PriceDeltaPct,
+    int UpPoolPts,
+    int DownPoolPts,
+    double UpMultiplier,
+    double DownMultiplier,
+    int ArenaPoints,
+    int WinStreak,
+    int TotalWins,
+    int TotalBets,
+    IReadOnlyList<FlashBetDto> ActiveBets,
+    IReadOnlyList<FlashBetDto> RecentBets,
+    IReadOnlyList<FlashSettledRoundDto> RecentRounds,
+    DateTimeOffset UpdatedAtUtc);
+
+public sealed record PlaceFlashBetRequest(
+    string Symbol,
+    string Direction,        // "UP" | "DOWN"
+    int StakePts);
+
+public sealed record BarReplayDatasetDto(
+    string Symbol,
+    string DisplayName,
+    string Timeframe,
+    double ContractSize,
+    string ContractUnitLabel,
+    double PipValuePerLotUsd,
+    double SpreadPts,
+    double TickSize,
+    int Digits,
+    IReadOnlyList<OhlcBarDto> Bars);

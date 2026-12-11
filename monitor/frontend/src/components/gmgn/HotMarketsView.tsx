@@ -23,12 +23,11 @@ interface HotMarketsViewProps {
 }
 
 const CATEGORIES = [
-  { id: 'ALL', label: '全市场' },
+  { id: 'ALL', label: '全部 CFD' },
   { id: 'METALS', label: '贵金属' },
-  { id: 'INDICES', label: '美股指数' },
-  { id: 'FOREX', label: '外汇' },
-  { id: 'ENERGY', label: '原油' },
-  { id: 'CRYPTO', label: '加密CFD' },
+  { id: 'INDICES', label: '欧美股指' },
+  { id: 'FOREX', label: '主要外汇' },
+  { id: 'ENERGY', label: '能源大宗' },
 ];
 
 export const HotMarketsView: React.FC<HotMarketsViewProps> = ({
@@ -110,8 +109,9 @@ export const HotMarketsView: React.FC<HotMarketsViewProps> = ({
         <table className="w-full min-w-[1120px] border-collapse text-left text-xs">
           <thead>
             <tr className="border-b border-[#23252C] bg-[#111214] text-[10.5px] font-semibold uppercase tracking-wider text-[#757E80]">
-              <th className="px-3.5 py-2.5">品种 / 时段状态</th>
+              <th className="px-3.5 py-2.5">品种 / 合约规格</th>
               <th className="px-2.5 py-2.5 text-right">买价 / 卖价 (点差)</th>
+              <th className="px-2.5 py-2.5 text-right">点值 / 1手保证金</th>
               <th onClick={() => toggleSort('change5mPct')} className="cursor-pointer px-2.5 py-2.5 text-right hover:text-white">
                 5m{sortIcon('change5mPct')}
               </th>
@@ -123,16 +123,13 @@ export const HotMarketsView: React.FC<HotMarketsViewProps> = ({
               </th>
               <th className="px-2.5 py-2.5 text-right">走势</th>
               <th onClick={() => toggleSort('vol24hUsd')} className="cursor-pointer px-2.5 py-2.5 text-right hover:text-white">
-                24h 模拟成交额{sortIcon('vol24hUsd')}
+                24h 成交额{sortIcon('vol24hUsd')}
               </th>
               <th onClick={() => toggleSort('tx24h')} className="cursor-pointer px-2.5 py-2.5 text-right hover:text-white">
                 多/空单比{sortIcon('tx24h')}
               </th>
-              <th onClick={() => toggleSort('onlineViewers')} className="cursor-pointer px-2.5 py-2.5 text-right hover:text-white">
-                盯盘人数{sortIcon('onlineViewers')}
-              </th>
-              <th className="px-2.5 py-2.5">CFD 环境安检</th>
-              <th className="sticky right-0 bg-[#111214] px-3.5 py-2.5 text-right">闪电下单</th>
+              <th className="px-2.5 py-2.5">CFD 交易环境</th>
+              <th className="sticky right-0 bg-[#111214] px-3.5 py-2.5 text-right">闪电手数下单</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#1E2027]">
@@ -160,7 +157,7 @@ export const HotMarketsView: React.FC<HotMarketsViewProps> = ({
                         </span>
                       </div>
                       <div className="mt-0.5 text-[10.5px] text-[#757E80]">
-                        {m.displayName} · {m.audit.eaResonanceLabel}
+                        {m.displayName} · <span className="font-mono-num text-[#C4CCCC]">{m.contractUnitLabel}</span>
                       </div>
                     </div>
                   </div>
@@ -171,6 +168,11 @@ export const HotMarketsView: React.FC<HotMarketsViewProps> = ({
                     {fmtPrice(m.bid, m.symbol)} / {fmtPrice(m.ask, m.symbol)}
                   </div>
                   <div className="text-[10px] text-[#86D99F]">点差 {m.spreadPts} pts</div>
+                </td>
+
+                <td className="font-mono-num px-2.5 py-2.5 text-right">
+                  <div className="font-bold text-[#F0F5F5]">${m.pipValuePerLotUsd.toFixed(2)}/pt</div>
+                  <div className="text-[10px] text-[#757E80]">保证金 ${Math.round(m.marginPerLot100xUsd).toLocaleString()}</div>
                 </td>
 
                 {[m.change5mPct, m.change1hPct, m.change24hPct].map((val, cIdx) => (
@@ -206,11 +208,6 @@ export const HotMarketsView: React.FC<HotMarketsViewProps> = ({
                   </div>
                 </td>
 
-                <td className="font-mono-num px-2.5 py-2.5 text-right text-[#C4CCCC]">
-                  <div>👁 {m.onlineViewers}</div>
-                  <div className="text-[10px] text-[#757E80]">{m.activeTradersCount} 持仓</div>
-                </td>
-
                 <td className="px-2.5 py-2.5">
                   <div className="font-mono-num flex flex-wrap gap-1 text-[9.5px]">
                     <span
@@ -218,7 +215,7 @@ export const HotMarketsView: React.FC<HotMarketsViewProps> = ({
                         m.audit.smartMoneyNetLots >= 0 ? 'gm-pill-green' : 'gm-pill-red'
                       }`}
                     >
-                      SM {m.audit.smartMoneyNetLots >= 0 ? '+' : ''}
+                      席位 {m.audit.smartMoneyNetLots >= 0 ? '+' : ''}
                       {m.audit.smartMoneyNetLots}L
                     </span>
                     <span className="gm-pill-yellow rounded px-1.5 py-0.5">ADR {m.audit.adrUsedPct}%</span>

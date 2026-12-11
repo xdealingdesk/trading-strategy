@@ -49,7 +49,7 @@ export const CalloutsView: React.FC<CalloutsViewProps> = ({
           <div className="flex items-center gap-2">
             <Megaphone className="h-4 w-4 text-[#F2C366]" />
             <h2 className="text-sm font-extrabold text-[#F0F5F5]">
-              实盘模拟喊单广场（强制绑定真实持仓，零嘴炮 P 图）
+              Trading X 实仓观点广场（强制绑定真实 CFD 持仓，零嘴炮 P 图）
             </h2>
           </div>
 

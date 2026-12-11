@@ -378,7 +378,7 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource
         CreateMarket("EURUSD", startPrice: 1.0580, tickSize: 0.00001, contractVal: 100000.0, volPerBar: 0.00085, drift: 0.000004, endBucket, seed: 104);
         CreateMarket("GBPUSD", startPrice: 1.2720, tickSize: 0.00001, contractVal: 100000.0, volPerBar: 0.00110, drift: -0.000003, endBucket, seed: 105);
         CreateMarket("USDJPY", startPrice: 151.80, tickSize: 0.001, contractVal: 660.0, volPerBar: 0.13, drift: 0.0012, endBucket, seed: 106);
-        CreateMarket("BTCUSD", startPrice: 94200.0, tickSize: 1.0, contractVal: 1.0, volPerBar: 290.0, drift: 2.2, endBucket, seed: 107);
+        CreateMarket("XAGUSD", startPrice: 31.40, tickSize: 0.001, contractVal: 5000.0, volPerBar: 0.09, drift: 0.0011, endBucket, seed: 107);
         CreateMarket("WTI", startPrice: 70.40, tickSize: 0.01, contractVal: 1000.0, volPerBar: 0.22, drift: 0.0015, endBucket, seed: 108);
 
         var presets = new List<StrategySeed>
@@ -394,7 +394,7 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource
             new("gr-s7-eur-asian-fade", "EURUSD Asian Range Fade", 881007, @"demo\GR", 20262107, "EURUSD", "M30", "Mean-Reversion", 50_000, 1.20, 0.59, 0.96, 128, false, 1007),
             new("gr-s8-gbp-london-impulse", "GBPUSD London Macro Impulse", 881008, @"demo\GR", 20262108, "GBPUSD", "H1", "London-Breakout", 50_000, 1.00, 0.47, 1.42, 74, false, 1008),
             new("gr-s9-usdjpy-yield-trend", "USDJPY Rate-Diff Trend", 881009, @"demo\GR", 20262109, "USDJPY", "H1", "Trend-Following", 75_000, 1.10, 0.44, 1.58, 68, false, 1009),
-            new("gr-s10-btc-vol-expansion", "BTCUSD Volatility Squeeze", 881010, @"demo\GR", 20262110, "BTCUSD", "H1", "Vol-Breakout", 100_000, 0.30, 0.45, 1.65, 82, false, 1010),
+            new("gr-s10-silver-vol-expansion", "XAGUSD Silver Volatility Squeeze", 881010, @"demo\GR", 20262110, "XAGUSD", "H1", "Vol-Breakout", 100_000, 0.25, 0.46, 1.62, 82, false, 1010),
             new("gr-s11-us30-opening-drive", "US30 Institutional Drive", 881011, @"demo\GR", 20262111, "US30", "M30", "Momentum", 80_000, 0.35, 0.52, 1.18, 88, false, 1011),
             new("gr-s12-wti-inventory-alpha", "WTI Crude Intraday Channel", 881012, @"demo\GR", 20262112, "WTI", "H1", "Commodity-CTA", 60_000, 0.40, 0.43, 1.22, 64, false, 1012),
             new("gr-s13-gold-orderflow-delta", "Gold CVD Footprint Alpha", 881013, @"demo\GR", 20262113, "XAUUSD", "M15", "OrderFlow", 100_000, 0.35, 0.39, 1.12, 165, false, 1013),

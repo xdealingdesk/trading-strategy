@@ -8,7 +8,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { CalloutPostDto, CfdMarketTickerDto } from '../../types/arena';
-import { fmtCompactUsd, fmtPct, fmtPrice, fmtUsd } from '../../lib/format';
+import { fmtPct, fmtPrice, fmtUsd } from '../../lib/format';
 
 interface GmgnLeftDockProps {
   markets: CfdMarketTickerDto[];
@@ -64,7 +64,7 @@ export const GmgnLeftDock: React.FC<GmgnLeftDockProps> = ({
             {[
               { id: 'featured', label: '精选' },
               { id: 'hot', label: '热门' },
-              { id: 'smart', label: '聪明钱' },
+              { id: 'smart', label: '席位' },
               { id: 'ea', label: 'EA' },
             ].map((t) => (
               <button
@@ -134,8 +134,8 @@ export const GmgnLeftDock: React.FC<GmgnLeftDockProps> = ({
                         {m.category}
                       </span>
                     </div>
-                    <div className="truncate text-[10px] text-[#757E80]">
-                      V {fmtCompactUsd(m.vol24hUsd)} · 👁 {m.onlineViewers}
+                    <div className="truncate font-mono-num text-[10px] text-[#757E80]">
+                      {m.contractUnitLabel} · 点值 ${m.pipValuePerLotUsd}
                     </div>
                   </div>
                   <div className="text-right">
@@ -160,8 +160,8 @@ export const GmgnLeftDock: React.FC<GmgnLeftDockProps> = ({
                     </span>
                     <span className="text-[#5D6466]">·</span>
                     <span className={m.audit.smartMoneyNetLots >= 0 ? 'text-[#86D99F]' : 'text-[#F26682]'}>
-                      SM{m.audit.smartMoneyNetLots >= 0 ? '+' : ''}
-                      {m.audit.smartMoneyNetLots}
+                      席位{m.audit.smartMoneyNetLots >= 0 ? '+' : ''}
+                      {m.audit.smartMoneyNetLots}L
                     </span>
                     <span className="text-[#5D6466]">·</span>
                     <span className="text-[#F2C366]">ADR{m.audit.adrUsedPct}%</span>
@@ -190,7 +190,7 @@ export const GmgnLeftDock: React.FC<GmgnLeftDockProps> = ({
         <div className="flex items-center justify-between border-b border-[#22242A] px-2.5 py-2">
           <div className="flex items-center gap-1.5">
             <Megaphone className="h-3.5 w-3.5 text-[#F2C366]" />
-            <span className="text-xs font-bold text-[#F0F5F5]">喊单</span>
+            <span className="text-xs font-bold text-[#F0F5F5]">实仓观点</span>
             <div className="ml-1 flex items-center gap-1 text-[10px]">
               <button
                 type="button"

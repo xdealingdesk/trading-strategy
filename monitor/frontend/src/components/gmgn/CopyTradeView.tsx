@@ -88,7 +88,7 @@ export const CopyTradeView: React.FC<CopyTradeViewProps> = ({
             <table className="w-full min-w-[660px] border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-[#22242A] bg-[#111214] text-[10.5px] uppercase whitespace-nowrap text-[#757E80]">
-                  <th className="px-3 py-2">状态 / 目标聪明钱</th>
+                  <th className="px-3 py-2">状态 / 目标席位</th>
                   <th className="px-2 py-2">仓位模式</th>
                   <th className="px-2 py-2">离场策略</th>
                   <th className="px-2 py-2 text-center">零过夜</th>
@@ -187,7 +187,7 @@ export const CopyTradeView: React.FC<CopyTradeViewProps> = ({
             <div className="flex items-center gap-2">
               <Trophy className="h-4 w-4 text-[#F2C366]" />
               <h3 className="text-sm font-extrabold text-[#F0F5F5]">
-                精选可跟单聪明钱 &amp; 官方认证量化 EA 榜
+                精选可跟单顶级席位 &amp; 官方认证量化 EA 榜
               </h3>
             </div>
             <span className="text-[11px] text-[#757E80]">全部基于服务端权威结算，零 P 图</span>

@@ -33,13 +33,13 @@ export const ArenaPromoBanner: React.FC<ArenaPromoBannerProps> = ({ onJoin }) =>
 
       <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#86D99F]">
         <Trophy className="h-3.5 w-3.5" />
-        <span>GMFX · S1 模拟交易大奖赛</span>
+        <span>Trading X · S1 模拟交易大奖赛</span>
       </div>
       <div className="mt-1 text-sm font-extrabold leading-tight text-white">
-        送 $100K 零过夜模拟考级账户
+        送 $100K 零过夜 CFD 考级账户
       </div>
       <div className="mt-0.5 text-[11px] text-[#C4CCCC]">
-        周榜 Top 10 瓜分 Prop 考级券 + 实盘体验金
+        周榜 Top 10 赢 Prop 考级券 + 实盘体验金
       </div>
 
       <div className="mt-2.5 flex items-center justify-between gap-2">
