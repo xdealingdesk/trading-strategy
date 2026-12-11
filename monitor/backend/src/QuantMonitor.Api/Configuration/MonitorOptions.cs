@@ -37,6 +37,9 @@ public sealed class AuthOptions
 {
     public bool RequireApiKey { get; set; }
     public string ApiKey { get; set; } = string.Empty;
+    public bool RequireSupabaseAuth { get; set; }
+    public string SupabaseProjectUrl { get; set; } = string.Empty;
+    public int JwksCacheMinutes { get; set; } = 10;
 }
 
 public sealed class CorsOptions
@@ -54,12 +57,13 @@ public sealed class CorsOptions
 public sealed class Mt5ManagerOptions
 {
     public string Server { get; set; } = string.Empty;
+    public string ServerLabel { get; set; } = "GoldenRiverHolding-Trade";
     public ulong Login { get; set; }
     public string Password { get; set; } = string.Empty;
-    public string GroupMask { get; set; } = "demo\\GR*";
+    public string GroupMask { get; set; } = @"GR\Test\STP_TEST";
     public List<ulong> ExplicitLogins { get; set; } = [];
-    public int HistoryDays { get; set; } = 180;
-    public uint ConnectTimeoutMs { get; set; } = 15000;
+    public int HistoryDays { get; set; } = 365;
+    public uint ConnectTimeoutMs { get; set; } = 30000;
     public bool GroupByMagic { get; set; } = true;
     public string SdkDllDirectory { get; set; } = "libs/mt5";
     public Dictionary<string, StrategyLabelOverride> StrategyLabels { get; set; } = new(StringComparer.OrdinalIgnoreCase);

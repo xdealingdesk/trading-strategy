@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { Session } from '@supabase/supabase-js';
 import {
   Activity,
   Award,
@@ -9,20 +10,25 @@ import {
   FastForward,
   Flame,
   GitCompare,
+  LogIn,
+  LogOut,
   Megaphone,
   Plus,
   Radio,
   Search,
   Settings,
   Trophy,
+  UserCheck,
   Wallet,
   Zap,
 } from 'lucide-react';
 import {
+  buildApiUrl,
   loadConnectionConfig,
   saveConnectionConfig,
   type ConnectionConfig,
 } from './lib/connection';
+import { getSupabaseClient } from './lib/supabase';
 import { quantApi } from './lib/api';
 import { arenaApi } from './lib/arenaApi';
 import { useLiveMonitor } from './hooks/useLiveMonitor';
@@ -51,10 +57,150 @@ import { MultiStrategyComparePanel } from './components/MultiStrategyComparePane
 import { StrategyDetailView } from './components/StrategyDetailView';
 import { ConnectionModal } from './components/ConnectionModal';
 import { Mt5PoolModal } from './components/Mt5PoolModal';
+import { SupabaseAuthGate } from './components/SupabaseAuthGate';
+
+interface AuthConfigResponse {
+  requireSupabaseAuth: boolean;
+  supabaseProjectUrl: string;
+  mode: string;
+  groupMask: string;
+}
 
 export const App: React.FC = () => {
-  const queryClient = useQueryClient();
   const [conn, setConn] = useState<ConnectionConfig>(() => loadConnectionConfig());
+  const [session, setSession] = useState<Session | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authBypassed, setAuthBypassed] = useState(false);
+  const [forceLoginScreen, setForceLoginScreen] = useState(false);
+  const [authCfg, setAuthCfg] = useState<AuthConfigResponse>({
+    requireSupabaseAuth: false,
+    supabaseProjectUrl: 'https://lpbkwfywwwyfbxinkuxd.supabase.co',
+    mode: 'Live',
+    groupMask: 'GR\\Test\\STP_TEST',
+  });
+
+  useEffect(() => {
+    let active = true;
+    fetch(buildApiUrl('/api/auth/config', conn.apiBaseUrl))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: AuthConfigResponse | null) => {
+        if (active && data) setAuthCfg(data);
+      })
+      .catch(() => {
+        // Non-fatal fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, [conn.apiBaseUrl]);
+
+  const syncSupabaseSession = useCallback(() => {
+    const sb = getSupabaseClient();
+    if (!sb) {
+      setSession(null);
+      setAuthReady(true);
+      return () => {};
+    }
+
+    sb.auth.getSession().then(({ data }) => {
+      setSession(data.session ?? null);
+      setAuthReady(true);
+    });
+
+    const {
+      data: { subscription },
+    } = sb.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession ?? null);
+      if (nextSession) {
+        setForceLoginScreen(false);
+        setAuthBypassed(false);
+      }
+    });
+
+    return () => subscription.unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    return syncSupabaseSession();
+  }, [syncSupabaseSession]);
+
+  const handleSignOut = useCallback(async () => {
+    const sb = getSupabaseClient();
+    if (sb) {
+      await sb.auth.signOut();
+    }
+    setSession(null);
+    setAuthBypassed(false);
+    setForceLoginScreen(true);
+  }, []);
+
+  if (!authReady) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0C0C0F] text-xs font-semibold text-[#757E80]">
+        正在连接 Supabase Auth 与伦敦 MT5 节点...
+      </div>
+    );
+  }
+
+  const mustShowLogin = forceLoginScreen || (!session && (authCfg.requireSupabaseAuth || !authBypassed));
+  if (mustShowLogin) {
+    return (
+      <SupabaseAuthGate
+        requireStrictAuth={authCfg.requireSupabaseAuth}
+        onSkipPreview={
+          authCfg.requireSupabaseAuth
+            ? undefined
+            : () => {
+                setForceLoginScreen(false);
+                setAuthBypassed(true);
+              }
+        }
+        onAuthenticated={() => {
+          setForceLoginScreen(false);
+          setAuthBypassed(false);
+          syncSupabaseSession();
+        }}
+      />
+    );
+  }
+
+  return (
+    <TradingXWorkspace
+      conn={conn}
+      onUpdateConn={setConn}
+      session={session}
+      groupMask={authCfg.groupMask}
+      onOpenLogin={() => setForceLoginScreen(true)}
+      onSignOut={handleSignOut}
+    />
+  );
+};
+
+interface TradingXWorkspaceProps {
+  conn: ConnectionConfig;
+  onUpdateConn: (next: ConnectionConfig) => void;
+  session: Session | null;
+  groupMask: string;
+  onOpenLogin: () => void;
+  onSignOut: () => Promise<void>;
+}
+
+const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
+  conn: rawConn,
+  onUpdateConn,
+  session,
+  groupMask,
+  onOpenLogin,
+  onSignOut,
+}) => {
+  const queryClient = useQueryClient();
+  const conn = useMemo<ConnectionConfig>(
+    () => ({
+      apiBaseUrl: rawConn.apiBaseUrl,
+      apiKey: session?.access_token || rawConn.apiKey,
+    }),
+    [rawConn.apiBaseUrl, rawConn.apiKey, session?.access_token],
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Global Navigation & Layout State
@@ -535,6 +681,31 @@ export const App: React.FC = () => {
             </button>
           )}
 
+          {session?.user?.email ? (
+            <div className="hidden items-center gap-1 rounded-lg border border-[#86D99F]/35 bg-[#121D18] px-2 py-1 text-[11px] sm:inline-flex">
+              <UserCheck className="h-3.5 w-3.5 text-[#86D99F]" />
+              <span className="max-w-[140px] truncate font-semibold text-[#F0F5F5]">
+                {session.user.email}
+              </span>
+              <button
+                type="button"
+                onClick={() => void onSignOut()}
+                title="退出 Supabase 登录"
+                className="ml-1 rounded p-0.5 text-[#757E80] transition hover:text-[#F26682]"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenLogin}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#86D99F]/45 bg-[#86D99F]/15 px-2.5 py-1.5 text-[11px] font-extrabold text-[#86D99F] transition hover:bg-[#86D99F] hover:text-[#0C0C0F]"
+            >
+              <LogIn className="h-3.5 w-3.5" /> 登录
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
@@ -728,7 +899,9 @@ export const App: React.FC = () => {
                           healthQuery.data?.mt5Connected ? 'bg-[#86D99F] animate-pulse' : 'bg-[#F2C366]'
                         }`}
                       />
-                      MT5 实盘直连 · {healthQuery.data?.mt5Server || 'GoldenRiverHolding-Trade'}
+                      {healthQuery.data?.mode === 'Live'
+                        ? `MT5 Manager 原生扫描 · ${groupMask}`
+                        : `MT5 实盘直连 · ${healthQuery.data?.mt5Server || 'GoldenRiverHolding-Trade'}`}
                     </span>
                   ) : (
                     <span className="rounded-full border border-[#2A2D36] bg-[#18191E] px-2.5 py-0.5 text-[10.5px] font-bold text-[#757E80]">
@@ -742,7 +915,8 @@ export const App: React.FC = () => {
                     onClick={() => setPoolModalOpen(true)}
                     className="inline-flex items-center gap-1 rounded-lg border border-[#86D99F]/45 bg-[#86D99F]/15 px-2.5 py-1 text-xs font-extrabold text-[#86D99F] transition hover:bg-[#86D99F] hover:text-[#0C0C0F]"
                   >
-                    <Plus className="h-3.5 w-3.5" /> 接入/管理真实 MT5 账号
+                    <Plus className="h-3.5 w-3.5" />{' '}
+                    {healthQuery.data?.mode === 'Live' ? '查看 Manager 扫描池' : '接入/管理真实 MT5 账号'}
                   </button>
                   <div className="flex items-center gap-1 rounded-lg bg-[#0C0C0F] p-1 text-xs">
                   <button
@@ -854,11 +1028,11 @@ export const App: React.FC = () => {
       <PnlShareCardModal trade={shareTrade} onClose={() => setShareTrade(null)} />
       <ConnectionModal
         open={settingsOpen}
-        config={conn}
+        config={rawConn}
         onClose={() => setSettingsOpen(false)}
         onSave={(next) => {
           saveConnectionConfig(next);
-          setConn(next);
+          onUpdateConn(next);
           void queryClient.invalidateQueries();
         }}
       />
@@ -867,6 +1041,8 @@ export const App: React.FC = () => {
         accounts={mt5PoolQuery.data ?? []}
         loading={mt5PoolQuery.isFetching}
         defaultServer={healthQuery.data?.mt5Server || 'GoldenRiverHolding-Trade'}
+        isNativeManagerMode={healthQuery.data?.mode === 'Live'}
+        groupMask={groupMask}
         onClose={() => setPoolModalOpen(false)}
         onRefresh={() => {
           void queryClient.invalidateQueries({ queryKey: ['mt5-pool'] });

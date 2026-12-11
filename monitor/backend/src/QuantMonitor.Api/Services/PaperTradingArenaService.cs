@@ -154,6 +154,14 @@ public sealed class PaperTradingArenaService
                 if (!_markets.TryGetValue(symbol, out var m)) continue;
                 if (q.Bid <= 0 || q.Ask <= 0) continue;
 
+                // Never overwrite a fresh native London MT5 quote with a delayed public fallback quote
+                if (!string.Equals(q.Source, "LONDON_MT5", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(m.QuoteSource, "LONDON_MT5", StringComparison.OrdinalIgnoreCase)
+                    && (now - m.LastExternalQuoteUtc) < TimeSpan.FromSeconds(45))
+                {
+                    continue;
+                }
+
                 var mid = RoundPrice((q.Bid + q.Ask) * 0.5, m.TickSize, m.Digits);
                 var prevMid = m.Mid;
                 m.Bid = RoundPrice(q.Bid, m.TickSize, m.Digits);

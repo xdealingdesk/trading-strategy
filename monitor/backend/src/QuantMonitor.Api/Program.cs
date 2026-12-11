@@ -5,8 +5,19 @@ using Microsoft.Extensions.Options;
 using QuantMonitor.Api.Configuration;
 using QuantMonitor.Api.DataSources;
 using QuantMonitor.Api.Hubs;
+using QuantMonitor.Api.Security;
 using QuantMonitor.Api.Services;
 using QuantMonitor.Api.Storage;
+
+// Dedicated isolated Windows Service mode for running live S1/S2 strategies completely decoupled from API
+if (args.Contains("--strategy-runner-service", StringComparer.OrdinalIgnoreCase))
+{
+    var runnerBuilder = Host.CreateApplicationBuilder(args);
+    runnerBuilder.Services.AddWindowsService(opts => opts.ServiceName = "TradingXStrategyRunner");
+    runnerBuilder.Services.AddHostedService<StrategyRunnerServiceHost>();
+    await runnerBuilder.Build().RunAsync();
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -32,6 +43,7 @@ builder.Services.AddSignalR().AddJsonProtocol(o =>
 builder.Services.AddSingleton<SnapshotRepository>();
 builder.Services.AddSingleton<PaperTradingArenaService>();
 builder.Services.AddSingleton<Mt5AccountPoolStore>();
+builder.Services.AddSingleton<SupabaseJwtVerifier>();
 
 // Bind strictly read-only DataSource lazily from resolved Monitor:Mode ("RealMt5" | "Live" | "Demo")
 builder.Services.AddSingleton<RealMt5BridgeDataSource>();
@@ -81,16 +93,24 @@ var app = builder.Build();
 
 app.UseCors("QuantMonitorCors");
 
-// Optional constant-time Bearer / X-API-Key guard for production deployments
+// Optional constant-time API-Key or Supabase ES256 JWKS JWT guard for production deployments
 app.Use(async (context, next) =>
 {
     var opts = context.RequestServices.GetRequiredService<IOptions<MonitorOptions>>().Value;
     var path = context.Request.Path;
 
-    if (!opts.Auth.RequireApiKey
-        || string.IsNullOrWhiteSpace(opts.Auth.ApiKey)
+    if (HttpMethods.IsOptions(context.Request.Method)
         || path.StartsWithSegments("/api/health", StringComparison.OrdinalIgnoreCase)
-        || HttpMethods.IsOptions(context.Request.Method))
+        || path.StartsWithSegments("/api/auth/config", StringComparison.OrdinalIgnoreCase))
+    {
+        await next();
+        return;
+    }
+
+    var requireApiKey = opts.Auth.RequireApiKey && !string.IsNullOrWhiteSpace(opts.Auth.ApiKey);
+    var requireSupabase = opts.Auth.RequireSupabaseAuth && !string.IsNullOrWhiteSpace(opts.Auth.SupabaseProjectUrl);
+
+    if (!requireApiKey && !requireSupabase)
     {
         await next();
         return;
@@ -117,15 +137,32 @@ app.Use(async (context, next) =>
         provided = qToken.ToString().Trim();
     }
 
-    var expectedBytes = Encoding.UTF8.GetBytes(opts.Auth.ApiKey);
-    var providedBytes = Encoding.UTF8.GetBytes(provided);
-    var authorized = expectedBytes.Length == providedBytes.Length
+    // 1. Check static API Key (if configured)
+    var authorized = false;
+    if (requireApiKey)
+    {
+        var expectedBytes = Encoding.UTF8.GetBytes(opts.Auth.ApiKey);
+        var providedBytes = Encoding.UTF8.GetBytes(provided);
+        authorized = expectedBytes.Length == providedBytes.Length
                      && CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
+    }
+
+    // 2. Check Supabase ES256/RS256 JWKS JWT (if configured)
+    if (!authorized && requireSupabase && !string.IsNullOrWhiteSpace(provided))
+    {
+        var verifier = context.RequestServices.GetRequiredService<SupabaseJwtVerifier>();
+        var (valid, principal, _) = await verifier.ValidateAsync(provided, context.RequestAborted);
+        if (valid && principal is not null)
+        {
+            authorized = true;
+            context.Items["SupabasePrincipal"] = principal;
+        }
+    }
 
     if (!authorized)
     {
         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-        await context.Response.WriteAsJsonAsync(new { error = "Unauthorized. Provide a valid Bearer token or X-API-Key." });
+        await context.Response.WriteAsJsonAsync(new { error = "Unauthorized. Please sign in with Supabase or provide a valid Bearer token." });
         return;
     }
 
@@ -133,6 +170,14 @@ app.Use(async (context, next) =>
 });
 
 // ================= REST API ENDPOINTS =================
+
+app.MapGet("/api/auth/config", (IOptions<MonitorOptions> opts) => Results.Ok(new
+{
+    requireSupabaseAuth = opts.Value.Auth.RequireSupabaseAuth,
+    supabaseProjectUrl = opts.Value.Auth.SupabaseProjectUrl,
+    mode = opts.Value.Mode,
+    groupMask = opts.Value.Mt5Manager.GroupMask
+}));
 
 app.MapGet("/api/health", async (IMt5MonitorDataSource ds, CancellationToken ct) =>
     Results.Ok(await ds.GetHealthAsync(ct)));
@@ -224,6 +269,11 @@ app.MapGet("/api/portfolio/compare", async (string? ids, IMt5MonitorDataSource d
 // ================= REAL MT5 STRATEGY POOL MANAGEMENT (READ-ONLY INVESTOR LOGINS) =================
 app.MapGet("/api/mt5/pool", async (IMt5MonitorDataSource ds, Mt5AccountPoolStore poolStore, CancellationToken ct) =>
 {
+    if (ds is LiveMt5ManagerDataSource liveDs)
+    {
+        return Results.Ok(await liveDs.GetPoolAccountsAsync(ct));
+    }
+
     if (ds is RealMt5BridgeDataSource realDs)
     {
         return Results.Ok(await realDs.GetPoolAccountsAsync(ct));

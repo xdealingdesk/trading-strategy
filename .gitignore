@@ -12,6 +12,8 @@ appsettings.*.Local.json
 real_mt5_accounts.json
 real_mt5_snapshot.json
 tradingx_live_quotes.json
+live_runners_config.json
+status_*.json
 
 # Proprietary MetaQuotes SDK Binaries (never commit)
 monitor/backend/libs/mt5/*.dll
