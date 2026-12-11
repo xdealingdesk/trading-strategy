@@ -16,8 +16,9 @@
   22/22 运行。全部是影子模式（真实信号、虚拟成交、零真实订单），有看门狗守护。后端和新的「策略库」页面已经接上。
 - **回测如实**：加上真实成本后，两年都盈利的只有 3 个实例，全是黄金上的趋势跟踪；马丁和网格在黄金上 2026 年触发了
   回撤熔断。产品不宣传「能盈利」，只把历史回测和影子盘实时战绩并排给用户比较。
-- **还没做的**：代码已提交到分支 `feat/trading-x-production-review`，未推送；Web 前后端没部署。Python runner 的去留、
-  是否真实出单、生产配置、法务文案、服务器备份需要你决定（第 7 节）。服务器系统盘已按你的要求扩到 200 GB。
+- **已上线**：代码已合并到 `main` 并推送；后端和前端已于 12-11 16:19–16:22 UTC 上线（第 6 节有回滚步骤）。
+  服务器系统盘已按你的要求扩到 200 GB。
+- **还没做的**：生产环境还没有管理员账号；Python runner 的去留、是否真实出单、法务文案、服务器备份需要你决定（第 7 节）。
 
 ## 1. 玩法对标：币圈「战壕」→ 保证金交易（CFD）
 
@@ -280,7 +281,7 @@ GMGN 类产品的核心是三件事：**更早看到机会**（战壕、热门�
 - 遥测与流水写在 SYSTEM 账户的 `MetaQuotes\Terminal\Common\Files`，与 `QuantMonitorApi` 服务是同一账户，后端直接读取：
   `tx_strategy_<magic>.json`（约 15 秒）、`tx_signals_*.csv`、`tx_trades_*.csv`、`tradingx_live_quotes.json`（1 秒）、
   `tx_market_symbols.json`（合约规格）、`tx_backtests.json`（回测结果）。格式见 `mql5/README.md`。
-- S1-Trad 终端、Python runner、监控 API、Caddy **都没有改动**。
+- S1-Trad 终端、Python runner、Caddy **都没有改动**；监控 API 在 12-11 16:19 UTC 升级到新版本（见第 6 节）。
 - 资源：空闲内存约 0.9–2.1 GB。系统盘原来只有 30 GiB（C 盘只剩约 3.4 GB），12-11 15:47 UTC 按你的要求扩到 200 GiB：
   C 盘现在 199.5 GB，可用约 173 GB。**这块盘没有任何快照备份。** 若要「一账户一终端」，还需升级实例（每个终端占
   140–350 MB 内存）。
@@ -299,18 +300,36 @@ GMGN 类产品的核心是三件事：**更早看到机会**（战壕、热门�
   （42 条，替换了 1.3.0 的结果）；没有遗留含登录信息的临时启动配置。
 - 12-11 15:47 UTC（按你的要求）：系统盘 EBS 卷 `vol-08117b8296f2f1a4a` 从 30 GiB 扩到 200 GiB（gp3，IOPS 和吞吐不变），
   C 盘分区扩到 199.5 GB。过程中 S1、TX-Host 两个终端和两个服务都没有中断。EBS 卷只能扩大，不能缩小。
-- 只启动和停止过我自己启动的进程（探针终端、TX-Host、回测终端）。
+- 12-11 16:19 UTC（按你的要求上线）：监控 API 升级到 `main` 的版本。
+  - 新目录 `C:\MT5-Quant\Monitor\releases\api-83ccb19`：只上传了有变化的 6 个文件，其余 344 个（.NET 10.0.16 运行时和依赖）
+    与旧版逐字节相同，全部校验过 SHA-256。服务 `QuantMonitorApi` 的启动路径改到新目录，停机 9 秒。
+  - `TradingXStrategyRunner` 服务仍然运行旧目录 `C:\MT5-Quant\Monitor\app` 里的程序，没有改动；旧目录里的文件和配置也都没改。
+  - 新目录的配置 = 旧配置，另外做了这几处改动：
+    - 加了 `PublishedStrategyIds`：`mt5-500090`、`mt5-500091`，以及它们带 magic 的 ID。
+    - 加了 `StrategyLibrary`：`Enabled=true`，`TelemetryDir` 指向 SYSTEM 账户的 `Common\Files`。
+    - SDK 路径改为新目录。
+    - CORS 白名单删掉了 `https://tradingx-arena.netlify.app`。这个站点并不存在，任何人都能注册这个名字。
+    - 删掉了已废弃的 `AllowNetlifyPreviewSubdomains`。
+  - 切换前备份了 `quant_monitor.db`，备份在 `C:\MT5-Quant\Monitor\backup\before-api-83ccb19_20261211-161921`。
+  - 新增竞技场数据库 `C:\MT5-Quant\Monitor\data\arena_live.db`。
+  - 上线后核对：MT5 Manager 已连接；策略库 21/21 在线；快照照常每 5 分钟写入。
+  - 回滚：运行 `sc.exe config QuantMonitorApi binPath= "C:\MT5-Quant\Monitor\app\QuantMonitor.Api.exe --urls http://127.0.0.1:5080 --environment Production"`，
+    然后重启服务。快照表结构没变，旧版可以直接读同一个数据库。
+- 12-11 16:20 UTC：用 Netlify CLI 把前端发布到 `trading-x-arena`。这是手动发布，站点没有接 Git 自动部署。
+  16:22 UTC 又发布了一次修正：字体不再内联成 `data:` 地址，之前会被新的 CSP（`font-src 'self'`）拦截。
+- 只启动和停止过我自己启动的进程（探针终端、TX-Host、回测终端），以及上线时按上面步骤重启的 `QuantMonitorApi`。
 
 **本机**
 - 便携终端 `D:\projects\tradingview-mcp\mt5-instances\GoldenRiver-S2-10000012`：加了两个指向本仓库的目录联接用于编译；
   MetaEditor 多次编译、日志有追加；启动和结束过我自己的终端进程。
 - 联调时临时启动过本地后端（Development + 演示数据）和前端开发服务器，已停止；临时启动配置已删除。
 
-**仓库**：所有改动提交在分支 `feat/trading-x-production-review`，**没有推送，也没有合并到 `main`**（见第 3、4 节）。
+**仓库**：所有改动已合并到 `main` 并推送到 GitHub（见第 3、4 节）。注意这个仓库是**公开的**。
 
 ## 7. 需要你决定的事项
 
-1. **合并与上线**：改动在分支 `feat/trading-x-production-review` 上，没有推送，也没有合并；Web 前后端也没有部署。
+1. **上线**：已完成（第 6 节）。Netlify 站点没有接 Git，以后前端改动要手动发布；
+   也可以在 Netlify 接上本仓库（基础目录 `monitor/frontend`），推送到 `main` 就会自动发布。
 2. **Python runner**：它在两个 REAL 模式账户上无锁运行，并且用一个终端在两个账户之间来回切换登录。
    建议停用，改由经过回测的原生 EA 接管。这会影响真实交易，必须由你执行或明确授权（步骤见 `mql5/README.md`）。
 3. **策略库是否真实出单**：目前全部是影子盘。要真实出单，需要 Demo 账户（最佳）或按风险分组的独立账户
@@ -319,13 +338,15 @@ GMGN 类产品的核心是三件事：**更早看到机会**（战壕、热门�
    （会产生少量快照存储费用）。
 5. **法务审阅**：风险披露和首次访问确认文案（代码里已标注需法务审阅）、闪电预测是否保留、跟单与排行榜的表述、
    目标地区限制。
-6. **生产配置**：后端要设置 `Monitor:Mode`、认证（Supabase 项目地址或 API key）、`Monitor:AllowedOrigins`（正式前端域名）、
+6. **生产配置**（生产已配好，只差 `AdminUserIds`，见第 9 项）：后端要设置 `Monitor:Mode`、认证（Supabase 项目地址或 API key）、`Monitor:AllowedOrigins`（正式前端域名）、
    `Monitor:AdminUserIds`、`Monitor:PublishedStrategyIds`、`Monitor:AllowedMt5Servers`、`StrategyLibrary:Enabled=true`
    和 `StrategyLibrary:TelemetryDir`；前端构建要设置 `VITE_API_BASE_URL`、`VITE_SUPABASE_URL`、`VITE_SUPABASE_PUBLISHABLE_KEY`。
    认证或模式配置不完整时服务拒绝启动；公开名单为空时，非管理员看不到任何策略账户，竞技场里也没有策略交易员。这两点都是有意的。
 7. **域名**：生产 API 目前用 `sslip.io`，建议换正式域名并配证书。
-8. **监控数据**：用 `PublishedStrategyIds` 只公开真实策略账户，并清理历史脏快照。
-9. **管理员认定**：生产只用 `AdminUserIds`（Supabase 用户 ID）。`AdminEmails` 只在确认 Supabase 开启了邮箱验证之后再用。
+8. **监控数据**：公开名单已设为两个策略账户（500090、500091）；组里其余 142 个测试账户只有管理员能看到。历史脏快照还没清理。
+9. **管理员认定**：生产目前**没有管理员**（`AdminUserIds` 为空），账户池管理等后台功能暂时没人能用。
+   请提供你的 Supabase 用户 ID（Supabase 控制台 → Authentication → Users → User UID）加进 `AdminUserIds`，
+   或者在 Supabase 里把你账号的 `app_metadata.role` 设为 `admin`。`AdminEmails` 只在确认 Supabase 开启了邮箱验证之后再用。
 10. **Supabase**：把正式前端域名加进 Auth 的跳转地址白名单（「忘记密码」要用）。
 11. **账户池密码**：仍是明文存储，因为 Python 轮询程序要读。停用 Python runner 后可以改成加密存储。
 12. **合约与参数**：竞技场的合约规格是自定的，和券商不一致（例如 NAS100 竞技场每点每手 20 美元，券商约 1 美元；跟单已按
