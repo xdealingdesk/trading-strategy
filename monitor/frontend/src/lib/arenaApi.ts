@@ -1,186 +1,113 @@
-import { buildApiUrl, type ConnectionConfig } from './connection';
+import { requestJson } from './http';
 import type {
+  ArenaConfigDto,
+  AuthMeDto,
   BarReplayDatasetDto,
   BattleTerminalResponseDto,
   CalloutPostDto,
   CfdMarketTickerDto,
+  CreateCopyTaskRequest,
   FlashArenaStateDto,
   FlashBetDto,
+  LeaderboardEntryDto,
+  ModifyPositionRequest,
   PaperAccountDto,
   PaperClosedTradeDto,
   PaperCopyTaskDto,
   PaperPositionDto,
+  PlaceOrderRequest,
   SmartTraderProfileDto,
   TrenchesBoardDto,
 } from '../types/arena';
 
-async function requestJson<T>(
-  path: string,
-  conn: ConnectionConfig,
-  init?: RequestInit,
-): Promise<T> {
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-  };
-  if (conn.apiKey) {
-    headers.Authorization = `Bearer ${conn.apiKey}`;
-  }
+const enc = encodeURIComponent;
 
-  const res = await fetch(buildApiUrl(path, conn.apiBaseUrl), {
-    ...init,
-    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
-  });
-
-  if (!res.ok) {
-    let msg = res.statusText;
-    try {
-      const errJson = (await res.json()) as { error?: string };
-      if (errJson?.error) msg = errJson.error;
-    } catch {
-      // ignore
-    }
-    throw new Error(msg || `HTTP ${res.status}`);
-  }
-  return (await res.json()) as T;
-}
-
+/**
+ * Arena + paper-trading REST API. The bearer token is attached by lib/http.ts.
+ * Mutations are validated by the server and rejected with `{ error }`; that text arrives as ApiError.message.
+ */
 export const arenaApi = {
-  getMarkets: (conn: ConnectionConfig, category = 'ALL') =>
-    requestJson<CfdMarketTickerDto[]>(`/api/arena/markets?category=${encodeURIComponent(category)}`, conn),
+  getMe: (signal?: AbortSignal) => requestJson<AuthMeDto>('/api/auth/me', { signal }),
 
-  getTrenches: (conn: ConnectionConfig, category = 'ALL') =>
-    requestJson<TrenchesBoardDto>(`/api/arena/trenches?category=${encodeURIComponent(category)}`, conn),
+  getConfig: (signal?: AbortSignal) => requestJson<ArenaConfigDto>('/api/arena/config', { signal }),
 
-  getTerminal: (conn: ConnectionConfig, symbol: string, tf = 'M15', bars = 260) =>
-    requestJson<BattleTerminalResponseDto>(
-      `/api/arena/terminal/${encodeURIComponent(symbol)}?tf=${encodeURIComponent(tf)}&bars=${bars}`,
-      conn,
-    ),
+  getLeaderboard: (mode: string, limit = 50, signal?: AbortSignal) =>
+    requestJson<LeaderboardEntryDto[]>(`/api/arena/leaderboard?mode=${enc(mode)}&limit=${limit}`, { signal }),
 
-  getTraders: (conn: ConnectionConfig) =>
-    requestJson<SmartTraderProfileDto[]>('/api/arena/traders', conn),
+  getMarkets: (category = 'ALL', signal?: AbortSignal) =>
+    requestJson<CfdMarketTickerDto[]>(`/api/arena/markets?category=${enc(category)}`, { signal }),
 
-  getCallouts: (conn: ConnectionConfig, symbol = 'ALL', limit = 60) =>
-    requestJson<CalloutPostDto[]>(
-      `/api/arena/callouts?symbol=${encodeURIComponent(symbol)}&limit=${limit}`,
-      conn,
-    ),
+  getTrenches: (category = 'ALL', signal?: AbortSignal) =>
+    requestJson<TrenchesBoardDto>(`/api/arena/trenches?category=${enc(category)}`, { signal }),
 
-  createCallout: (
-    conn: ConnectionConfig,
-    payload: { symbol: string; side: string; content: string; positionId?: string },
-  ) =>
-    requestJson<CalloutPostDto>('/api/arena/callouts', conn, {
-      method: 'POST',
-      body: JSON.stringify(payload),
+  getTerminal: (symbol: string, tf = 'M15', bars = 260, signal?: AbortSignal) =>
+    requestJson<BattleTerminalResponseDto>(`/api/arena/terminal/${enc(symbol)}?tf=${enc(tf)}&bars=${bars}`, {
+      signal,
     }),
 
-  getCopyTasks: (conn: ConnectionConfig) =>
-    requestJson<PaperCopyTaskDto[]>('/api/arena/copy-tasks', conn),
+  getTraders: (signal?: AbortSignal) => requestJson<SmartTraderProfileDto[]>('/api/arena/traders', { signal }),
 
-  createCopyTask: (
-    conn: ConnectionConfig,
-    payload: {
-      targetTraderId: string;
-      sizingMode: string;
-      fixedLots: number;
-      maxRiskUsd: number;
-      exitMode: string;
-      customTpPct?: number | null;
-      customSlPct?: number | null;
-      forceZeroOvernight: boolean;
-    },
-  ) =>
-    requestJson<PaperCopyTaskDto>('/api/arena/copy-tasks', conn, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  getCallouts: (symbol = 'ALL', limit = 60, signal?: AbortSignal) =>
+    requestJson<CalloutPostDto[]>(`/api/arena/callouts?symbol=${enc(symbol)}&limit=${limit}`, { signal }),
 
-  toggleCopyTask: (conn: ConnectionConfig, taskId: string, active: boolean) =>
+  createCallout: (payload: { symbol: string; side: string; content: string; positionId?: string }) =>
+    requestJson<CalloutPostDto>('/api/arena/callouts', { method: 'POST', json: payload }),
+
+  getCopyTasks: (signal?: AbortSignal) => requestJson<PaperCopyTaskDto[]>('/api/arena/copy-tasks', { signal }),
+
+  createCopyTask: (payload: CreateCopyTaskRequest) =>
+    requestJson<PaperCopyTaskDto>('/api/arena/copy-tasks', { method: 'POST', json: payload }),
+
+  toggleCopyTask: (taskId: string, active: boolean) =>
     requestJson<{ taskId: string; active: boolean }>(
-      `/api/arena/copy-tasks/${encodeURIComponent(taskId)}/toggle?active=${active}`,
-      conn,
+      `/api/arena/copy-tasks/${enc(taskId)}/toggle?active=${active ? 'true' : 'false'}`,
       { method: 'POST' },
     ),
 
-  deleteCopyTask: (conn: ConnectionConfig, taskId: string) =>
-    requestJson<{ deleted: string }>(`/api/arena/copy-tasks/${encodeURIComponent(taskId)}`, conn, {
-      method: 'DELETE',
-    }),
+  deleteCopyTask: (taskId: string) =>
+    requestJson<{ deleted: string }>(`/api/arena/copy-tasks/${enc(taskId)}`, { method: 'DELETE' }),
 
-  getPaperAccount: (conn: ConnectionConfig) =>
-    requestJson<PaperAccountDto>('/api/paper/account', conn),
+  getPaperAccount: (signal?: AbortSignal) => requestJson<PaperAccountDto>('/api/paper/account', { signal }),
 
-  switchAccountMode: (conn: ConnectionConfig, accountMode: string, resetBalance = false) =>
-    requestJson<PaperAccountDto>('/api/paper/account/mode', conn, {
+  switchAccountMode: (accountMode: string, resetBalance = false) =>
+    requestJson<PaperAccountDto>('/api/paper/account/mode', {
       method: 'POST',
-      body: JSON.stringify({ accountMode, resetBalance }),
+      json: { accountMode, resetBalance },
     }),
 
-  getOpenPositions: (conn: ConnectionConfig) =>
-    requestJson<PaperPositionDto[]>('/api/paper/positions', conn),
+  getOpenPositions: (signal?: AbortSignal) => requestJson<PaperPositionDto[]>('/api/paper/positions', { signal }),
 
-  getClosedTrades: (conn: ConnectionConfig, limit = 200) =>
-    requestJson<PaperClosedTradeDto[]>(`/api/paper/trades?limit=${limit}`, conn),
+  getClosedTrades: (limit = 200, signal?: AbortSignal) =>
+    requestJson<PaperClosedTradeDto[]>(`/api/paper/trades?limit=${limit}`, { signal }),
 
-  placeOrder: (
-    conn: ConnectionConfig,
-    payload: {
-      symbol: string;
-      side: 'LONG' | 'SHORT';
-      lots: number;
-      stopLoss?: number | null;
-      takeProfit?: number | null;
-      zeroOvernight: boolean;
-      preset: string;
-      comment?: string;
-    },
-  ) =>
-    requestJson<{ position: PaperPositionDto; account: PaperAccountDto }>('/api/paper/orders', conn, {
+  placeOrder: (payload: PlaceOrderRequest) =>
+    requestJson<{ position: PaperPositionDto; account: PaperAccountDto }>('/api/paper/orders', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      json: payload,
     }),
 
-  closePosition: (conn: ConnectionConfig, positionId: string, closePercent = 100, reason = 'MANUAL') =>
+  closePosition: (positionId: string, closePercent = 100, reason = 'MANUAL') =>
     requestJson<{ closedTrade: PaperClosedTradeDto; account: PaperAccountDto }>(
-      `/api/paper/positions/${encodeURIComponent(positionId)}/close`,
-      conn,
-      {
-        method: 'POST',
-        body: JSON.stringify({ closePercent, reason }),
-      },
+      `/api/paper/positions/${enc(positionId)}/close`,
+      { method: 'POST', json: { closePercent, reason } },
     ),
 
-  modifyPosition: (
-    conn: ConnectionConfig,
-    positionId: string,
-    payload: { stopLoss?: number | null; takeProfit?: number | null; zeroOvernight?: boolean },
-  ) =>
-    requestJson<PaperPositionDto>(
-      `/api/paper/positions/${encodeURIComponent(positionId)}/modify`,
-      conn,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-    ),
-
-  getFlashState: (conn: ConnectionConfig, symbol = 'XAUUSD') =>
-    requestJson<FlashArenaStateDto>(`/api/arena/flash?symbol=${encodeURIComponent(symbol)}`, conn),
-
-  placeFlashBet: (
-    conn: ConnectionConfig,
-    payload: { symbol: string; direction: 'UP' | 'DOWN'; stakePts: number },
-  ) =>
-    requestJson<{ bet: FlashBetDto; state: FlashArenaStateDto }>('/api/arena/flash/bet', conn, {
+  modifyPosition: (positionId: string, payload: ModifyPositionRequest) =>
+    requestJson<PaperPositionDto>(`/api/paper/positions/${enc(positionId)}/modify`, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      json: payload,
     }),
 
-  getBarReplay: (conn: ConnectionConfig, symbol: string, tf = 'M15', bars = 420) =>
-    requestJson<BarReplayDatasetDto>(
-      `/api/arena/replay/${encodeURIComponent(symbol)}?tf=${encodeURIComponent(tf)}&bars=${bars}`,
-      conn,
-    ),
+  // Feature-flagged (features.flashPredict): the routes return 404 when the feature is off.
+  getFlashState: (symbol: string, signal?: AbortSignal) =>
+    requestJson<FlashArenaStateDto>(`/api/arena/flash?symbol=${enc(symbol)}`, { signal }),
+
+  placeFlashBet: (payload: { symbol: string; direction: 'UP' | 'DOWN'; stakePts: number }) =>
+    requestJson<{ bet: FlashBetDto; state: FlashArenaStateDto }>('/api/arena/flash/bet', {
+      method: 'POST',
+      json: payload,
+    }),
+
+  getBarReplay: (symbol: string, tf = 'M15', bars = 420, signal?: AbortSignal) =>
+    requestJson<BarReplayDatasetDto>(`/api/arena/replay/${enc(symbol)}?tf=${enc(tf)}&bars=${bars}`, { signal }),
 };

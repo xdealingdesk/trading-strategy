@@ -1,23 +1,20 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-
-const AUTH_URL =
-  ((import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim()) ||
-  'https://lpbkwfywwwyfbxinkuxd.supabase.co';
-
-const AUTH_KEY =
-  ((import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string | undefined)?.trim()) ||
-  ((import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim()) ||
-  '';
+import { appEnv } from './env';
 
 let cachedClient: SupabaseClient | null = null;
 
+/**
+ * Supabase auth client, configured from environment variables only (see env.ts).
+ * Returns null when auth is not configured (development without Supabase variables).
+ */
 export function getAuthClient(): SupabaseClient | null {
-  if (!AUTH_URL || !AUTH_KEY) return null;
+  if (!appEnv.authConfigured) return null;
   if (!cachedClient) {
-    cachedClient = createClient(AUTH_URL, AUTH_KEY, {
+    cachedClient = createClient(appEnv.supabaseUrl, appEnv.supabaseKey, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
+        // Picks up the tokens of e-mail links (sign-up confirmation, password recovery).
         detectSessionInUrl: true,
       },
     });

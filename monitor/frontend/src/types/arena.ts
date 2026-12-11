@@ -1,6 +1,80 @@
 import type { OhlcBarDto } from './quant';
 
+// =====================================================================================================
+// Identity / configuration
+// =====================================================================================================
+
+/** GET /api/auth/me */
+export interface AuthMeDto {
+  authenticated: boolean;
+  userId: string | null;
+  email: string | null;
+  /** Server-side authorization. The UI only hides controls; the server enforces it. */
+  isAdmin: boolean;
+  authMode: 'supabase' | 'apikey' | 'anonymous' | string;
+}
+
+export interface ArenaAccountModeDto {
+  mode: string;
+  leverage: number;
+  initialCapital: number;
+  /** Counts for the leaderboard. */
+  ranked: boolean;
+  /** Only resettable modes accept `resetBalance`. */
+  resettable: boolean;
+}
+
+export interface ArenaFeaturesDto {
+  flashPredict: boolean;
+  callouts: boolean;
+  copyTrade: boolean;
+  barReplay: boolean;
+}
+
+/** GET /api/arena/config */
+export interface ArenaConfigDto {
+  /** LIVE = real broker data source, DEMO = simulated data source. */
+  environment: 'LIVE' | 'DEMO' | string;
+  /** Charged on open and again on close. */
+  commissionPerLotPerSideUsd: number;
+  accountModes: ArenaAccountModeDto[];
+  features: ArenaFeaturesDto;
+  /** Positions flagged zero-overnight are closed at this local time. */
+  zeroOvernightCutoff: { timeZone: string; localTime: string };
+  quoteStaleSeconds: number;
+  stopOutMarginLevelPct: number;
+  maxOpenPositions: number;
+  disclaimer: string | null;
+}
+
+export type TraderAccountKind = 'LIVE_STRATEGY' | 'SHADOW_STRATEGY' | 'PAPER_USER';
+
+/** GET /api/arena/leaderboard?mode=&limit= */
+export interface LeaderboardEntryDto {
+  handle: string;
+  accountKind: TraderAccountKind | string;
+  returnPct: number;
+  netPnl: number;
+  trades: number;
+  winRatePct: number;
+  maxDrawdownPct: number;
+  // Optional: sent by the rebuilt backend, not part of the v1 brief contract.
+  rank?: number;
+  /** null for users without a public profile. */
+  traderId?: string | null;
+  isSelf?: boolean;
+}
+
+// =====================================================================================================
+// Markets
+// =====================================================================================================
+
+/** LONDON_MT5 = broker feed, DELAYED_PROXY = delayed third-party proxy, SIMULATED = generated quotes. */
+export type QuoteSource = 'LONDON_MT5' | 'DELAYED_PROXY' | 'SIMULATED';
+export type MarketStatus = 'OPEN' | 'CLOSED' | 'STALE';
+
 export interface CfdAuditDto {
+  /** Spread in points (1 point = tickSize). */
   spreadPts: number;
   spreadHealthy: boolean;
   longCrowdingPct: number;
@@ -8,14 +82,10 @@ export interface CfdAuditDto {
   eaResonancePositive: boolean;
   smartMoneyNetLots: number;
   adrUsedPct: number;
-  macroRiskLabel: string;
-  macroSafe: boolean;
   sessionQuality: string;
+  /** USD per lot per night, credited (+) or charged (-). */
   overnightSwapLong: number;
   overnightSwapShort: number;
-  zeroOvernightShieldReady: boolean;
-  londonDirectFeed: boolean;
-  realSlippageMode: boolean;
 }
 
 export interface CfdMarketTickerDto {
@@ -25,6 +95,7 @@ export interface CfdMarketTickerDto {
   bid: number;
   ask: number;
   mid: number;
+  /** Spread in points (1 point = tickSize). */
   spreadPts: number;
   change5mPct: number;
   change1hPct: number;
@@ -42,12 +113,21 @@ export interface CfdMarketTickerDto {
   longRatioPct: number;
   contractSize: number;
   contractUnitLabel: string;
+  /** Live USD value per lot of one pip. Use lib/contract.ts instead of reading it directly. */
   pipValuePerLotUsd: number;
+  /** Price move that pipValuePerLotUsd refers to (FX: one pip, metals / oil: one tick). Optional: not in the v1 contract. */
+  pipSize?: number;
+  /** Live USD margin of one lot at 100x leverage. */
   marginPerLot100xUsd: number;
   minLot: number;
   lotStep: number;
   maxLot: number;
-  quoteSource: 'LONDON_MT5' | 'LIVE_FEED' | 'ECN_SIM' | string;
+  quoteSource: QuoteSource | string;
+  /** Age of the quote when the server built this ticker. */
+  quoteAgeMs: number;
+  /** false = the server rejects orders for this symbol right now. */
+  tradable: boolean;
+  marketStatus: MarketStatus | string;
   tickSize: number;
   digits: number;
   sparkline: number[];
@@ -76,6 +156,7 @@ export interface TrenchCardDto {
   audit: CfdAuditDto;
 }
 
+/** Every column may be an empty array. */
 export interface TrenchesBoardDto {
   setup: TrenchCardDto[];
   breakout: TrenchCardDto[];
@@ -83,11 +164,15 @@ export interface TrenchesBoardDto {
   updatedAtUtc: string;
 }
 
+// =====================================================================================================
+// Social (all counters are real and may be 0, all lists may be empty)
+// =====================================================================================================
+
 export interface SmartMoneyAvatarMarkerDto {
   markerId: string;
   traderId: string;
   handle: string;
-  badge: 'EA' | 'TOP1' | 'WHALE' | 'KOL' | 'SELF' | string;
+  badge: string;
   avatarColor: string;
   initials: string;
   winRatePct: number;
@@ -127,6 +212,8 @@ export interface SmartTraderProfileDto {
   primarySymbol: string;
   isOfficialEa: boolean;
   linkedStrategyId: string | null;
+  /** LIVE_STRATEGY = real strategy account, SHADOW_STRATEGY = test/demo strategy account, PAPER_USER = opted-in paper user. */
+  accountKind: TraderAccountKind | string;
   equityUsd: number;
   return30dPct: number;
   realizedPnlUsd: number;
@@ -159,11 +246,16 @@ export interface CalloutPostDto {
   likes: number;
   views: number;
   createdUnix: number;
+  /** true = the post is bound to an open paper position of its author. */
   verifiedPosition: boolean;
 }
 
+// =====================================================================================================
+// Paper account (per user, persistent)
+// =====================================================================================================
+
 export interface PaperAccountDto {
-  accountMode: 'SANDBOX' | 'RANKED_100X' | 'PRO_500X' | string;
+  accountMode: string;
   leverage: number;
   initialCapital: number;
   balance: number;
@@ -195,7 +287,9 @@ export interface PaperPositionDto {
   lots: number;
   entryPrice: number;
   currentPrice: number;
+  /** 0 = not set. */
   stopLoss: number;
+  /** 0 = not set. */
   takeProfit: number;
   usedMargin: number;
   floatingPnl: number;
@@ -247,7 +341,49 @@ export interface PaperCopyTaskDto {
   copiedTradesCount: number;
   copiedNetPnlUsd: number;
   createdAtUtc: string;
+  // Optional: sent by the rebuilt backend, not part of the v1 brief contract.
+  /** Leader trades that could not be mirrored (e.g. insufficient free margin). */
+  skippedCount?: number;
+  lastSkipReason?: string | null;
+  lastSkipUnix?: number | null;
 }
+
+export interface PlaceOrderRequest {
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  lots: number;
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  zeroOvernight: boolean;
+  preset: string;
+  comment?: string;
+}
+
+/**
+ * POST /api/paper/positions/{id}/modify. Server semantics for SL / TP:
+ * absent or null = leave unchanged, 0 = remove the level, a price = set it.
+ * zeroOvernight absent = unchanged.
+ */
+export interface ModifyPositionRequest {
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  zeroOvernight?: boolean;
+}
+
+export interface CreateCopyTaskRequest {
+  targetTraderId: string;
+  sizingMode: string;
+  fixedLots: number;
+  maxRiskUsd: number;
+  exitMode: string;
+  customTpPct?: number | null;
+  customSlPct?: number | null;
+  forceZeroOvernight: boolean;
+}
+
+// =====================================================================================================
+// Terminal / live push
+// =====================================================================================================
 
 export interface BattleTerminalResponseDto {
   market: CfdMarketTickerDto;
@@ -261,14 +397,22 @@ export interface BattleTerminalResponseDto {
   symbolCallouts: CalloutPostDto[];
 }
 
+/**
+ * SignalR "ArenaTick". The account fields are only applied when present: accounts are per user, so a
+ * broadcast may not carry them (the REST polling of account / positions is the fallback).
+ */
 export interface ArenaLiveTickDto {
   markets: CfdMarketTickerDto[];
-  paperAccount: PaperAccountDto;
-  openPositions: PaperPositionDto[];
-  latestActivity: ArenaActivityItemDto | null;
-  surgeToastMessage: string | null;
+  paperAccount?: PaperAccountDto | null;
+  openPositions?: PaperPositionDto[] | null;
+  latestActivity?: ArenaActivityItemDto | null;
+  surgeToastMessage?: string | null;
   emittedAtUtc: string;
 }
+
+// =====================================================================================================
+// Flash prediction (feature-flagged: features.flashPredict)
+// =====================================================================================================
 
 export interface FlashSettledRoundDto {
   roundNumber: number;
@@ -316,6 +460,10 @@ export interface FlashArenaStateDto {
   updatedAtUtc: string;
 }
 
+// =====================================================================================================
+// Bar replay
+// =====================================================================================================
+
 export interface BarReplayDatasetDto {
   symbol: string;
   displayName: string;
@@ -323,6 +471,7 @@ export interface BarReplayDatasetDto {
   contractSize: number;
   contractUnitLabel: string;
   pipValuePerLotUsd: number;
+  /** Spread in points (1 point = tickSize). */
   spreadPts: number;
   tickSize: number;
   digits: number;

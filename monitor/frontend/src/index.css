@@ -2,36 +2,49 @@
 
 @layer base {
   :root {
-    --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    /* Self-hosted variable fonts (@fontsource-variable, imported in main.tsx). No third-party font CDN. */
+    --font-sans: 'Inter Variable', 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', Helvetica, Arial, sans-serif;
+    --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-    /* Exact GMGN.ai Obsidian Dark Terminal Palette */
-    --gm-bg-50: #0C0C0F;
-    --gm-bg-100: #111214;
-    --gm-bg-200: #15161A;
-    --gm-card-new: #17181B;
-    --gm-card-100: #1A1B1F;
-    --gm-hover-100: #1F2024;
-    --gm-hover-200: #232529;
-    --gm-border: #23252B;
-    --gm-text-100: #F0F5F5;
-    --gm-text-200: #C4CCCC;
-    --gm-text-300: #757E80;
-    --gm-green: #86D99F;
-    --gm-green-bg: rgba(153, 224, 191, 0.16);
-    --gm-red: #F26682;
-    --gm-red-bg: rgba(242, 102, 130, 0.14);
-    --gm-yellow: #F2C366;
-    --gm-yellow-bg: rgba(255, 170, 0, 0.15);
-    --gm-blue: #158FFF;
+    /* Trading X dark terminal palette */
+    --tx-bg-50: #0C0C0F;
+    --tx-bg-100: #111214;
+    --tx-bg-200: #15161A;
+    --tx-card-new: #17181B;
+    --tx-card-100: #1A1B1F;
+    --tx-hover-100: #1F2024;
+    --tx-hover-200: #232529;
+    --tx-border: #23252B;
+    --tx-text-100: #F0F5F5;
+    --tx-text-200: #C4CCCC;
+    --tx-text-300: #757E80;
+    --tx-green: #86D99F;
+    --tx-green-bg: rgba(153, 224, 191, 0.16);
+    --tx-red: #F26682;
+    --tx-red-bg: rgba(242, 102, 130, 0.14);
+    --tx-yellow: #F2C366;
+    --tx-yellow-bg: rgba(255, 170, 0, 0.15);
+    --tx-blue: #158FFF;
   }
 
   body {
     font-family: var(--font-sans);
-    background-color: var(--gm-bg-100);
-    color: var(--gm-text-100);
+    background-color: var(--tx-bg-100);
+    color: var(--tx-text-100);
     min-height: 100vh;
     overflow-x: hidden;
+  }
+
+  /* Keyboard focus must always be visible. */
+  :focus-visible {
+    outline: 2px solid var(--tx-green);
+    outline-offset: 1px;
+  }
+
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: none;
   }
 }
 
@@ -40,42 +53,42 @@
   font-variant-numeric: tabular-nums;
 }
 
-.gm-panel {
+.tx-panel {
   background-color: #15161A;
   border: 1px solid #22242A;
 }
 
-.gm-card {
+.tx-card {
   background-color: #17181B;
   border: 1px solid #23252C;
 }
 
-.gm-card:hover {
+.tx-card:hover {
   background-color: #1C1E23;
   border-color: #2F333D;
 }
 
-.gm-pill-green {
+.tx-pill-green {
   background-color: rgba(134, 217, 159, 0.14);
   color: #86D99F;
 }
 
-.gm-pill-red {
+.tx-pill-red {
   background-color: rgba(242, 102, 130, 0.14);
   color: #F26682;
 }
 
-.gm-pill-yellow {
+.tx-pill-yellow {
   background-color: rgba(242, 195, 102, 0.15);
   color: #F2C366;
 }
 
-.gm-pill-blue {
+.tx-pill-blue {
   background-color: rgba(21, 143, 255, 0.16);
   color: #54ADFF;
 }
 
-/* Ultra-slim terminal scrollbars */
+/* Slim terminal scrollbars */
 ::-webkit-scrollbar {
   width: 5px;
   height: 5px;
@@ -92,4 +105,14 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: #3F4450;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
