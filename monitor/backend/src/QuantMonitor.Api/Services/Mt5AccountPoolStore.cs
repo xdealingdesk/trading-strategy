@@ -36,10 +36,36 @@ public sealed class Mt5AccountPoolStore
         public string Tag { get; set; } = "GR-Test-STP";
     }
 
+    private static readonly HashSet<string> KnownTimeframes =
+        new(["M1", "M5", "M15", "M30", "H1", "H4", "D1"], StringComparer.OrdinalIgnoreCase);
+
+    private readonly MonitorOptions _options;
+
     public Mt5AccountPoolStore(IOptions<MonitorOptions> options)
     {
+        _options = options.Value;
         _accountsPath = options.Value.RealMt5.AccountsPath;
     }
+
+    /// <summary>
+    /// Trade servers an account may point at. Without this allowlist the pool would let a caller aim the
+    /// poller at any server with any login/password (a credential-stuffing relay).
+    /// Monitor:AllowedMt5Servers, or – when that is empty – only the deployment's own Mt5Manager:ServerLabel.
+    /// </summary>
+    public IReadOnlyList<string> ResolveAllowedServers()
+    {
+        var configured = _options.AllowedMt5Servers
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (configured.Count > 0) return configured;
+
+        var label = _options.Mt5Manager.ServerLabel?.Trim();
+        return string.IsNullOrEmpty(label) ? [] : [label];
+    }
+
+    private static bool HasControlChars(string value) => value.Any(char.IsControl);
 
     public async Task<IReadOnlyList<StoredMt5Account>> LoadRawAsync(CancellationToken ct = default)
     {
@@ -64,6 +90,10 @@ public sealed class Mt5AccountPoolStore
             return (false, "请填写 MT5 只读观摩密码 (Investor Password)。", null);
         if (string.IsNullOrWhiteSpace(req.Server))
             return (false, "请填写 MT5 交易服务器名称 (例如 GoldenRiverHolding-Trade)。", null);
+        if (req.Login > 999_999_999_999UL)
+            return (false, "MT5 账号 Login 超出有效范围。", null);
+        if (req.Password.Trim().Length > 64 || HasControlChars(req.Password))
+            return (false, "MT5 只读观摩密码格式无效 (最长 64 个字符)。", null);
 
         var name = string.IsNullOrWhiteSpace(req.Name) ? $"MT5 {req.Login}" : req.Name.Trim();
         var group = string.IsNullOrWhiteSpace(req.Group) ? @"GR\Test\STP_TEST" : req.Group.Trim();
@@ -71,11 +101,27 @@ public sealed class Mt5AccountPoolStore
         var tf = string.IsNullOrWhiteSpace(req.Timeframe) ? "M30" : req.Timeframe.Trim().ToUpperInvariant();
         var tag = string.IsNullOrWhiteSpace(req.Tag) ? "GR-Test-STP" : req.Tag.Trim();
 
+        if (name.Length > 64 || group.Length > 64 || tag.Length > 32
+            || HasControlChars(name) || HasControlChars(group) || HasControlChars(tag))
+            return (false, "名称 / 分组 / 标签格式无效 (名称与分组最长 64 个字符, 标签最长 32 个字符)。", null);
+        if (!KnownTimeframes.Contains(tf))
+            return (false, "周期无效, 可选: M1, M5, M15, M30, H1, H4, D1。", null);
+
+        var allowedServers = ResolveAllowedServers();
+        if (allowedServers.Count == 0)
+            return (false, "服务端未配置允许的 MT5 交易服务器 (Monitor:AllowedMt5Servers)。", null);
+        var canonicalServer = allowedServers.FirstOrDefault(s => string.Equals(s, server, StringComparison.OrdinalIgnoreCase));
+        if (canonicalServer is null)
+            return (false, "该 MT5 交易服务器不在允许列表中。", null);
+        server = canonicalServer;
+
         await _lock.WaitAsync(ct);
         try
         {
             var list = ReadUnlocked();
             var existing = list.FirstOrDefault(a => a.Login == req.Login);
+            if (existing is null && list.Count >= Math.Max(1, _options.MaxPoolAccounts))
+                return (false, $"账户池已达上限 ({_options.MaxPoolAccounts} 个账户)。", null);
             if (existing is not null)
             {
                 existing.Name = name;

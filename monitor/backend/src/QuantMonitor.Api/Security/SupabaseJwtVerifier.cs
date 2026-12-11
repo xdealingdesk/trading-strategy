@@ -6,7 +6,9 @@ using QuantMonitor.Api.Configuration;
 
 namespace QuantMonitor.Api.Security;
 
-public sealed record SupabasePrincipal(string UserId, string? Email, string Role, long ExpiresAtUnix);
+/// <param name="Role">Top-level Postgres role claim ("authenticated"). Never used for authorization.</param>
+/// <param name="AppRole"><c>app_metadata.role</c> – only writable with the service key, so it can be trusted.</param>
+public sealed record SupabasePrincipal(string UserId, string? Email, string Role, long ExpiresAtUnix, string? AppRole = null);
 
 /// <summary>
 /// Zero-dependency .NET 10 Supabase JWT verifier using the project's public JWKS endpoint
@@ -15,23 +17,44 @@ public sealed record SupabasePrincipal(string UserId, string? Email, string Role
 /// </summary>
 public sealed class SupabaseJwtVerifier : IDisposable
 {
+    private const int ClockSkewSeconds = 30;
+    private static readonly TimeSpan MinFetchInterval = TimeSpan.FromSeconds(20);
+
     private readonly IOptionsMonitor<MonitorOptions> _options;
     private readonly ILogger<SupabaseJwtVerifier> _logger;
     private readonly HttpClient _http;
     private readonly SemaphoreSlim _jwksLock = new(1, 1);
+    private readonly Func<DateTimeOffset> _clock;
 
     private Dictionary<string, JwkKeyRecord> _keysByKid = new(StringComparer.Ordinal);
     private DateTimeOffset _jwksFetchedAt = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastFetchAttemptAt = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastUnknownKidRefreshAt = DateTimeOffset.MinValue;
     private string _cachedUrl = string.Empty;
+    private int _fetchCount;
 
     private sealed record JwkKeyRecord(string Kid, string Kty, string? Crv, string? Alg, string? X, string? Y, string? N, string? E);
 
     public SupabaseJwtVerifier(IOptionsMonitor<MonitorOptions> options, ILogger<SupabaseJwtVerifier> logger)
+        : this(options, logger, new HttpClient { Timeout = TimeSpan.FromSeconds(8) }, () => DateTimeOffset.UtcNow)
+    {
+    }
+
+    /// <summary>Test seam: custom transport and clock.</summary>
+    internal SupabaseJwtVerifier(
+        IOptionsMonitor<MonitorOptions> options,
+        ILogger<SupabaseJwtVerifier> logger,
+        HttpClient http,
+        Func<DateTimeOffset> clock)
     {
         _options = options;
         _logger = logger;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+        _http = http;
+        _clock = clock;
     }
+
+    /// <summary>Number of JWKS HTTP requests issued so far (diagnostics and tests).</summary>
+    internal int JwksFetchCount => Volatile.Read(ref _fetchCount);
 
     public async Task<(bool Valid, SupabasePrincipal? Principal, string? Error)> ValidateAsync(
         string token,
@@ -69,7 +92,7 @@ public sealed class SupabaseJwtVerifier : IDisposable
             if (alg is not ("ES256" or "RS256"))
                 return (false, null, $"Unsupported JWT algorithm '{alg}'.");
 
-            // Check issuer & audience & expiry
+            // Check issuer, audience, expiry and not-before
             var expectedIssuer = $"{projectUrl}/auth/v1";
             var iss = payload.TryGetProperty("iss", out var issEl) ? issEl.GetString() : null;
             if (!string.Equals(iss?.TrimEnd('/'), expectedIssuer, StringComparison.OrdinalIgnoreCase))
@@ -89,17 +112,23 @@ public sealed class SupabaseJwtVerifier : IDisposable
             if (!payload.TryGetProperty("exp", out var expEl) || !expEl.TryGetInt64(out var exp))
                 return (false, null, "JWT missing exp.");
 
-            var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (exp + 30 < nowUnix)
+            var nowUnix = _clock().ToUnixTimeSeconds();
+            if (exp + ClockSkewSeconds < nowUnix)
                 return (false, null, "JWT expired.");
+
+            if (payload.TryGetProperty("nbf", out var nbfEl))
+            {
+                if (!nbfEl.TryGetInt64(out var nbf))
+                    return (false, null, "JWT nbf is malformed.");
+                if (nbf - ClockSkewSeconds > nowUnix)
+                    return (false, null, "JWT is not valid yet (nbf).");
+            }
 
             var sub = payload.TryGetProperty("sub", out var subEl) ? subEl.GetString() : null;
             if (string.IsNullOrWhiteSpace(sub))
                 return (false, null, "JWT missing sub.");
 
-            // Fetch JWKS (refresh once if kid not cached)
-            var jwk = await FindKeyAsync(projectUrl, kid, forceRefresh: false, ct)
-                      ?? await FindKeyAsync(projectUrl, kid, forceRefresh: true, ct);
+            var jwk = await FindKeyAsync(projectUrl, kid, ct);
             if (jwk is null)
                 return (false, null, "Signing key not found in Supabase JWKS.");
 
@@ -114,9 +143,26 @@ public sealed class SupabaseJwtVerifier : IDisposable
             if (!sigValid)
                 return (false, null, "Invalid JWT cryptographic signature.");
 
-            var email = payload.TryGetProperty("email", out var emEl) ? emEl.GetString() : null;
-            var role = payload.TryGetProperty("role", out var roleEl) ? (roleEl.GetString() ?? "authenticated") : "authenticated";
-            return (true, new SupabasePrincipal(sub, email, role, exp), null);
+            var email = payload.TryGetProperty("email", out var emEl) && emEl.ValueKind == JsonValueKind.String ? emEl.GetString() : null;
+            var role = payload.TryGetProperty("role", out var roleEl) && roleEl.ValueKind == JsonValueKind.String
+                ? (roleEl.GetString() ?? "authenticated")
+                : "authenticated";
+
+            // app_metadata can only be written with the service-role key. user_metadata is user-editable: never read it.
+            string? appRole = null;
+            if (payload.TryGetProperty("app_metadata", out var appMeta)
+                && appMeta.ValueKind == JsonValueKind.Object
+                && appMeta.TryGetProperty("role", out var appRoleEl)
+                && appRoleEl.ValueKind == JsonValueKind.String)
+            {
+                appRole = appRoleEl.GetString();
+            }
+
+            return (true, new SupabasePrincipal(sub, email, role, exp, appRole), null);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -130,34 +176,91 @@ public sealed class SupabaseJwtVerifier : IDisposable
         }
     }
 
-    private async Task<JwkKeyRecord?> FindKeyAsync(string projectUrl, string? kid, bool forceRefresh, CancellationToken ct)
+    /// <summary>
+    /// Key lookup with a bounded number of JWKS requests:
+    /// - the cache is refreshed when it is older than JwksCacheMinutes;
+    /// - an unknown kid triggers at most one extra refresh per UnknownKidRefreshMinutes;
+    /// - no two requests are issued within MinFetchInterval;
+    /// - a failed refresh keeps (and answers from) the previously cached keys.
+    /// </summary>
+    private async Task<JwkKeyRecord?> FindKeyAsync(string projectUrl, string? kid, CancellationToken ct)
     {
+        var auth = _options.CurrentValue.Auth;
         var jwksUrl = $"{projectUrl}/auth/v1/.well-known/jwks.json";
-        var cacheTtl = TimeSpan.FromMinutes(Math.Max(1, _options.CurrentValue.Auth.JwksCacheMinutes));
+        var cacheTtl = TimeSpan.FromMinutes(Math.Max(1, auth.JwksCacheMinutes));
+        var unknownKidInterval = TimeSpan.FromMinutes(Math.Max(1, auth.UnknownKidRefreshMinutes));
 
-        if (!forceRefresh
-            && string.Equals(_cachedUrl, jwksUrl, StringComparison.OrdinalIgnoreCase)
-            && DateTimeOffset.UtcNow - _jwksFetchedAt < cacheTtl
-            && _keysByKid.Count > 0)
-        {
-            return MatchKey(_keysByKid, kid);
-        }
+        var (fresh, cached) = TryMatchCached(jwksUrl, kid, cacheTtl);
+        if (fresh && cached is not null) return cached;
 
         await _jwksLock.WaitAsync(ct);
         try
         {
-            if (!forceRefresh
-                && string.Equals(_cachedUrl, jwksUrl, StringComparison.OrdinalIgnoreCase)
-                && DateTimeOffset.UtcNow - _jwksFetchedAt < cacheTtl
-                && _keysByKid.Count > 0)
+            (fresh, cached) = TryMatchCached(jwksUrl, kid, cacheTtl);
+            if (fresh && cached is not null) return cached;
+
+            var now = _clock();
+            var sameUrl = string.Equals(_cachedUrl, jwksUrl, StringComparison.OrdinalIgnoreCase);
+            bool mayFetch;
+            if (!sameUrl || !fresh)
             {
-                return MatchKey(_keysByKid, kid);
+                // Cold or expired cache: refresh, but never hammer the endpoint when it is failing.
+                mayFetch = !sameUrl || now - _lastFetchAttemptAt >= MinFetchInterval;
+            }
+            else
+            {
+                // Fresh cache but the kid is unknown (key rotation or a forged token).
+                mayFetch = now - _lastUnknownKidRefreshAt >= unknownKidInterval
+                           && now - _lastFetchAttemptAt >= MinFetchInterval;
+                if (mayFetch) _lastUnknownKidRefreshAt = now;
             }
 
+            if (mayFetch)
+            {
+                _lastFetchAttemptAt = now;
+                var fetched = await TryFetchKeysAsync(jwksUrl, ct);
+                if (fetched is not null)
+                {
+                    _keysByKid = fetched;
+                    _cachedUrl = jwksUrl;
+                    _jwksFetchedAt = now;
+                }
+                else if (!sameUrl)
+                {
+                    // Keys of a different project must never validate tokens for this one.
+                    _keysByKid = new Dictionary<string, JwkKeyRecord>(StringComparer.Ordinal);
+                    _cachedUrl = jwksUrl;
+                    _jwksFetchedAt = DateTimeOffset.MinValue;
+                }
+            }
+
+            // Fall back to whatever is cached (possibly stale) rather than failing every request.
+            return MatchKey(_keysByKid, kid);
+        }
+        finally
+        {
+            _jwksLock.Release();
+        }
+    }
+
+    private (bool Fresh, JwkKeyRecord? Key) TryMatchCached(string jwksUrl, string? kid, TimeSpan cacheTtl)
+    {
+        var keys = _keysByKid;
+        var fresh = string.Equals(_cachedUrl, jwksUrl, StringComparison.OrdinalIgnoreCase)
+                    && keys.Count > 0
+                    && _clock() - _jwksFetchedAt < cacheTtl;
+        return (fresh, fresh ? MatchKey(keys, kid) : null);
+    }
+
+    private async Task<Dictionary<string, JwkKeyRecord>?> TryFetchKeysAsync(string jwksUrl, CancellationToken ct)
+    {
+        Interlocked.Increment(ref _fetchCount);
+        try
+        {
             using var resp = await _http.GetAsync(jwksUrl, ct);
             if (!resp.IsSuccessStatusCode)
             {
-                _logger.LogWarning("Failed to fetch Supabase JWKS from {Url}: HTTP {Code}", jwksUrl, (int)resp.StatusCode);
+                _logger.LogWarning("Failed to fetch Supabase JWKS: HTTP {Code}. Using cached keys.", (int)resp.StatusCode);
                 return null;
             }
 
@@ -183,21 +286,24 @@ public sealed class SupabaseJwtVerifier : IDisposable
                 }
             }
 
-            _keysByKid = map;
-            _cachedUrl = jwksUrl;
-            _jwksFetchedAt = DateTimeOffset.UtcNow;
-            return MatchKey(_keysByKid, kid);
+            return map.Count > 0 ? map : null;
         }
-        finally
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            _jwksLock.Release();
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Supabase JWKS request failed. Using cached keys.");
+            return null;
         }
     }
 
+    /// <summary>A token that names a kid must match it exactly; only kid-less tokens may use a single-key set.</summary>
     private static JwkKeyRecord? MatchKey(Dictionary<string, JwkKeyRecord> map, string? kid)
     {
-        if (!string.IsNullOrWhiteSpace(kid) && map.TryGetValue(kid, out var exact))
-            return exact;
+        if (!string.IsNullOrWhiteSpace(kid))
+            return map.TryGetValue(kid, out var exact) ? exact : null;
         return map.Count == 1 ? map.Values.First() : null;
     }
 

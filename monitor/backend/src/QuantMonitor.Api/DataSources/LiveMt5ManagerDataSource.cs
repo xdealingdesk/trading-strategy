@@ -2,9 +2,9 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Options;
 using QuantMonitor.Api.Analytics;
+using QuantMonitor.Api.Arena;
 using QuantMonitor.Api.Configuration;
 using QuantMonitor.Api.Models;
-using QuantMonitor.Api.Services;
 
 #if MT5_MANAGER_SDK
 using MetaQuotes.MT5CommonAPI;
@@ -21,7 +21,7 @@ namespace QuantMonitor.Api.DataSources;
 /// - Pumped RAM-local Users / Positions / Accounts read in ~2ms per SignalR cycle
 /// - Native CIMTTickSink streaming Golden River Bid/Ask ticks (`LONDON_MT5`) into CFD Arena
 /// </summary>
-public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposable
+public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCandleSource, IBrokerClock, IDisposable
 {
     private static readonly Dictionary<string, string[]> ArenaSymbolAliases = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -37,8 +37,9 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
     };
 
     private readonly MonitorOptions _options;
-    private readonly PaperTradingArenaService _arenaService;
+    private readonly IArenaQuoteSink _quoteSink;
     private readonly ILogger<LiveMt5ManagerDataSource> _logger;
+    private volatile object? _serverUtcOffset;   // boxed int; null until the broker clock was read
     private readonly SemaphoreSlim _apiLock = new(1, 1);
 
     private volatile string? _lastError;
@@ -58,7 +59,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
     private volatile List<string> _brokerSymbols = [];
     private readonly ConcurrentDictionary<string, string> _brokerToArenaSymbol = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _arenaToBrokerSymbol = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, (double Bid, double Ask)> _latestTicks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (double Bid, double Ask, DateTimeOffset At)> _latestTicks = new(StringComparer.OrdinalIgnoreCase);
 
     // Incremental deal history cache keyed by deal ticket (avoids re-pulling 250k+ deals every 2s!)
     private readonly Dictionary<ulong, MqDealDto> _dealsByTicket = [];
@@ -83,14 +84,37 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
 
     public string Mode => "Live";
 
+    private readonly DrawdownWatermarks _drawdowns;
+
     public LiveMt5ManagerDataSource(
         IOptions<MonitorOptions> options,
-        PaperTradingArenaService arenaService,
+        IArenaQuoteSink quoteSink,
+        DrawdownWatermarks drawdowns,
         ILogger<LiveMt5ManagerDataSource> logger)
     {
         _options = options.Value;
-        _arenaService = arenaService;
+        _quoteSink = quoteSink;
+        _drawdowns = drawdowns;
         _logger = logger;
+    }
+
+    /// <summary>Broker server time minus UTC (rounded to 15 minutes), read from the Manager API clock.</summary>
+    public int? ServerUtcOffsetSeconds => _serverUtcOffset as int?;
+
+    /// <summary>Converts a broker server timestamp to UTC. Unknown offset: unchanged.</summary>
+    private long ToUtc(long brokerUnix) => brokerUnix <= 0 ? brokerUnix : brokerUnix - (ServerUtcOffsetSeconds ?? 0);
+
+    /// <summary>Real broker candles of an arena symbol (MT5 Manager chart history), timestamps in UTC.</summary>
+    public async Task<IReadOnlyList<OhlcBarDto>?> GetSymbolCandlesAsync(string arenaSymbol, string timeframe, int bars, CancellationToken ct)
+    {
+        if (!_connected || !_arenaToBrokerSymbol.TryGetValue(arenaSymbol, out var brokerSymbol)) return null;
+        var tf = BarAggregator.NormalizeTimeframe(timeframe);
+        var tfSeconds = BarAggregator.ParseTimeframeSeconds(tf);
+        var count = Math.Clamp(bars, 1, 1500);
+        var toUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 86_400;
+        var fromUnix = Math.Max(0, toUnix - (long)tfSeconds * count - 86_400L * 4);
+        var result = await FetchChartBarsAsync(brokerSymbol, tf, fromUnix, toUnix, count, ct);
+        return result.Count > 0 ? result : null;
     }
 
     // ================= LOCK-FREE SUB-MILLISECOND HTTP READS =================
@@ -154,8 +178,11 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
     public Task<PortfolioOverviewDto> GetPortfolioOverviewAsync(CancellationToken ct = default)
     {
         var summaries = _bundles.Values.Select(b => b.Summary).ToList();
-        return Task.FromResult(QuantMetricsEngine.BuildPortfolioOverview(summaries, DateTimeOffset.UtcNow));
+        return Task.FromResult(QuantMetricsEngine.BuildPortfolioOverview(summaries, DateTimeOffset.UtcNow, GetEquityCurve));
     }
+
+    public IReadOnlyList<EquityPointDto>? GetEquityCurve(string strategyId) =>
+        _bundles.TryGetValue(strategyId, out var b) ? b.Analysis.EquityCurve : null;
 
     public Task<IReadOnlyList<StrategySummaryDto>> GetStrategiesAsync(CancellationToken ct = default)
     {
@@ -306,7 +333,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
             .ThenByDescending(s => s.ReturnPct)
             .ThenBy(s => s.AccountLogin)
             .ToList();
-        var overview = QuantMetricsEngine.BuildPortfolioOverview(summaries, now);
+        var overview = QuantMetricsEngine.BuildPortfolioOverview(summaries, now, GetEquityCurve);
         return new LiveSnapshotBroadcastDto(overview, summaries, now);
     }
 
@@ -358,20 +385,20 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
             return;
         if (_latestTicks.IsEmpty) return;
 
-        var batch = new Dictionary<string, (double Bid, double Ask, string Source)>(StringComparer.OrdinalIgnoreCase);
+        // Broker ticks exactly as received: no recomputed spread, labelled LONDON_MT5, stamped with the time the
+        // tick arrived (an unchanged last tick keeps its old time and goes STALE).
         foreach (var (arenaSym, q) in _latestTicks)
         {
             if (q.Bid > 0 && q.Ask > 0)
             {
-                batch[arenaSym] = (q.Bid, q.Ask, "LONDON_MT5");
+                _quoteSink.ApplyQuotes(
+                    new Dictionary<string, (double Bid, double Ask)> { [arenaSym] = (q.Bid, q.Ask) },
+                    QuoteSources.LondonMt5,
+                    q.At);
             }
         }
 
-        if (batch.Count > 0)
-        {
-            _arenaService.ApplyExternalLiveQuotes(batch);
-            _lastQuoteFlushUtc = now;
-        }
+        _lastQuoteFlushUtc = now;
     }
 
     private async Task RunSyncCycleAsync(CancellationToken ct)
@@ -442,7 +469,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
             foreach (var b in rawBars)
             {
                 m1Bars.Add(new OhlcBarDto(
-                    Time: b.datetime,
+                    Time: ToUtc(b.datetime),
                     Open: b.open,
                     High: b.high,
                     Low: b.low,
@@ -626,7 +653,11 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
             var res = _manager.TickLast(brokerSym, out var tick);
             if (res == MTRetCode.MT_RET_OK && tick.bid > 0 && tick.ask > 0)
             {
-                _latestTicks[arenaSym] = (tick.bid, tick.ask);
+                // A polled last tick only counts as new when the price changed.
+                if (!_latestTicks.TryGetValue(arenaSym, out var previous) || previous.Bid != tick.bid || previous.Ask != tick.ask)
+                {
+                    _latestTicks[arenaSym] = (tick.bid, tick.ask, DateTimeOffset.UtcNow);
+                }
             }
         }
         FlushQuotesToArenaIfDue(force: true);
@@ -637,7 +668,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
         if (string.IsNullOrWhiteSpace(symbol) || tick.bid <= 0 || tick.ask <= 0) return;
         if (_brokerToArenaSymbol.TryGetValue(symbol, out var arenaSym))
         {
-            _latestTicks[arenaSym] = (tick.bid, tick.ask);
+            _latestTicks[arenaSym] = (tick.bid, tick.ask, DateTimeOffset.UtcNow);
             FlushQuotesToArenaIfDue(force: false);
         }
     }
@@ -659,6 +690,12 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
         }
 
         var srvUnix = _manager.TimeServer();
+        if (srvUnix > 0)
+        {
+            // B5: broker server time is not UTC. Offset = server clock - UTC, rounded to 15 minutes (follows DST).
+            _serverUtcOffset = (int)(Math.Round((srvUnix - nowUtc.ToUnixTimeSeconds()) / 900.0) * 900);
+        }
+
         var toUnix = (srvUnix > 0 ? srvUnix : nowUtc.ToUnixTimeSeconds()) + 86_400L;
         var groupMask = string.IsNullOrWhiteSpace(cfg.GroupMask) ? @"GR\Test\STP_TEST" : cfg.GroupMask;
 
@@ -844,7 +881,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
                         TakeProfit: p.PriceTP(),
                         FloatingProfit: Math.Round(p.Profit(), 2),
                         Swap: Math.Round(p.Storage(), 2),
-                        OpenTimeUnix: p.TimeCreate(),
+                        OpenTimeUnix: ToUtc(p.TimeCreate()),
                         Comment: p.Comment() ?? string.Empty));
                 }
             }
@@ -874,8 +911,8 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
 
             var authBalance = accountsByLogin.TryGetValue(login, out var acc0) ? acc0.Balance : userMeta.Balance;
             var realizedFromTrades = loginDeals.Where(d => d.Side is "BUY" or "SELL").Sum(d => d.NetProfit);
-            var fallbackInitial = Math.Max(authBalance - realizedFromTrades, authBalance > 0 ? authBalance : 1.0);
-            var accountCapital = TradeReconstructor.ExtractInitialCapital(loginDeals, fallbackInitial);
+            var (accountCapital, laterFlows) = TradeReconstructor.ExtractCapital(
+                loginDeals, TradeReconstructor.FallbackCapital(authBalance, realizedFromTrades));
 
             var magics = cfg.GroupByMagic
                 ? loginDeals.Where(d => d.Side is "BUY" or "SELL").Select(d => d.MagicNumber)
@@ -889,19 +926,27 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
 
             foreach (var magic in magics)
             {
+                // B2: balance operations belong to the account, not to every magic of it. A strategy that shares an
+                // account gets its configured allocation (StrategyLabels:{magic}:AllocatedCapital) or an equal share.
                 var stratDeals = cfg.GroupByMagic && !singleStrategyOnAccount
-                    ? loginDeals.Where(d => d.MagicNumber == magic || d.Side == "BALANCE").ToList()
+                    ? loginDeals.Where(d => d.MagicNumber == magic && d.Side is "BUY" or "SELL").ToList()
                     : loginDeals;
                 var stratPos = cfg.GroupByMagic && !singleStrategyOnAccount
                     ? loginPositions.Where(p => p.MagicNumber == magic).ToList()
                     : loginPositions;
 
-                var roundTrips = TradeReconstructor.BuildRoundTrips(stratDeals, accountCapital);
                 var strategyId = magic > 0 ? $"mt5-{login}-{magic}" : $"mt5-{login}";
 
                 cfg.StrategyLabels.TryGetValue(magic.ToString(), out var labelByMagic);
                 cfg.StrategyLabels.TryGetValue(login.ToString(), out var labelByLogin);
                 var label = labelByMagic ?? labelByLogin;
+                var wholeAccount = singleStrategyOnAccount || !cfg.GroupByMagic;
+                var strategyCapital = wholeAccount
+                    ? accountCapital
+                    : labelByMagic?.AllocatedCapital is > 0
+                        ? labelByMagic.AllocatedCapital.Value
+                        : Math.Max(accountCapital + laterFlows.Sum(f => f.Amount), 1.0) / magics.Count;
+                var roundTrips = TradeReconstructor.BuildRoundTrips(stratDeals, strategyCapital);
 
                 var displayName = !string.IsNullOrWhiteSpace(label?.Name)
                     ? label.Name
@@ -923,16 +968,17 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
                     primarySymbol: primarySymbol,
                     timeframe: string.IsNullOrWhiteSpace(label?.Timeframe) ? "M30" : label.Timeframe,
                     tag: string.IsNullOrWhiteSpace(label?.Tag) ? "GR-Test-STP" : label.Tag,
-                    status: "ONLINE",
-                    initialCapital: accountCapital,
+                    status: _connected ? "ONLINE" : "OFFLINE",
+                    initialCapital: strategyCapital,
                     roundTrips: roundTrips,
                     openPositions: stratPos,
                     nowUtc: nowUtc,
                     authoritativeBalance: authBal,
-                    authoritativeEquity: authEq);
+                    authoritativeEquity: authEq,
+                    capitalFlows: wholeAccount ? laterFlows : null);
 
                 nextBundles[strategyId] = new CachedStrategyBundle(
-                    Summary: analysis.Summary,
+                    Summary: _drawdowns.Apply(analysis.Summary),
                     Analysis: analysis,
                     Deals: stratDeals,
                     RoundTrips: roundTrips,
@@ -946,7 +992,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
         _lastBundleRebuildUtc = DateTimeOffset.UtcNow;
     }
 
-    private static MqDealDto MapDeal(CIMTDeal d)
+    private MqDealDto MapDeal(CIMTDeal d)
     {
         var action = (CIMTDeal.EnDealAction)d.Action();
         var side = action switch
@@ -1003,7 +1049,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IDisposabl
             Swap: Math.Round(swap, 2),
             Fee: Math.Round(fee, 2),
             NetProfit: Math.Round(profit + commission + swap + fee, 2),
-            TimeUnix: d.Time(),
+            TimeUnix: ToUtc(d.Time()),
             Reason: reason,
             Comment: d.Comment() ?? string.Empty);
     }

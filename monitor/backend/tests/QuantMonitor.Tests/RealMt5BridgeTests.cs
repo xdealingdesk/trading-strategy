@@ -9,16 +9,14 @@ using Xunit;
 
 namespace QuantMonitor.Tests;
 
-public sealed class RealMt5BridgeTests : IClassFixture<WebApplicationFactory<Program>>, IDisposable
+public sealed class RealMt5BridgeTests : IDisposable
 {
-    private readonly WebApplicationFactory<Program> _baseFactory;
     private readonly string _tempDir;
     private readonly string _snapshotPath;
     private readonly string _accountsPath;
 
-    public RealMt5BridgeTests(WebApplicationFactory<Program> baseFactory)
+    public RealMt5BridgeTests()
     {
-        _baseFactory = baseFactory;
         _tempDir = Path.Combine(Path.GetTempPath(), $"tx_real_mt5_test_{Guid.NewGuid():N}");
         Directory.CreateDirectory(_tempDir);
         _snapshotPath = Path.Combine(_tempDir, "real_mt5_snapshot.json");
@@ -115,28 +113,30 @@ public sealed class RealMt5BridgeTests : IClassFixture<WebApplicationFactory<Pro
         };
         File.WriteAllText(_snapshotPath, JsonSerializer.Serialize(snapshotSeed), new UTF8Encoding(false));
 
-        using var factory = _baseFactory.WithWebHostBuilder(builder =>
+        // Development without auth: the local caller is the administrator (pool routes are admin-only).
+        using var factory = TestApp.Create(new Dictionary<string, string?>
         {
-            builder.ConfigureAppConfiguration((_, cfg) =>
-            {
-                cfg.AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["Monitor:Mode"] = "RealMt5",
-                    ["Monitor:RealMt5:SnapshotPath"] = _snapshotPath,
-                    ["Monitor:RealMt5:AccountsPath"] = _accountsPath,
-                    ["Monitor:RealMt5:AutoManagePoller"] = "false"
-                });
-            });
+            ["Monitor:Mode"] = "RealMt5",
+            ["Monitor:RealMt5:SnapshotPath"] = _snapshotPath,
+            ["Monitor:RealMt5:AccountsPath"] = _accountsPath,
+            ["Monitor:RealMt5:AutoManagePoller"] = "false"
         });
 
         using var client = factory.CreateClient();
 
-        // 1. Health reports RealMt5 + connected Golden River server
-        var health = await client.GetFromJsonAsync<MonitorHealthDto>("/api/health");
+        // 1. Public health reports only status flags; the details are on the admin diagnostics route
+        var publicHealth = await client.GetFromJsonAsync<MonitorHealthDto>("/api/health");
+        Assert.NotNull(publicHealth);
+        Assert.Equal("OK", publicHealth.Status);
+        Assert.Equal("RealMt5", publicHealth.Mode);
+        Assert.True(publicHealth.Mt5Connected);
+        Assert.Null(publicHealth.Mt5Server);
+        Assert.Equal(0, publicHealth.StrategyCount);
+
+        var diagnostics = await client.GetFromJsonAsync<JsonElement>("/api/admin/diagnostics");
+        var health = diagnostics.GetProperty("health").Deserialize<MonitorHealthDto>(
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
         Assert.NotNull(health);
-        Assert.Equal("OK", health.Status);
-        Assert.Equal("RealMt5", health.Mode);
-        Assert.True(health.Mt5Connected);
         Assert.Equal("GoldenRiverHolding-Trade", health.Mt5Server);
         Assert.Equal(2, health.StrategyCount);
         Assert.Equal(1, health.ActivePositionsCount);
@@ -193,6 +193,65 @@ public sealed class RealMt5BridgeTests : IClassFixture<WebApplicationFactory<Pro
 
         var delResp = await client.DeleteAsync("/api/mt5/pool/500092");
         Assert.Equal(HttpStatusCode.OK, delResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task RealMt5Mode_ConvertsBrokerTime_SplitsSharedAccountsByMagic_AndReportsAStaleSnapshotOffline()
+    {
+        // MT5 writes broker server time (here UTC+2). One account, two magics, one balance deposit.
+        var brokerNow = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 7200;
+        object Deal(ulong ticket, ulong position, ulong magic, string side, string entry, double profit, long time) => new
+        {
+            ticket, orderTicket = ticket, positionId = position, login = 500095UL, magicNumber = magic, symbol = position == 0 ? "" : "XAUUSD.",
+            side, entryType = entry, lots = position == 0 ? 0.0 : 0.1, price = 2650.0, profit, commission = 0.0, swap = 0.0, fee = 0.0,
+            netProfit = profit, timeUnix = time, reason = "EXPERT", comment = ""
+        };
+
+        File.WriteAllText(_accountsPath, "[]", new UTF8Encoding(false));
+        File.WriteAllText(_snapshotPath, JsonSerializer.Serialize(new
+        {
+            updatedAtUtc = DateTimeOffset.UtcNow.AddMinutes(-30).ToString("O"),   // the poller stopped 30 minutes ago
+            server = "Broker-Server",
+            accounts = new object[]
+            {
+                new
+                {
+                    login = 500095UL, name = "Shared", connected = true, balance = 10_150.0, equity = 10_150.0,
+                    deals = new[]
+                    {
+                        Deal(1, 0, 0, "BALANCE", "IN", 10_000, brokerNow - 86_400 * 3),
+                        Deal(2, 11, 101, "BUY", "IN", 0, brokerNow - 7200),
+                        Deal(3, 11, 101, "SELL", "OUT", 100, brokerNow - 3600),
+                        Deal(4, 12, 202, "BUY", "IN", 0, brokerNow - 7200),
+                        Deal(5, 12, 202, "SELL", "OUT", 50, brokerNow - 3600)
+                    },
+                    positions = Array.Empty<object>()
+                }
+            }
+        }), new UTF8Encoding(false));
+
+        using var factory = TestApp.Create(new Dictionary<string, string?>
+        {
+            ["Monitor:Mode"] = "RealMt5",
+            ["Monitor:RealMt5:SnapshotPath"] = _snapshotPath,
+            ["Monitor:RealMt5:AccountsPath"] = _accountsPath,
+            ["Monitor:RealMt5:AutoManagePoller"] = "false",
+            ["Monitor:RealMt5:ServerUtcOffsetSeconds"] = "7200"
+        });
+        using var client = factory.CreateClient();
+
+        var strategies = await client.GetFromJsonAsync<List<StrategySummaryDto>>("/api/strategies");
+        Assert.NotNull(strategies);
+        Assert.Equal(2, strategies.Count);
+        Assert.All(strategies, s => Assert.Equal("OFFLINE", s.Status));
+        Assert.All(strategies, s => Assert.Equal(5_000.0, s.InitialCapital));         // equal share, not the whole deposit each
+        Assert.Equal(150.0, strategies.Sum(s => s.NetProfit));
+
+        var s101 = strategies.Single(s => s.MagicNumber == 101);
+        var deals = await client.GetFromJsonAsync<List<MqDealDto>>($"/api/strategies/{s101.StrategyId}/deals");
+        Assert.NotNull(deals);
+        Assert.DoesNotContain(deals, d => d.Side == "BALANCE");
+        Assert.Equal(brokerNow - 3600 - 7200, deals.Max(d => d.TimeUnix));               // UTC
     }
 
     public void Dispose()

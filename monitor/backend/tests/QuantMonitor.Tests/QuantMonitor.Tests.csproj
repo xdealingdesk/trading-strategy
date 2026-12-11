@@ -23,4 +23,9 @@
     <ProjectReference Include="..\..\src\QuantMonitor.Api\QuantMonitor.Api.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Telemetry fixtures (strategy library). Real files from the server can be dropped into Fixtures\library. -->
+    <None Include="Fixtures\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

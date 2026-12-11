@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Options;
 using QuantMonitor.Api.Analytics;
+using QuantMonitor.Api.Arena;
 using QuantMonitor.Api.Configuration;
 using QuantMonitor.Api.Models;
 
@@ -11,7 +12,7 @@ namespace QuantMonitor.Api.DataSources;
 /// High-fidelity quantitative simulation source anchored on GR-Quant-S1 & GR-Quant-S2 (XAUUSD No-Overnight CFD)
 /// plus 14..100+ multi-asset peer strategies with synchronized OHLCV K-lines and MQ Deal ledgers.
 /// </summary>
-public sealed class DemoSimulationDataSource : IMt5MonitorDataSource
+public sealed class DemoSimulationDataSource : IMt5MonitorDataSource, IMarketCandleSource
 {
     private sealed record StrategySeed(
         string StrategyId,
@@ -56,12 +57,60 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource
     private ulong _nextTicket = 90_000_001;
     private ulong _nextPositionId = 70_000_001;
 
+    public const string DemoNamePrefix = "[DEMO] ";
+    public const string DemoGroup = @"DEMO\SIMULATED";
+    public const string SimulatedServerLabel = "SIMULATED";
+
     public string Mode => "Demo";
 
-    public DemoSimulationDataSource(IOptions<MonitorOptions> options)
+    private readonly IArenaQuoteSink? _quoteSink;
+    private readonly SymbolCatalog? _catalog;
+
+    public DemoSimulationDataSource(IOptions<MonitorOptions> options, IArenaQuoteSink? quoteSink = null, SymbolCatalog? catalog = null)
     {
+        _quoteSink = quoteSink;
+        _catalog = catalog;
         var count = Math.Clamp(options.Value.DemoStrategyCount, 2, 120);
         InitializeUniverse(count);
+        lock (_sync) PublishQuotes();
+    }
+
+    /// <summary>
+    /// Pushes the simulated prices into the arena, labelled SIMULATED (accepted in Demo mode only). The spread is the
+    /// arena symbol's reference spread around the simulated price.
+    /// </summary>
+    private void PublishQuotes()
+    {
+        if (_quoteSink is null) return;
+        var quotes = new Dictionary<string, (double Bid, double Ask)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var market in _markets.Values)
+        {
+            ArenaSymbolSpec? spec = null;
+            var known = _catalog is not null && _catalog.TryGet(market.Symbol, out spec);
+            var spread = known ? spec!.TypicalSpreadPoints * spec.TickSize : market.TickSize * 2;
+            var digits = known ? spec!.Digits : 5;
+            var half = spread / 2.0;
+            // Rounded to the symbol's digits like a real feed (no 157.39350000000002 prices).
+            quotes[market.Symbol] = (Math.Round(market.CurrentPrice - half, digits), Math.Round(market.CurrentPrice + half, digits));
+        }
+
+        _quoteSink.ApplyQuotes(quotes, QuoteSources.Simulated);
+    }
+
+    /// <summary>Simulated candles of an arena symbol from M15 upwards (never interpolated below M15).</summary>
+    public Task<IReadOnlyList<OhlcBarDto>?> GetSymbolCandlesAsync(string arenaSymbol, string timeframe, int bars, CancellationToken ct)
+    {
+        var tf = BarAggregator.NormalizeTimeframe(timeframe);
+        if (tf is "M1" or "M5") return Task.FromResult<IReadOnlyList<OhlcBarDto>?>(null);
+
+        lock (_sync)
+        {
+            if (!_markets.TryGetValue(arenaSymbol, out var market)) return Task.FromResult<IReadOnlyList<OhlcBarDto>?>(null);
+            var aggregated = BarAggregator.Aggregate(market.BaseM15Bars, tf);
+            var count = Math.Clamp(bars, 1, 1500);
+            IReadOnlyList<OhlcBarDto> slice = aggregated.Count > count ? aggregated.Skip(aggregated.Count - count).ToList() : aggregated.ToList();
+            return Task.FromResult<IReadOnlyList<OhlcBarDto>?>(slice);
+        }
     }
 
     public Task<MonitorHealthDto> GetHealthAsync(CancellationToken ct = default)
@@ -79,7 +128,7 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource
                 Mode: Mode,
                 Mt5SdkCompiled: sdkCompiled,
                 Mt5Connected: false,
-                Mt5Server: "SIMULATED (Golden River Demo Profile)",
+                Mt5Server: SimulatedServerLabel,
                 StrategyCount: _strategies.Count,
                 ActivePositionsCount: openCount,
                 DotNetRuntime: RuntimeInformation.FrameworkDescription,
@@ -92,9 +141,24 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource
     {
         lock (_sync)
         {
-            var summaries = _strategies.Select(EnsureAnalysis).Select(a => a.Summary).ToList();
-            return Task.FromResult(QuantMetricsEngine.BuildPortfolioOverview(summaries, DateTimeOffset.UtcNow));
+            var analyses = _strategies.Select(EnsureAnalysis).ToList();
+            return Task.FromResult(QuantMetricsEngine.BuildPortfolioOverview(
+                analyses.Select(a => a.Summary).ToList(), DateTimeOffset.UtcNow, CurveLookup(analyses)));
         }
+    }
+
+    public IReadOnlyList<EquityPointDto>? GetEquityCurve(string strategyId)
+    {
+        lock (_sync)
+        {
+            return _strategies.Select(EnsureAnalysis).FirstOrDefault(a => a.Summary.StrategyId == strategyId)?.EquityCurve;
+        }
+    }
+
+    private static Func<string, IReadOnlyList<EquityPointDto>?> CurveLookup(IEnumerable<QuantAnalysisResult> analyses)
+    {
+        var curves = analyses.ToDictionary(a => a.Summary.StrategyId, a => a.EquityCurve, StringComparer.OrdinalIgnoreCase);
+        return id => curves.GetValueOrDefault(id);
     }
 
     public Task<IReadOnlyList<StrategySummaryDto>> GetStrategiesAsync(CancellationToken ct = default)
@@ -313,6 +377,8 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource
                 }
             }
 
+            PublishQuotes();
+
             // Mark open positions to market & refresh cached analyses
             foreach (var state in _strategies)
             {
@@ -332,8 +398,9 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource
                 state.CachedAnalysis = null;
             }
 
-            var summaries = _strategies.Select(EnsureAnalysis).Select(a => a.Summary).ToList();
-            var overview = QuantMetricsEngine.BuildPortfolioOverview(summaries, now);
+            var analyses = _strategies.Select(EnsureAnalysis).ToList();
+            var summaries = analyses.Select(a => a.Summary).ToList();
+            var overview = QuantMetricsEngine.BuildPortfolioOverview(summaries, now, CurveLookup(analyses));
             return Task.FromResult(new LiveSnapshotBroadcastDto(overview, summaries, now));
         }
     }
@@ -433,8 +500,19 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource
                 RandomSeed: 2000 + idx));
         }
 
-        foreach (var seed in presets.Take(strategyCount))
+        var index = 0;
+        foreach (var preset in presets.Take(strategyCount))
         {
+            // Simulated accounts must be unmistakable: [DEMO] name prefix, a DEMO group and login / magic numbers
+            // from a reserved fake range (never the magic numbers of the real EAs).
+            index++;
+            var seed = preset with
+            {
+                Name = DemoNamePrefix + preset.Name,
+                Group = DemoGroup,
+                Login = 9_900_000UL + (ulong)index,
+                Magic = 99_000_000UL + (ulong)index
+            };
             var state = BuildSimulatedStrategy(seed);
             _strategies.Add(state);
             _strategyMap[seed.StrategyId] = state;

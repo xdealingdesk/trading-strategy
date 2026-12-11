@@ -1,0 +1,564 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Microsoft.Extensions.Options;
+using QuantMonitor.Api.Arena;
+using QuantMonitor.Api.Models;
+
+namespace QuantMonitor.Api.Library;
+
+/// <summary>An instance of the library as of the last poll (immutable).</summary>
+public sealed record LibraryInstanceView(
+    long Magic,
+    string TraderId,
+    TxStrategyFile Snapshot,
+    string RunMode,
+    bool Online,
+    DateTimeOffset UpdatedUtc,
+    string BrokerSymbol,
+    string Symbol,                  // arena symbol when the arena lists it, otherwise the canonical broker name
+    string? ArenaSymbol,
+    double? ValuePerUnitUsd,
+    DateTimeOffset StageSinceUtc,
+    IReadOnlyList<TxSignalRow> Signals,   // oldest first, bounded
+    IReadOnlyList<TxTradeRow> Trades)     // oldest first, bounded
+{
+    public string Name => string.IsNullOrWhiteSpace(Snapshot.StrategyName) ? Snapshot.StrategyId ?? $"Strategy {Magic}" : Snapshot.StrategyName!;
+
+    /// <summary>
+    /// Real money only when the EA sends real orders (LIVE) on a REAL account. SHADOW is virtual, and LIVE on a
+    /// demo or contest account trades play money: both are simulated and must be labelled as such.
+    /// </summary>
+    public bool IsSimulated => !(RunMode == "LIVE" && RealAccount);
+
+    /// <summary>The EA runs on a REAL account (as opposed to DEMO / CONTEST or an older file without the field).</summary>
+    public bool RealAccount => string.Equals(Snapshot.AccountMode, "REAL", StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>A signal row read in this poll. History = it was already in the file when the reader first saw it.</summary>
+public sealed record LibraryNewSignal(LibraryInstanceView Instance, TxSignalRow Row, bool History, double? RealizedNet);
+
+public sealed record LibraryPoll(IReadOnlyList<LibraryInstanceView> Instances, IReadOnlyList<LibraryNewSignal> Signals);
+
+/// <summary>
+/// Reads the strategy library telemetry (MetaQuotes Common\Files) every few seconds: the latest snapshot per magic,
+/// a bounded tail of signals and trades per magic, contract specs and backtest summaries. Never exposes the MT5
+/// login, server or the folder. Read-only: it never writes a telemetry file.
+/// </summary>
+public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerContractSource
+{
+    private const string MarketSymbolsFile = "tx_market_symbols.json";
+    private const string BacktestsFile = "tx_backtests.json";
+
+    private sealed class Instance(long magic, string dir)
+    {
+        public long Magic { get; } = magic;
+        public TxStrategyFile? Snapshot;
+        public (long Length, DateTime Mtime) JsonStamp;
+        public DateTime JsonMtimeUtc;
+        public readonly CsvTail Signals = new(Path.Combine(dir, $"tx_signals_{magic}.csv"));
+        public readonly CsvTail Trades = new(Path.Combine(dir, $"tx_trades_{magic}.csv"));
+        public readonly List<TxSignalRow> SignalRows = [];
+        public readonly List<(TxTradeRow Row, double CumulativeNet)> TradeRows = [];
+        public double CumulativeNet;
+        public bool SignalsLoaded;
+        public string? Stage;
+        public DateTimeOffset StageSince;
+    }
+
+    private readonly StrategyLibraryOptions _options;
+    private readonly SymbolCatalog _catalog;
+    private readonly TimeProvider _time;
+    private readonly ILogger<StrategyLibraryReader> _logger;
+    private readonly object _sync = new();
+    private readonly Dictionary<long, Instance> _instances = [];
+    private Dictionary<string, TxMarketSymbol> _symbolsByName = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, TxMarketSymbol> _symbolsByCanonical = new(StringComparer.OrdinalIgnoreCase);
+    private string? _accountCurrency;
+    private int? _serverGmtOffset;
+    private (long, DateTime) _marketStamp;
+    private (long, DateTime) _backtestStamp;
+    private TxBacktestsFile _backtests = new("", 0, []);
+    private volatile IReadOnlyList<LibraryInstanceView> _views = [];
+
+    public StrategyLibraryReader(
+        IOptions<StrategyLibraryOptions> options, SymbolCatalog catalog, TimeProvider time, ILogger<StrategyLibraryReader> logger)
+    {
+        _options = options.Value;
+        _catalog = catalog;
+        _time = time;
+        _logger = logger;
+    }
+
+    /// <summary>Raised after every poll (outside the reader's lock).</summary>
+    public event Action<LibraryPoll>? Polled;
+
+    public bool Configured => _options.IsEnabled() && Directory.Exists(_options.ResolveTelemetryDir());
+
+    public IReadOnlyList<LibraryInstanceView> Instances => _views;
+
+    /// <summary>Broker clock offset (server time − UTC) reported by the market feed EA, when known.</summary>
+    public int? ServerGmtOffsetSeconds { get { lock (_sync) return _serverGmtOffset; } }
+
+    int? IBrokerContractSource.ServerUtcOffsetSeconds => ServerGmtOffsetSeconds;
+
+    [GeneratedRegex(@"^tx_strategy_(\d+)\.json$", RegexOptions.CultureInvariant)]
+    private static partial Regex StrategyFileName();
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (!_options.IsEnabled())
+        {
+            _logger.LogInformation("Strategy library: disabled (StrategyLibrary:Enabled=false or no telemetry folder).");
+            return;
+        }
+
+        var interval = TimeSpan.FromSeconds(Math.Clamp(_options.PollSeconds, 1, 60));
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                PollOnce();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Strategy library poll failed.");
+            }
+
+            try
+            {
+                await Task.Delay(interval, _time, stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    /// <summary>One read of the telemetry folder. Public for tests.</summary>
+    public LibraryPoll PollOnce()
+    {
+        var dir = _options.ResolveTelemetryDir();
+        var now = _time.GetUtcNow();
+        var raw = new List<(Instance Instance, TxSignalRow Row, bool History)>();
+        LibraryPoll poll;
+
+        lock (_sync)
+        {
+            if (Directory.Exists(dir))
+            {
+                ReadMarketSymbols(Path.Combine(dir, MarketSymbolsFile));
+                ReadBacktests(Path.Combine(dir, BacktestsFile));
+
+                var seen = new HashSet<long>();
+                foreach (var file in Directory.EnumerateFiles(dir, "tx_strategy_*.json", SearchOption.TopDirectoryOnly))
+                {
+                    var match = StrategyFileName().Match(Path.GetFileName(file));
+                    if (!match.Success || !long.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var magic)) continue;
+
+                    if (!_instances.TryGetValue(magic, out var instance)) _instances[magic] = instance = new Instance(magic, dir);
+                    ReadSnapshot(instance, file, now);
+                    if (instance.Snapshot is null) continue;
+
+                    seen.Add(magic);
+                    ReadTrades(instance);
+                    ReadSignals(instance, raw, now);
+                }
+
+                // A strategy whose telemetry file is gone left the library.
+                foreach (var gone in _instances.Keys.Where(m => !seen.Contains(m)).ToList()) _instances.Remove(gone);
+            }
+            else
+            {
+                _instances.Clear();
+            }
+
+            var views = _instances.Values.OrderBy(i => i.Magic).Select(i => ToView(i, now)).ToList();
+            var byMagic = views.ToDictionary(v => v.Magic);
+            _views = views;
+            poll = new LibraryPoll(views, raw
+                .Where(r => byMagic.ContainsKey(r.Instance.Magic))
+                .Select(r => new LibraryNewSignal(byMagic[r.Instance.Magic], r.Row, r.History, RealizedNetOf(r.Instance, r.Row)))
+                .ToList());
+        }
+
+        try
+        {
+            Polled?.Invoke(poll);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Strategy library subscriber failed.");
+        }
+
+        return poll;
+    }
+
+    // ======================= files =======================
+
+    private static (long, DateTime) Stamp(string path)
+    {
+        var info = new FileInfo(path);
+        return info.Exists ? (info.Length, info.LastWriteTimeUtc) : (-1, DateTime.MinValue);
+    }
+
+    private void ReadSnapshot(Instance instance, string path, DateTimeOffset now)
+    {
+        var stamp = Stamp(path);
+        if (instance.Snapshot is not null && stamp == instance.JsonStamp) return;
+
+        // Atomic replace by the EA: a read can still race with the rename. Retry once, keep the last good snapshot.
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                var bytes = TelemetryParser.ReadShared(path);
+                var parsed = bytes is null ? null : TelemetryParser.ParseStrategy(bytes);
+                if (parsed is null) break;
+                if (parsed.Magic == 0) parsed.Magic = instance.Magic;
+                if (parsed.Magic != instance.Magic) break;
+
+                instance.Snapshot = parsed;
+                instance.JsonStamp = stamp;
+                instance.JsonMtimeUtc = stamp.Item2;
+                var stage = (parsed.Stage ?? string.Empty).ToUpperInvariant();
+                if (stage != instance.Stage)
+                {
+                    instance.Stage = stage;
+                    instance.StageSince = TelemetryParser.ParseUtc(parsed.UpdatedUtc) ?? now;
+                }
+
+                return;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                if (attempt == 0) Thread.Sleep(50);
+            }
+        }
+
+        _logger.LogDebug("Strategy library: telemetry of {Magic} not readable right now; keeping the last good snapshot.", instance.Magic);
+    }
+
+    private void ReadTrades(Instance instance)
+    {
+        var lines = instance.Trades.ReadNewLines(out var restarted);
+        if (restarted)
+        {
+            instance.TradeRows.Clear();
+            instance.CumulativeNet = 0;
+        }
+
+        if (lines is null || lines.Count == 0 || instance.Trades.Header is null) return;
+        var header = TelemetryParser.HeaderIndex(instance.Trades.Header);
+        foreach (var line in lines)
+        {
+            if (TelemetryParser.ParseTrade(header, line) is not { } row) continue;
+            instance.CumulativeNet += row.Net;
+            instance.TradeRows.Add((row, instance.CumulativeNet));
+        }
+
+        var max = Math.Max(10, _options.MaxTradesPerStrategy);
+        if (instance.TradeRows.Count > max) instance.TradeRows.RemoveRange(0, instance.TradeRows.Count - max);
+    }
+
+    private void ReadSignals(Instance instance, List<(Instance, TxSignalRow, bool)> output, DateTimeOffset now)
+    {
+        var lines = instance.Signals.ReadNewLines(out var restarted);
+        if (lines is null) return;   // not readable right now: nothing is decided until it is
+
+        HashSet<(long, DateTimeOffset, string, long?)>? before = null;
+        if (restarted)
+        {
+            // The file was replaced: rows that were already known are not new.
+            before = instance.SignalRows.Select(r => (r.Seq, r.Utc, r.Action, r.Ticket)).ToHashSet();
+            instance.SignalRows.Clear();
+        }
+
+        // Rows that were in the file when the reader first saw it are history, never fresh events.
+        var history = !instance.SignalsLoaded;
+        instance.SignalsLoaded = true;
+        if (lines.Count == 0 || instance.Signals.Header is null) return;
+
+        var header = TelemetryParser.HeaderIndex(instance.Signals.Header);
+        foreach (var line in lines)
+        {
+            if (TelemetryParser.ParseSignal(header, line) is not { } row) continue;
+            instance.SignalRows.Add(row);
+            var known = before?.Contains((row.Seq, row.Utc, row.Action, row.Ticket)) == true;
+            output.Add((instance, row, history || known));
+        }
+
+        var max = Math.Max(10, _options.MaxSignalsPerStrategy);
+        if (instance.SignalRows.Count > max) instance.SignalRows.RemoveRange(0, instance.SignalRows.Count - max);
+    }
+
+    private void ReadMarketSymbols(string path)
+    {
+        var stamp = Stamp(path);
+        if (stamp == _marketStamp) return;
+        try
+        {
+            var bytes = TelemetryParser.ReadShared(path);
+            if (bytes is null)
+            {
+                _marketStamp = stamp;
+                return;
+            }
+
+            var file = TelemetryParser.ParseMarketSymbols(bytes);
+            if (file?.Symbols is null) return;
+            var byName = new Dictionary<string, TxMarketSymbol>(StringComparer.OrdinalIgnoreCase);
+            var byCanonical = new Dictionary<string, TxMarketSymbol>(StringComparer.OrdinalIgnoreCase);
+            foreach (var s in file.Symbols)
+            {
+                if (string.IsNullOrWhiteSpace(s.Name)) continue;
+                byName[s.Name.Trim()] = s;
+                byCanonical.TryAdd(string.IsNullOrWhiteSpace(s.Canonical) ? StripSuffix(s.Name) : s.Canonical.Trim(), s);
+            }
+
+            _symbolsByName = byName;
+            _symbolsByCanonical = byCanonical;
+            _accountCurrency = file.AccountCurrency;
+            _serverGmtOffset = file.ServerGmtOffsetSec;
+            _marketStamp = stamp;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            // Being replaced: read again next poll, keep the last good table.
+        }
+    }
+
+    private void ReadBacktests(string path)
+    {
+        var stamp = Stamp(path);
+        if (stamp == _backtestStamp) return;
+        try
+        {
+            var bytes = TelemetryParser.ReadShared(path);
+            _backtests = bytes is null ? new TxBacktestsFile("", 0, []) : TelemetryParser.ParseBacktests(bytes);
+            _backtestStamp = stamp;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            // keep the last good file
+        }
+    }
+
+    // ======================= symbols / contracts =======================
+
+    private static string StripSuffix(string brokerSymbol)
+    {
+        var s = brokerSymbol.Trim();
+        return s.EndsWith('.') ? s.TrimEnd('.') : s;
+    }
+
+    /// <summary>Canonical broker name ("AUDCAD." → "AUDCAD") from tx_market_symbols.json, falling back to trimming a trailing '.'.</summary>
+    private string CanonicalOf(string brokerSymbol) =>
+        _symbolsByName.TryGetValue(brokerSymbol.Trim(), out var s) && !string.IsNullOrWhiteSpace(s.Canonical)
+            ? s.Canonical.Trim()
+            : StripSuffix(brokerSymbol);
+
+    private TxMarketSymbol? ContractOf(string brokerOrCanonical)
+    {
+        var key = brokerOrCanonical.Trim();
+        if (_symbolsByName.TryGetValue(key, out var s) || _symbolsByCanonical.TryGetValue(key, out s)
+            || _symbolsByCanonical.TryGetValue(StripSuffix(key), out s))
+        {
+            return s;
+        }
+
+        // Arena name of a broker symbol with another name (WTI ↔ USOil).
+        return _symbolsByCanonical.Values.FirstOrDefault(c =>
+            string.Equals(_catalog.ResolveArenaSymbol(c.Canonical ?? c.Name), key, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>USD per 1.0 price move for one lot at the broker (value_per_unit), or null when unknown / not USD.</summary>
+    public double? ValuePerUnitUsd(string brokerOrCanonicalSymbol)
+    {
+        if (string.IsNullOrWhiteSpace(brokerOrCanonicalSymbol)) return null;
+        lock (_sync)
+        {
+            if (!string.IsNullOrWhiteSpace(_accountCurrency) && !string.Equals(_accountCurrency, "USD", StringComparison.OrdinalIgnoreCase)) return null;
+            return ContractOf(brokerOrCanonicalSymbol)?.ValuePerUnit is double v && v > 0 && double.IsFinite(v) ? v : null;
+        }
+    }
+
+    // ======================= views and DTOs =======================
+
+    public static string TraderIdOf(long magic) => $"lib-{magic}";
+
+    private LibraryInstanceView ToView(Instance i, DateTimeOffset now)
+    {
+        var snap = i.Snapshot!;
+        var broker = snap.Symbol ?? string.Empty;
+        var canonical = CanonicalOf(broker);
+        var arena = _catalog.ResolveArenaSymbol(canonical);
+        if (arena is not null && !_catalog.TryGetListed(arena, out _)) arena = null;
+        var updated = TelemetryParser.ParseUtc(snap.UpdatedUtc) ?? new DateTimeOffset(i.JsonMtimeUtc, TimeSpan.Zero);
+        var online = now - updated <= TimeSpan.FromSeconds(Math.Max(5, _options.StaleSeconds));
+        var usd = string.IsNullOrWhiteSpace(_accountCurrency) || string.Equals(_accountCurrency, "USD", StringComparison.OrdinalIgnoreCase);
+        double? vpu = usd && ContractOf(broker)?.ValuePerUnit is double v && v > 0 && double.IsFinite(v) ? v : null;
+
+        return new LibraryInstanceView(
+            Magic: i.Magic,
+            TraderId: TraderIdOf(i.Magic),
+            Snapshot: snap,
+            RunMode: string.Equals(snap.RunMode, "LIVE", StringComparison.OrdinalIgnoreCase) ? "LIVE" : (snap.RunMode ?? "SHADOW").ToUpperInvariant(),
+            Online: online,
+            UpdatedUtc: updated,
+            BrokerSymbol: broker,
+            Symbol: arena ?? canonical,
+            ArenaSymbol: arena,
+            ValuePerUnitUsd: vpu,
+            StageSinceUtc: i.StageSince == default ? updated : i.StageSince,
+            Signals: i.SignalRows.ToList(),
+            Trades: i.TradeRows.Select(t => t.Row).ToList());
+    }
+
+    private static double? RealizedNetOf(Instance instance, TxSignalRow row)
+    {
+        if (row.IsOpen || row.Ticket is null) return null;
+        for (var k = instance.TradeRows.Count - 1; k >= 0; k--)
+        {
+            if (instance.TradeRows[k].Row.Ticket == row.Ticket) return instance.TradeRows[k].Row.Net;
+        }
+
+        return null;
+    }
+
+    public LibraryStatusDto GetStatus()
+    {
+        var views = _views;
+        var last = views.Count == 0 ? (DateTimeOffset?)null : views.Max(v => v.UpdatedUtc);
+        return new LibraryStatusDto(Configured, views.Count, views.Count(v => v.Online), last is null ? null : TelemetryParser.FormatUtc(last.Value));
+    }
+
+    public IReadOnlyList<LibraryStrategyDto> GetStrategies()
+    {
+        lock (_sync) return _views.Select(ToDto).ToList();
+    }
+
+    public LibraryStrategyDetailDto? GetStrategy(long magic)
+    {
+        lock (_sync)
+        {
+            var view = _views.FirstOrDefault(v => v.Magic == magic);
+            if (view is null || !_instances.TryGetValue(magic, out var instance)) return null;
+
+            var positions = (view.Snapshot.Positions ?? [])
+                .Select(p => new LibraryPositionDto(
+                    p.Ticket, (p.Side ?? string.Empty).ToUpperInvariant(), p.Lots, p.Price, NullIfZero(p.Sl), NullIfZero(p.Tp),
+                    FormatOrEmpty(p.OpenedUtc), p.Pnl))
+                .ToList();
+
+            var signals = view.Signals.AsEnumerable().Reverse().Take(100).Select(r => ToSignalDto(view, r)).ToList();
+            var trades = view.Trades.AsEnumerable().Reverse().Take(200).Select(t => ToTradeDto(view, t)).ToList();
+
+            var allocated = view.Snapshot.AllocatedCapital;
+            var curve = new List<LibraryEquityPointDto>(instance.TradeRows.Count + 1);
+            if (instance.TradeRows.Count > 0)
+            {
+                var (first, firstCum) = instance.TradeRows[0];
+                curve.Add(new LibraryEquityPointDto(
+                    TelemetryParser.FormatUtc(first.EntryUtc ?? first.ExitUtc), Math.Round(allocated + firstCum - first.Net, 2)));
+                curve.AddRange(instance.TradeRows.Select(t =>
+                    new LibraryEquityPointDto(TelemetryParser.FormatUtc(t.Row.ExitUtc), Math.Round(allocated + t.CumulativeNet, 2))));
+            }
+
+            return new LibraryStrategyDetailDto(ToDto(view), positions, signals, trades, curve);
+        }
+    }
+
+    public IReadOnlyList<LibrarySignalDto> GetSignals(int limit)
+    {
+        limit = Math.Clamp(limit, 1, 200);
+        lock (_sync)
+        {
+            return _views
+                .SelectMany(v => v.Signals.Select(r => (View: v, Row: r)))
+                .OrderByDescending(x => x.Row.Utc).ThenByDescending(x => x.Row.Seq).ThenBy(x => x.View.Magic)
+                .Take(limit)
+                .Select(x => ToSignalDto(x.View, x.Row))
+                .ToList();
+        }
+    }
+
+    private LibraryStrategyDto ToDto(LibraryInstanceView v)
+    {
+        var s = v.Snapshot;
+        var side = (s.Position?.Side ?? "FLAT").ToUpperInvariant();
+        var last = s.LastSignal is { Action: { Length: > 0 } action }
+            ? new LibraryLastSignalDto(action.ToUpperInvariant(), FormatOrEmpty(s.LastSignal.Utc), s.LastSignal.Price, s.LastSignal.Reason ?? string.Empty)
+            : null;
+
+        return new LibraryStrategyDto(
+            Magic: v.Magic,
+            StrategyId: s.StrategyId ?? string.Empty,
+            Name: v.Name,
+            Family: (s.Family ?? string.Empty).ToUpperInvariant(),
+            RiskClass: (s.RiskClass ?? string.Empty).ToUpperInvariant(),
+            RunMode: v.RunMode,
+            IsSimulated: v.IsSimulated,
+            Symbol: v.Symbol,
+            Timeframe: s.Timeframe ?? string.Empty,
+            Online: v.Online,
+            UpdatedUtc: TelemetryParser.FormatUtc(v.UpdatedUtc),
+            Stage: (s.Stage ?? string.Empty).ToUpperInvariant(),
+            Score: s.Score,
+            Bias: string.IsNullOrWhiteSpace(s.Bias) ? "NEUTRAL" : s.Bias.ToUpperInvariant(),
+            TriggerPrice: NullIfZero(s.TriggerPrice),
+            Note: s.Note ?? string.Empty,
+            Halted: s.Halted,
+            HaltReason: string.IsNullOrWhiteSpace(s.HaltReason) ? null : s.HaltReason,
+            Position: new LibraryPositionSummaryDto(
+                side, s.Position?.Layers ?? 0, s.Position?.Lots ?? 0,
+                side == "FLAT" ? null : NullIfZero(s.Position?.AvgPrice ?? 0), s.Position?.FloatingPnl ?? 0),
+            AllocatedCapital: s.AllocatedCapital,
+            Equity: s.Equity,
+            RealizedPnl: s.RealizedPnl,
+            ReturnPct: s.ReturnPct,
+            TodayPnl: s.TodayPnl,
+            TodayTrades: s.TodayTrades,
+            TotalTrades: s.TotalTrades,
+            WinRatePct: s.WinRatePct,
+            ProfitFactor: s.ProfitFactor,
+            DrawdownPct: s.DrawdownPct,
+            MaxDrawdownPct: s.MaxDrawdownPct,
+            LastSignal: last,
+            TraderId: v.TraderId,
+            Backtests: _backtests.Results
+                .Where(b => b.Magic == v.Magic)
+                .Select(b => new LibraryBacktestDto(
+                    b.Label, DateOrRaw(b.From), DateOrRaw(b.To), b.Engine, _backtests.Model, b.Trades,
+                    b.Trades > 0 ? Math.Round(b.Wins * 100.0 / b.Trades, 2) : 0, b.NetPnl,
+                    _backtests.Deposit > 0 ? Math.Round(b.NetPnl / _backtests.Deposit * 100.0, 2) : 0,
+                    b.ProfitFactor, b.MaxDrawdownPct, b.Halted))
+                .ToList());
+    }
+
+    private LibrarySignalDto ToSignalDto(LibraryInstanceView v, TxSignalRow r) =>
+        new(TelemetryParser.FormatUtc(r.Utc), r.Seq, v.Magic, string.IsNullOrEmpty(r.StrategyId) ? v.Snapshot.StrategyId ?? string.Empty : r.StrategyId,
+            v.Name, DisplaySymbol(r.Symbol, v), r.Action, r.Price, r.Lots, NullIfZero(r.Sl), NullIfZero(r.Tp), r.Reason, r.Ticket,
+            r.Mode != "LIVE" || !v.RealAccount);   // a LIVE fill on a demo account is still play money
+
+    private LibraryTradeDto ToTradeDto(LibraryInstanceView v, TxTradeRow t) =>
+        new(TelemetryParser.FormatUtc(t.ExitUtc), v.Magic, string.IsNullOrEmpty(t.StrategyId) ? v.Snapshot.StrategyId ?? string.Empty : t.StrategyId,
+            DisplaySymbol(t.Symbol, v), t.Ticket, t.Side, t.Lots, t.EntryUtc is null ? string.Empty : TelemetryParser.FormatUtc(t.EntryUtc.Value),
+            t.EntryPrice, t.ExitPrice, NullIfZero(t.Sl), NullIfZero(t.Tp), t.Gross, t.Commission, t.Swap, t.Net, t.Reason,
+            t.Mode != "LIVE" || !v.RealAccount);
+
+    private string DisplaySymbol(string brokerSymbol, LibraryInstanceView v)
+    {
+        if (string.IsNullOrWhiteSpace(brokerSymbol) || string.Equals(brokerSymbol, v.BrokerSymbol, StringComparison.OrdinalIgnoreCase)) return v.Symbol;
+        var canonical = CanonicalOf(brokerSymbol);
+        return _catalog.ResolveArenaSymbol(canonical) ?? canonical;
+    }
+
+    private static double? NullIfZero(double value) => value == 0 || !double.IsFinite(value) ? null : value;
+
+    private static string FormatOrEmpty(string? utc) =>
+        TelemetryParser.ParseUtc(utc) is { } t ? TelemetryParser.FormatUtc(t) : string.Empty;
+
+    private static string DateOrRaw(string text) =>
+        TelemetryParser.ParseUtc(text) is { } t ? TelemetryParser.FormatUtc(t) : text;
+}

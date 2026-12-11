@@ -27,4 +27,7 @@ public interface IMt5MonitorDataSource
 
     /// <summary>Advances live mark-to-market state (used by SignalR broadcast loop).</summary>
     Task<LiveSnapshotBroadcastDto> RefreshAndBuildLiveSnapshotAsync(CancellationToken ct = default);
+
+    /// <summary>The strategy's current equity curve (cached; null when unknown). Feeds the portfolio drawdown.</summary>
+    IReadOnlyList<EquityPointDto>? GetEquityCurve(string strategyId) => null;
 }

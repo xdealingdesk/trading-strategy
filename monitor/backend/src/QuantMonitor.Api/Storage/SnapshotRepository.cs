@@ -12,13 +12,16 @@ namespace QuantMonitor.Api.Storage;
 public sealed class SnapshotRepository
 {
     private readonly string _connectionString;
+    private readonly int _retentionDays;
     private readonly ILogger<SnapshotRepository> _logger;
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private bool _initialized;
+    private DateTimeOffset _lastPruneUtc = DateTimeOffset.MinValue;
 
     public SnapshotRepository(IOptions<MonitorOptions> options, ILogger<SnapshotRepository> logger)
     {
         _logger = logger;
+        _retentionDays = options.Value.SnapshotRetentionDays;
         var dbPath = options.Value.SnapshotDbPath;
         if (string.IsNullOrWhiteSpace(dbPath))
         {
@@ -74,6 +77,16 @@ public sealed class SnapshotRepository
 
                 CREATE INDEX IF NOT EXISTS idx_snapshots_strategy_time
                     ON strategy_snapshots(strategy_id, captured_unix);
+
+                CREATE INDEX IF NOT EXISTS idx_snapshots_time
+                    ON strategy_snapshots(captured_unix);
+
+                CREATE TABLE IF NOT EXISTS strategy_drawdown_marks (
+                    strategy_id TEXT PRIMARY KEY,
+                    max_drawdown_pct REAL NOT NULL,
+                    max_drawdown_usd REAL NOT NULL,
+                    updated_unix INTEGER NOT NULL
+                );
                 """;
             await cmd.ExecuteNonQueryAsync(ct);
             _initialized = true;
@@ -134,10 +147,94 @@ public sealed class SnapshotRepository
             }
 
             await tx.CommitAsync(ct);
+            await PruneIfDueAsync(conn, ct);
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Skipped snapshot write cycle.");
+        }
+    }
+
+    /// <summary>Retention: rows older than Monitor:SnapshotRetentionDays go, checked at most once a day.</summary>
+    private async Task PruneIfDueAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        if (_retentionDays <= 0 || DateTimeOffset.UtcNow - _lastPruneUtc < TimeSpan.FromDays(1)) return;
+        _lastPruneUtc = DateTimeOffset.UtcNow;
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM strategy_snapshots WHERE captured_unix < $cut;";
+        cmd.Parameters.AddWithValue("$cut", DateTimeOffset.UtcNow.AddDays(-_retentionDays).ToUnixTimeSeconds());
+        var removed = await cmd.ExecuteNonQueryAsync(ct);
+        if (removed > 0)
+        {
+            _logger.LogInformation("Pruned {Count} strategy snapshots older than {Days} days.", removed, _retentionDays);
+        }
+    }
+
+    /// <summary>B6: the worst drawdown seen per strategy (floating P&amp;L included), kept across restarts.</summary>
+    public async Task<IReadOnlyList<(string StrategyId, double Pct, double Usd)>> LoadDrawdownMarksAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        var result = new List<(string, double, double)>();
+        if (!_initialized) return result;
+
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT strategy_id, max_drawdown_pct, max_drawdown_usd FROM strategy_drawdown_marks;";
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                result.Add((reader.GetString(0), reader.GetDouble(1), reader.GetDouble(2)));
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not load drawdown marks.");
+        }
+
+        return result;
+    }
+
+    public async Task SaveDrawdownMarksAsync(IReadOnlyList<(string StrategyId, double Pct, double Usd)> marks, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        if (!_initialized || marks.Count == 0) return;
+
+        try
+        {
+            await using var conn = new SqliteConnection(_connectionString);
+            await conn.OpenAsync(ct);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO strategy_drawdown_marks (strategy_id, max_drawdown_pct, max_drawdown_usd, updated_unix)
+                VALUES ($sid, $pct, $usd, $ts)
+                ON CONFLICT(strategy_id) DO UPDATE SET
+                    max_drawdown_pct = MAX(max_drawdown_pct, excluded.max_drawdown_pct),
+                    max_drawdown_usd = MAX(max_drawdown_usd, excluded.max_drawdown_usd),
+                    updated_unix = excluded.updated_unix;
+                """;
+            var pSid = cmd.Parameters.Add("$sid", SqliteType.Text);
+            var pPct = cmd.Parameters.Add("$pct", SqliteType.Real);
+            var pUsd = cmd.Parameters.Add("$usd", SqliteType.Real);
+            cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            foreach (var (id, pct, usd) in marks)
+            {
+                pSid.Value = id;
+                pPct.Value = pct;
+                pUsd.Value = usd;
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+
+            await tx.CommitAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Skipped drawdown mark write.");
         }
     }
 }

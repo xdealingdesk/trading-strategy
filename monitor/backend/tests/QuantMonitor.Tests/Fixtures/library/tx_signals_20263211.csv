@@ -1,0 +1,2 @@
+utc,seq,strategy_id,magic,symbol,mode,action,price,lots,sl,tp,reason,ticket
+2026-12-11T13:40:00Z,1,tx-grid,20263211,XAUUSD.,SHADOW,OPEN_LONG,2655.20,0.01,2630.00,0.00,Grid L 1,7

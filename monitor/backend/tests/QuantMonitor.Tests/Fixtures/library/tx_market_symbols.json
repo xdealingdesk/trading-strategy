@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "updated_utc": "2026-12-11T14:13:57Z",
+  "server": "Broker-Server",
+  "login": 1000001,
+  "account_currency": "USD",
+  "leverage": 500,
+  "server_gmt_offset_sec": 7200,
+  "symbols": [
+    {"name": "NAS100.", "canonical": "NAS100", "description": "NASDAQ 100 index of US listed shares", "path": "GR - CFD.\\NAS100.", "digits": 1, "point": 0.10000000, "tick_size": 0.10000000, "tick_value": 0.100000, "contract_size": 1.0000, "currency_base": "USD", "currency_profit": "USD", "currency_margin": "USD", "volume_min": 0.1000, "volume_step": 0.1000, "volume_max": 50.00, "stops_level": 4, "spread_points": 25, "swap_mode": "CURRENCY_MARGIN", "swap_long": -4.6900, "swap_short": -0.0800, "swap_3day": 5, "calc_mode": "CFDLEVERAGE", "trade_mode": "FULL", "margin_per_lot": 78.10, "value_per_unit": 0.999985, "bid": 26032.4, "ask": 26034.9, "session_open": true},
+    {"name": "XAUUSD.", "canonical": "XAUUSD", "description": "Gold vs US Dollar", "digits": 2, "point": 0.01, "tick_size": 0.01, "tick_value": 1.0, "contract_size": 100.0, "volume_min": 0.01, "volume_step": 0.01, "volume_max": 50.00, "calc_mode": "CFDLEVERAGE", "margin_per_lot": 532.40, "value_per_unit": 100.0, "bid": 2661.50, "ask": 2661.70, "session_open": true},
+    {"name": "USOil.", "canonical": "USOil", "description": "Crude oil", "digits": 2, "point": 0.01, "tick_size": 0.01, "tick_value": 0.1, "contract_size": 100.0, "volume_min": 0.01, "volume_step": 0.01, "volume_max": 50.00, "calc_mode": "CFDLEVERAGE", "margin_per_lot": 15.36, "value_per_unit": 100.0, "bid": 76.80, "ask": 76.86, "session_open": true},
+    {"name": "AUDCAD.", "canonical": "AUDCAD", "description": "Australian Dollar vs Canadian Dollar", "digits": 5, "point": 0.00001, "tick_size": 0.00001, "tick_value": 0.72, "contract_size": 100000.0, "volume_min": 0.01, "volume_step": 0.01, "volume_max": 50.00, "calc_mode": "FOREX", "margin_per_lot": 131.20, "value_per_unit": 72000.0, "bid": 0.93749, "ask": 0.93776, "session_open": true}
+  ]
+}

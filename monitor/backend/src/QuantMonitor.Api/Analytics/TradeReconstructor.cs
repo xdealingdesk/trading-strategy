@@ -8,6 +8,37 @@ namespace QuantMonitor.Api.Analytics;
 /// </summary>
 public static class TradeReconstructor
 {
+    /// <summary>
+    /// B1: the account's funding split into the initial capital (deposits within 24 h of the first deposit) and every
+    /// later balance operation (deposits +, withdrawals −). Balance operations are capital, never P&amp;L. Without a
+    /// deposit in the history window the fallback is the capital and no flows are returned (they are part of it).
+    /// </summary>
+    public static (double Initial, IReadOnlyList<CapitalFlow> LaterFlows) ExtractCapital(
+        IReadOnlyList<MqDealDto> deals, double fallbackCapital)
+    {
+        var balanceOps = deals
+            .Where(d => string.Equals(d.Side, "BALANCE", StringComparison.OrdinalIgnoreCase) && d.Profit != 0)
+            .OrderBy(d => d.TimeUnix)
+            .ThenBy(d => d.Ticket)
+            .ToList();
+        var firstDeposit = balanceOps.FirstOrDefault(d => d.Profit > 0);
+        if (firstDeposit is null)
+        {
+            return (fallbackCapital, Array.Empty<CapitalFlow>());
+        }
+
+        var initial = balanceOps.Where(d => d.Profit > 0 && d.TimeUnix <= firstDeposit.TimeUnix + 86_400).ToList();
+        var later = balanceOps.Except(initial).Select(d => new CapitalFlow(d.TimeUnix, d.Profit)).ToList();
+        return (Math.Round(initial.Sum(d => d.Profit), 2), later);
+    }
+
+    /// <summary>
+    /// Capital before the realized P&amp;L of the history window when it holds no deposit: balance minus that P&amp;L
+    /// (B1: previously the larger of that and the balance, which turned realized profit into capital).
+    /// </summary>
+    public static double FallbackCapital(double balance, double realizedInWindow) =>
+        balance - realizedInWindow > 0 ? balance - realizedInWindow : Math.Max(balance, 1.0);
+
     public static double ExtractInitialCapital(IReadOnlyList<MqDealDto> deals, double fallbackCapital = 100_000.0)
     {
         var deposits = deals

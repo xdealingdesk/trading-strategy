@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using QuantMonitor.Api.Analytics;
+using QuantMonitor.Api.Arena;
 using QuantMonitor.Api.Configuration;
 using QuantMonitor.Api.Models;
 using QuantMonitor.Api.Services;
@@ -15,7 +16,7 @@ namespace QuantMonitor.Api.DataSources;
 /// produced by the headless London EC2 MT5 read-only investor bridge (`real_mt5_snapshot.json`).
 /// ZERO simulated/fake strategies are generated in this mode.
 /// </summary>
-public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
+public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerClock
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -24,6 +25,8 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
 
     private readonly MonitorOptions _options;
     private readonly Mt5AccountPoolStore _poolStore;
+    private readonly IBrokerContractSource _broker;
+    private readonly DrawdownWatermarks _drawdowns;
     private readonly ILogger<RealMt5BridgeDataSource> _logger;
     private readonly SemaphoreSlim _reloadLock = new(1, 1);
 
@@ -46,12 +49,34 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
     public RealMt5BridgeDataSource(
         IOptions<MonitorOptions> options,
         Mt5AccountPoolStore poolStore,
+        IBrokerContractSource broker,
+        DrawdownWatermarks drawdowns,
         ILogger<RealMt5BridgeDataSource> logger)
     {
         _options = options.Value;
         _poolStore = poolStore;
+        _broker = broker;
+        _drawdowns = drawdowns;
         _logger = logger;
     }
+
+    /// <summary>
+    /// B5: the poller writes MT5 times, which are broker server time. Offset (server − UTC) from configuration, else
+    /// from the snapshot, else from the library's market feed; null = unknown (times stay as written).
+    /// </summary>
+    public int? ServerUtcOffsetSeconds =>
+        _options.RealMt5.ServerUtcOffsetSeconds ?? _latestRaw?.ServerUtcOffsetSec ?? _broker.ServerUtcOffsetSeconds;
+
+    private bool IsFresh =>
+        _snapshotUpdatedUtc > DateTimeOffset.MinValue
+        && DateTimeOffset.UtcNow - _snapshotUpdatedUtc <= TimeSpan.FromSeconds(Math.Max(15, _options.RealMt5.StaleThresholdSeconds));
+
+    /// <summary>F2: a stale snapshot means the poller (or its terminal) is gone: nothing is ONLINE then.</summary>
+    private StrategySummaryDto Current(CachedBundle b) =>
+        IsFresh || b.Summary.Status != "ONLINE" ? b.Summary : b.Summary with { Status = "OFFLINE" };
+
+    public IReadOnlyList<EquityPointDto>? GetEquityCurve(string strategyId) =>
+        _bundles.TryGetValue(strategyId, out var b) ? b.Analysis.EquityCurve : null;
 
     public async Task<IReadOnlyList<Mt5PoolAccountDto>> GetPoolAccountsAsync(CancellationToken ct = default)
     {
@@ -138,9 +163,7 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
 #endif
         await EnsureLoadedAsync(ct);
 
-        var threshold = TimeSpan.FromSeconds(Math.Max(15, _options.RealMt5.StaleThresholdSeconds));
-        var isFresh = _snapshotUpdatedUtc > DateTimeOffset.MinValue
-                      && (DateTimeOffset.UtcNow - _snapshotUpdatedUtc) <= threshold;
+        var isFresh = IsFresh;
         var connectedCount = _latestRaw?.Accounts?.Count(a => a.Connected) ?? 0;
         var mt5Connected = isFresh && connectedCount > 0;
 
@@ -169,15 +192,15 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
     public async Task<PortfolioOverviewDto> GetPortfolioOverviewAsync(CancellationToken ct = default)
     {
         await EnsureLoadedAsync(ct);
-        var summaries = _bundles.Values.Select(b => b.Summary).ToList();
-        return QuantMetricsEngine.BuildPortfolioOverview(summaries, DateTimeOffset.UtcNow);
+        var summaries = _bundles.Values.Select(Current).ToList();
+        return QuantMetricsEngine.BuildPortfolioOverview(summaries, DateTimeOffset.UtcNow, GetEquityCurve);
     }
 
     public async Task<IReadOnlyList<StrategySummaryDto>> GetStrategiesAsync(CancellationToken ct = default)
     {
         await EnsureLoadedAsync(ct);
         return _bundles.Values
-            .Select(b => b.Summary)
+            .Select(Current)
             .OrderByDescending(s => s.ReturnPct)
             .ThenBy(s => s.AccountLogin)
             .ToList();
@@ -192,7 +215,7 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
         }
 
         return new StrategyDetailDto(
-            Summary: b.Summary,
+            Summary: Current(b),
             EquityCurve: b.Analysis.EquityCurve,
             MonthlyReturns: b.Analysis.MonthlyReturns,
             OpenPositions: b.OpenPositions,
@@ -325,11 +348,11 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
         await EnsureLoadedAsync(ct);
         var now = DateTimeOffset.UtcNow;
         var summaries = _bundles.Values
-            .Select(b => b.Summary)
+            .Select(Current)
             .OrderByDescending(s => s.ReturnPct)
             .ThenBy(s => s.AccountLogin)
             .ToList();
-        var overview = QuantMetricsEngine.BuildPortfolioOverview(summaries, now);
+        var overview = QuantMetricsEngine.BuildPortfolioOverview(summaries, now, GetEquityCurve);
         return new LiveSnapshotBroadcastDto(overview, summaries, now);
     }
 
@@ -408,6 +431,8 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
         var nowUtc = DateTimeOffset.TryParse(snapshot.UpdatedAtUtc, out var ts) ? ts : DateTimeOffset.UtcNow;
         var groupByMagic = _options.RealMt5.GroupByMagic;
         var next = new Dictionary<string, CachedBundle>(StringComparer.OrdinalIgnoreCase);
+        var offset = _options.RealMt5.ServerUtcOffsetSeconds ?? snapshot.ServerUtcOffsetSec ?? _broker.ServerUtcOffsetSeconds ?? 0;
+        long ToUtc(long brokerUnix) => brokerUnix > 0 ? brokerUnix - offset : brokerUnix;
 
         foreach (var acc in snapshot.Accounts ?? [])
         {
@@ -430,7 +455,7 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
                     Swap: d.Swap,
                     Fee: d.Fee,
                     NetProfit: d.NetProfit,
-                    TimeUnix: d.TimeUnix,
+                    TimeUnix: ToUtc(d.TimeUnix),
                     Reason: d.Reason ?? "BROKER",
                     Comment: d.Comment ?? string.Empty))
                 .ToList();
@@ -449,17 +474,15 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
                     TakeProfit: p.TakeProfit,
                     FloatingProfit: p.FloatingProfit,
                     Swap: p.Swap,
-                    OpenTimeUnix: p.OpenTimeUnix,
+                    OpenTimeUnix: ToUtc(p.OpenTimeUnix),
                     Comment: p.Comment ?? string.Empty))
                 .ToList();
 
             var realizedFromTrades = deals
                 .Where(d => d.Side is "BUY" or "SELL")
                 .Sum(d => d.NetProfit);
-            var fallbackInitial = acc.Connected
-                ? Math.Max(acc.Balance - realizedFromTrades, acc.Balance > 0 ? acc.Balance : 1.0)
-                : 1.0;
-            var initialCapital = TradeReconstructor.ExtractInitialCapital(deals, fallbackInitial);
+            var fallbackInitial = acc.Connected ? TradeReconstructor.FallbackCapital(acc.Balance, realizedFromTrades) : 1.0;
+            var (initialCapital, laterFlows) = TradeReconstructor.ExtractCapital(deals, fallbackInitial);
 
             var magics = groupByMagic
                 ? deals.Where(d => d.Side is "BUY" or "SELL").Select(d => d.MagicNumber)
@@ -476,14 +499,24 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
 
             foreach (var magic in magics)
             {
-                var stratDeals = groupByMagic && !singleStrategyOnAccount
-                    ? deals.Where(d => d.MagicNumber == magic || d.Side == "BALANCE").ToList()
-                    : deals;
-                var stratPos = groupByMagic && !singleStrategyOnAccount
-                    ? positions.Where(p => p.MagicNumber == magic).ToList()
-                    : positions;
+                // B2: balance operations belong to the account, not to every magic of it. A strategy that shares an
+                // account gets its configured allocation (Monitor:Mt5Manager:StrategyLabels:{magic}:AllocatedCapital)
+                // or an equal share of the account's capital.
+                var wholeAccount = !groupByMagic || singleStrategyOnAccount;
+                var stratDeals = wholeAccount
+                    ? deals
+                    : deals.Where(d => d.MagicNumber == magic && d.Side is "BUY" or "SELL").ToList();
+                var stratPos = wholeAccount
+                    ? positions
+                    : positions.Where(p => p.MagicNumber == magic).ToList();
+                _options.Mt5Manager.StrategyLabels.TryGetValue(magic.ToString(), out var label);
+                var strategyCapital = wholeAccount
+                    ? initialCapital
+                    : label?.AllocatedCapital is > 0
+                        ? label.AllocatedCapital.Value
+                        : Math.Max(initialCapital + laterFlows.Sum(f => f.Amount), 1.0) / magics.Count;
 
-                var roundTrips = TradeReconstructor.BuildRoundTrips(stratDeals, initialCapital);
+                var roundTrips = TradeReconstructor.BuildRoundTrips(stratDeals, strategyCapital);
                 var strategyId = magic > 0 ? $"mt5-{acc.Login}-{magic}" : $"mt5-{acc.Login}";
                 var displayName = singleStrategyOnAccount
                     ? accountBaseName
@@ -506,15 +539,16 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
                     timeframe: string.IsNullOrWhiteSpace(acc.Timeframe) ? "M30" : acc.Timeframe,
                     tag: string.IsNullOrWhiteSpace(acc.Tag) ? "GR-Test-STP" : acc.Tag,
                     status: acc.Connected ? "ONLINE" : "OFFLINE",
-                    initialCapital: initialCapital,
+                    initialCapital: strategyCapital,
                     roundTrips: roundTrips,
                     openPositions: stratPos,
                     nowUtc: nowUtc,
                     authoritativeBalance: authBal,
-                    authoritativeEquity: authEq);
+                    authoritativeEquity: authEq,
+                    capitalFlows: wholeAccount ? laterFlows : null);
 
                 next[strategyId] = new CachedBundle(
-                    Summary: analysis.Summary,
+                    Summary: _drawdowns.Apply(analysis.Summary),
                     Analysis: analysis,
                     Deals: stratDeals,
                     RoundTrips: roundTrips,
@@ -543,7 +577,8 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
 
             if (TryFindBarsInMap(map, symbol, out var list) && list.Count > 0)
             {
-                return list.Select(b => new OhlcBarDto(b.Time, b.Open, b.High, b.Low, b.Close, b.Volume)).ToList();
+                var offset = ServerUtcOffsetSeconds ?? 0;   // B5: bar times are broker server time
+                return list.Select(b => new OhlcBarDto(b.Time - offset, b.Open, b.High, b.Low, b.Close, b.Volume)).ToList();
             }
         }
 
@@ -599,6 +634,7 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource
     {
         public string? UpdatedAtUtc { get; set; }
         public string? Server { get; set; }
+        public int? ServerUtcOffsetSec { get; set; }
         public List<RealMt5AccountPayload>? Accounts { get; set; }
         public Dictionary<string, List<RawOhlcBar>>? BarsM5BySymbol { get; set; }
         public Dictionary<string, List<RawOhlcBar>>? BarsM15BySymbol { get; set; }

@@ -1,42 +1,68 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
-using Microsoft.Extensions.Options;
-using QuantMonitor.Api.Configuration;
+using QuantMonitor.Api.Arena;
 using QuantMonitor.Api.DataSources;
-using QuantMonitor.Api.Services;
+using QuantMonitor.Api.Models;
+using QuantMonitor.Api.Security;
 
 namespace QuantMonitor.Api.Hubs;
 
+/// <summary>
+/// Real-time hub. Requires the same authentication as the REST API. A connection never advances any engine:
+/// it joins its monitor group, registers for its own <c>ArenaTick</c> (markets + its own account and positions)
+/// and may say which arena symbol it is watching (presence counts).
+/// </summary>
+[Authorize]
 public sealed class StrategyMonitorHub(
     IMt5MonitorDataSource dataSource,
-    PaperTradingArenaService arenaService,
-    IOptions<MonitorOptions> options) : Hub
+    StrategyVisibility visibility,
+    HubConnectionRegistry connections,
+    PresenceTracker presence,
+    SymbolCatalog catalog,
+    MarketViewService markets,
+    TerminalService terminal) : Hub
 {
-    public const string AuthenticatedGroup = "authenticated-monitor";
+    /// <summary>Administrators: unfiltered portfolio snapshots.</summary>
+    public const string AdminGroup = "monitor-admins";
+
+    /// <summary>Everyone else: snapshots limited to Monitor:PublishedStrategyIds.</summary>
+    public const string UserGroup = "monitor-users";
 
     public override async Task OnConnectedAsync()
     {
-        var opts = options.Value;
-        var requireAuth = (opts.Auth.RequireApiKey && !string.IsNullOrWhiteSpace(opts.Auth.ApiKey))
-                          || (opts.Auth.RequireSupabaseAuth && !string.IsNullOrWhiteSpace(opts.Auth.SupabaseProjectUrl));
-
-        var httpCtx = Context.GetHttpContext();
-        var isAuthorized = !requireAuth
-                           || (httpCtx?.Items.TryGetValue("IsAuthorizedMonitor", out var flag) == true && flag is true);
-
-        if (isAuthorized)
+        var caller = CallerIdentity.From(Context.User);
+        if (!caller.HasAccount)
         {
-            await Groups.AddToGroupAsync(Context.ConnectionId, AuthenticatedGroup);
-            var snapshot = await dataSource.RefreshAndBuildLiveSnapshotAsync();
-            await Clients.Caller.SendAsync("PortfolioSnapshot", snapshot);
+            Context.Abort();
+            return;
         }
 
-        await Clients.Caller.SendAsync("ArenaTick", arenaService.StepLiveTick());
+        await Groups.AddToGroupAsync(Context.ConnectionId, caller.IsAdmin ? AdminGroup : UserGroup);
+        connections.Add(Context.ConnectionId, caller.UserKey!);
+
+        // Read-only snapshot: a connecting client must not trigger a refresh / simulation step.
+        var ct = Context.ConnectionAborted;
+        var snapshot = new LiveSnapshotBroadcastDto(
+            await dataSource.GetPortfolioOverviewAsync(ct),
+            await dataSource.GetStrategiesAsync(ct),
+            DateTimeOffset.UtcNow);
+        await Clients.Caller.SendAsync("PortfolioSnapshot", visibility.Filter(caller.IsAdmin, snapshot, dataSource.GetEquityCurve), ct);
+        await Clients.Caller.SendAsync("ArenaTick", terminal.BuildLiveTick(caller.UserKey!, markets.GetMarkets(), null, null), ct);
         await base.OnConnectedAsync();
+    }
+
+    public override Task OnDisconnectedAsync(Exception? exception)
+    {
+        connections.Remove(Context.ConnectionId);
+        presence.Unwatch(Context.ConnectionId);
+        return base.OnDisconnectedAsync(exception);
     }
 
     public async Task SubscribeStrategy(string strategyId)
     {
-        if (!string.IsNullOrWhiteSpace(strategyId))
+        if (!string.IsNullOrWhiteSpace(strategyId)
+            && strategyId.Length <= 128
+            && visibility.CanSee(CallerIdentity.From(Context.User).IsAdmin, strategyId))
         {
             await Groups.AddToGroupAsync(Context.ConnectionId, $"strategy:{strategyId}");
         }
@@ -44,9 +70,27 @@ public sealed class StrategyMonitorHub(
 
     public async Task UnsubscribeStrategy(string strategyId)
     {
-        if (!string.IsNullOrWhiteSpace(strategyId))
+        if (!string.IsNullOrWhiteSpace(strategyId) && strategyId.Length <= 128)
         {
             await Groups.RemoveFromGroupAsync(Context.ConnectionId, $"strategy:{strategyId}");
         }
+    }
+
+    /// <summary>The client shows this arena symbol (counts towards <c>onlineViewers</c>).</summary>
+    public Task WatchSymbol(string symbol)
+    {
+        var caller = CallerIdentity.From(Context.User);
+        if (caller.HasAccount && catalog.TryGetListed(symbol, out var spec))
+        {
+            presence.Watch(Context.ConnectionId, spec.Symbol, "u:" + caller.UserKey);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task UnwatchSymbol()
+    {
+        presence.Unwatch(Context.ConnectionId);
+        return Task.CompletedTask;
     }
 }

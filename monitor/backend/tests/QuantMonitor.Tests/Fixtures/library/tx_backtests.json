@@ -1,0 +1,40 @@
+{
+    "schema":  1,
+    "generatedUtc":  "2026-12-11T15:00:00Z",
+    "model":  "1-minute OHLC",
+    "deposit":  10000,
+    "results":  [
+                    {
+                        "magic":  20263010,
+                        "ea":  "TX_EmaCross_EA",
+                        "symbol":  "XAUUSD",
+                        "timeframe":  "H1",
+                        "label":  "2025 全年",
+                        "from":  "2025-01-01",
+                        "to":  "2026-01-01",
+                        "engine":  "TESTER",
+                        "trades":  116,
+                        "wins":  39,
+                        "netPnl":  551.23,
+                        "profitFactor":  1.233,
+                        "maxDrawdownPct":  7.06,
+                        "halted":  false
+                    },
+                    {
+                        "magic":  20263010,
+                        "ea":  "TX_EmaCross_EA",
+                        "symbol":  "XAUUSD",
+                        "timeframe":  "H1",
+                        "label":  "2026 年 1–11 月",
+                        "from":  "2026-01-01",
+                        "to":  "2026-12-01",
+                        "engine":  "TESTER",
+                        "trades":  80,
+                        "wins":  30,
+                        "netPnl":  -120.5,
+                        "profitFactor":  0.94,
+                        "maxDrawdownPct":  9.8,
+                        "halted":  true
+                    }
+                ]
+}

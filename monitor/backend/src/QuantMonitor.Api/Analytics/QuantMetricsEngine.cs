@@ -16,8 +16,14 @@ public sealed record QuantAnalysisResult(
     double GrossProfitUsd,
     double GrossLossUsd);
 
+/// <summary>A balance operation after the initial capital: deposit (+) or withdrawal (−). Capital, never P&amp;L.</summary>
+public sealed record CapitalFlow(long TimeUnix, double Amount);
+
 public static class QuantMetricsEngine
 {
+    /// <summary>Daily returns needed before Sharpe / Sortino are reported (about one trading month).</summary>
+    public const int MinRiskRatioDays = 20;
+
     public static QuantAnalysisResult AnalyzeStrategy(
         string strategyId,
         string name,
@@ -33,12 +39,17 @@ public static class QuantMetricsEngine
         IReadOnlyList<OpenPositionDto> openPositions,
         DateTimeOffset nowUtc,
         double? authoritativeBalance = null,
-        double? authoritativeEquity = null)
+        double? authoritativeEquity = null,
+        IReadOnlyList<CapitalFlow>? capitalFlows = null)
     {
         var safeInitial = Math.Max(initialCapital, 1.0);
         var orderedTrades = roundTrips
             .OrderBy(t => t.ExitTimeUnix)
             .ThenBy(t => t.ExitDealTicket)
+            .ToList();
+        var flows = (capitalFlows ?? Array.Empty<CapitalFlow>())
+            .Where(f => f.Amount != 0)
+            .OrderBy(f => f.TimeUnix)
             .ToList();
 
         var floatingPnl = Math.Round(openPositions.Sum(p => p.FloatingProfit + p.Swap), 2);
@@ -48,13 +59,14 @@ public static class QuantMetricsEngine
 
         var balance = authoritativeBalance.HasValue
             ? Math.Round(authoritativeBalance.Value, 2)
-            : Math.Round(safeInitial + realizedNetProfit, 2);
+            : Math.Round(safeInitial + flows.Sum(f => f.Amount) + realizedNetProfit, 2);
         var equity = authoritativeEquity.HasValue
             ? Math.Round(authoritativeEquity.Value, 2)
             : Math.Round(balance + floatingPnl, 2);
 
-        var totalNetProfit = Math.Round(equity - safeInitial, 2);
-        var returnPct = Math.Round((totalNetProfit / safeInitial) * 100.0, 2);
+        // B1: the result is trading only (closed round trips + open positions). Deposits and withdrawals move the
+        // balance, never the profit, the (time-weighted) return or the drawdown.
+        var totalNetProfit = Math.Round(realizedNetProfit + floatingPnl, 2);
 
         // Today PnL (UTC day)
         var todayStartUnix = new DateTimeOffset(nowUtc.Year, nowUtc.Month, nowUtc.Day, 0, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
@@ -69,10 +81,17 @@ public static class QuantMetricsEngine
             ? orderedTrades[0].EntryTimeUnix - 3600
             : nowUtc.AddDays(-1).ToUnixTimeSeconds();
 
-        var runningBalance = safeInitial;
-        var peakEquity = safeInitial;
+        // Walk closed trades and capital flows in time order. Balance follows the money; the return index
+        // (time-weighted, NormalizedEquity) and the drawdowns follow trading results only.
+        var capital = safeInitial;
+        var pnl = 0.0;
+        var index = 1.0;
+        var peakIndex = 1.0;
+        var peakPnl = 0.0;
         var maxDdUsd = 0.0;
         var maxDdPct = 0.0;
+        var equityBefore = new double[orderedTrades.Count];
+        var nextFlow = 0;
 
         equityCurve.Add(new EquityPointDto(
             TimeUnix: startUnix,
@@ -84,44 +103,63 @@ public static class QuantMetricsEngine
             DrawdownPct: 0.0,
             DrawdownUsd: 0.0));
 
-        foreach (var trade in orderedTrades)
+        for (var i = 0; i < orderedTrades.Count; i++)
         {
-            runningBalance += trade.NetProfit;
-            if (runningBalance > peakEquity)
+            var trade = orderedTrades[i];
+            while (nextFlow < flows.Count && flows[nextFlow].TimeUnix <= trade.ExitTimeUnix)
             {
-                peakEquity = runningBalance;
+                capital += flows[nextFlow++].Amount;
             }
 
-            var ddUsd = Math.Max(0.0, peakEquity - runningBalance);
-            var ddPct = peakEquity > 0 ? (ddUsd / peakEquity) * 100.0 : 0.0;
-            if (ddUsd > maxDdUsd) maxDdUsd = ddUsd;
-            if (ddPct > maxDdPct) maxDdPct = ddPct;
+            var before = Math.Max(capital + pnl, 1.0);
+            equityBefore[i] = before;
+            pnl += trade.NetProfit;
+            index = Math.Max(1e-9, index * (1.0 + trade.NetProfit / before));
+            peakIndex = Math.Max(peakIndex, index);
+            peakPnl = Math.Max(peakPnl, pnl);
+
+            var ddPct = (peakIndex - index) / peakIndex * 100.0;
+            var ddUsd = peakPnl - pnl;
+            maxDdPct = Math.Max(maxDdPct, ddPct);
+            maxDdUsd = Math.Max(maxDdUsd, ddUsd);
 
             equityCurve.Add(new EquityPointDto(
                 TimeUnix: trade.ExitTimeUnix,
                 DateLabel: DateTimeOffset.FromUnixTimeSeconds(trade.ExitTimeUnix).ToString("yyyy-MM-dd"),
-                Balance: Math.Round(runningBalance, 2),
-                Equity: Math.Round(runningBalance, 2),
-                NormalizedEquity: Math.Round((runningBalance / safeInitial) * 100.0, 3),
-                CumulativePnl: Math.Round(runningBalance - safeInitial, 2),
+                Balance: Math.Round(capital + pnl, 2),
+                Equity: Math.Round(capital + pnl, 2),
+                NormalizedEquity: Math.Round(index * 100.0, 3),
+                CumulativePnl: Math.Round(pnl, 2),
                 DrawdownPct: Math.Round(-ddPct, 3),
                 DrawdownUsd: Math.Round(-ddUsd, 2)));
         }
 
-        // Append live mark-to-market point
+        // Live mark-to-market point: the open positions' floating P&L counts for the return and the drawdown.
         var nowUnix = nowUtc.ToUnixTimeSeconds();
-        if (equity > peakEquity) peakEquity = equity;
-        var currentDdUsd = Math.Max(0.0, peakEquity - equity);
-        var currentDdPct = peakEquity > 0 ? (currentDdUsd / peakEquity) * 100.0 : 0.0;
-        if (currentDdUsd > maxDdUsd) maxDdUsd = currentDdUsd;
-        if (currentDdPct > maxDdPct) maxDdPct = currentDdPct;
+        while (nextFlow < flows.Count && flows[nextFlow].TimeUnix <= nowUnix)
+        {
+            capital += flows[nextFlow++].Amount;
+        }
+
+        var liveIndex = Math.Max(1e-9, index * (1.0 + floatingPnl / Math.Max(capital + pnl, 1.0)));
+        var livePnl = pnl + floatingPnl;
+        peakIndex = Math.Max(peakIndex, liveIndex);
+        peakPnl = Math.Max(peakPnl, livePnl);
+        var currentDdPct = (peakIndex - liveIndex) / peakIndex * 100.0;
+        var currentDdUsd = peakPnl - livePnl;
+        maxDdPct = Math.Max(maxDdPct, currentDdPct);
+        maxDdUsd = Math.Max(maxDdUsd, currentDdUsd);
+        // Without flows the time-weighted return equals P&L / capital; computed directly to keep it exact.
+        var returnPct = flows.Count == 0
+            ? Math.Round(totalNetProfit / safeInitial * 100.0, 2)
+            : Math.Round((liveIndex - 1.0) * 100.0, 2);
 
         equityCurve.Add(new EquityPointDto(
             TimeUnix: Math.Max(nowUnix, equityCurve[^1].TimeUnix + 1),
             DateLabel: nowUtc.ToString("yyyy-MM-dd"),
             Balance: balance,
             Equity: equity,
-            NormalizedEquity: Math.Round((equity / safeInitial) * 100.0, 3),
+            NormalizedEquity: Math.Round(liveIndex * 100.0, 3),
             CumulativePnl: totalNetProfit,
             DrawdownPct: Math.Round(-currentDdPct, 3),
             DrawdownUsd: Math.Round(-currentDdUsd, 2)));
@@ -146,10 +184,10 @@ public static class QuantMetricsEngine
         var (maxConsWins, maxConsLosses) = ComputeConsecutiveStreaks(orderedTrades);
 
         // Daily Returns for Sharpe / Sortino / Calmar
-        var (sharpe, sortino, calmar) = ComputeRiskRatios(orderedTrades, safeInitial, maxDdPct, totalNetProfit);
+        var (sharpe, sortino, calmar) = ComputeRiskRatios(orderedTrades, equityBefore, returnPct, maxDdPct, nowUtc);
 
         // Monthly Return Matrix
-        var monthlyReturns = ComputeMonthlyReturns(orderedTrades, safeInitial);
+        var monthlyReturns = ComputeMonthlyReturns(orderedTrades, equityBefore);
 
         // Compact 36-point sparkline for high-density leaderboard rendering (100+ rows)
         var sparkline = DownsampleSparkline(equityCurve, 36);
@@ -206,9 +244,14 @@ public static class QuantMetricsEngine
             GrossLossUsd: -grossLossAbs);
     }
 
+    /// <summary>
+    /// Portfolio figures over the given strategies. <paramref name="curveOf"/> supplies each strategy's equity curve:
+    /// the portfolio drawdown is measured on their summed trading P&amp;L (F3: no invented factor); without curves it is 0.
+    /// </summary>
     public static PortfolioOverviewDto BuildPortfolioOverview(
         IReadOnlyList<StrategySummaryDto> strategies,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        Func<string, IReadOnlyList<EquityPointDto>?>? curveOf = null)
     {
         if (strategies.Count == 0)
         {
@@ -223,12 +266,18 @@ public static class QuantMetricsEngine
         var todayRealized = Math.Round(todayTotal - totalFloating, 2);
         var startOfDayEquity = Math.Max(1.0, totalEquity - todayTotal);
         var todayReturnPct = Math.Round((todayTotal / startOfDayEquity) * 100.0, 2);
-        var cumProfit = Math.Round(totalEquity - totalInitial, 2);
+        var cumProfit = Math.Round(strategies.Sum(s => s.NetProfit), 2);   // B1: trading results, not equity − capital
         var cumReturnPct = totalInitial > 0 ? Math.Round((cumProfit / totalInitial) * 100.0, 2) : 0.0;
         var avgWinRate = Math.Round(strategies.Average(s => s.WinRatePct), 2);
         var finitePf = strategies.Where(s => s.ProfitFactor < 99.0).Select(s => s.ProfitFactor).ToList();
         var avgPf = finitePf.Count > 0 ? Math.Round(finitePf.Average(), 2) : 0.0;
-        var portfolioDdEstimate = Math.Round(strategies.Max(s => s.MaxDrawdownPct) * 0.65, 2);
+        var portfolioDdEstimate = curveOf is null
+            ? 0.0
+            : CombinedMaxDrawdownPct(strategies
+                .Select(s => (s.InitialCapital, curveOf(s.StrategyId)))
+                .Where(p => p.Item2 is { Count: > 0 })
+                .Select(p => (p.InitialCapital, p.Item2!))
+                .ToList());
         var totalSwap = Math.Round(strategies.Sum(s => s.TotalSwap), 2);
         var zeroSwapViolations = strategies.Count(s => !s.ZeroOvernightCompliant);
 
@@ -330,49 +379,64 @@ public static class QuantMetricsEngine
         return (maxW, maxL);
     }
 
+    /// <summary>
+    /// B7: one return per day from the first entry to the last exit – every weekday (0 when nothing closed) plus any
+    /// weekend day with a close – so quiet days count. Day return = closed P&amp;L / equity before that day's first close.
+    /// </summary>
+    internal static List<double> DailyReturns(IReadOnlyList<MqTradeRoundTripDto> orderedTrades, IReadOnlyList<double> equityBefore)
+    {
+        var result = new List<double>();
+        if (orderedTrades.Count == 0) return result;
+
+        var pnlByDay = new Dictionary<DateOnly, (double Base, double Pnl)>();
+        for (var i = 0; i < orderedTrades.Count; i++)
+        {
+            var day = DayOf(orderedTrades[i].ExitTimeUnix);
+            pnlByDay[day] = pnlByDay.TryGetValue(day, out var d)
+                ? (d.Base, d.Pnl + orderedTrades[i].NetProfit)
+                : (equityBefore[i], orderedTrades[i].NetProfit);
+        }
+
+        var first = DayOf(Math.Min(orderedTrades.Min(t => t.EntryTimeUnix), orderedTrades[0].ExitTimeUnix));
+        var last = DayOf(orderedTrades[^1].ExitTimeUnix);
+        for (var day = first; day <= last; day = day.AddDays(1))
+        {
+            if (pnlByDay.TryGetValue(day, out var d)) result.Add(d.Pnl / Math.Max(d.Base, 1.0));
+            else if (day.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday)) result.Add(0.0);
+        }
+
+        return result;
+    }
+
+    private static DateOnly DayOf(long unix) => DateOnly.FromDateTime(DateTimeOffset.FromUnixTimeSeconds(unix).UtcDateTime);
+
     private static (double Sharpe, double Sortino, double Calmar) ComputeRiskRatios(
         IReadOnlyList<MqTradeRoundTripDto> orderedTrades,
-        double initialCapital,
+        IReadOnlyList<double> equityBefore,
+        double returnPct,
         double maxDrawdownPct,
-        double totalNetProfit)
+        DateTimeOffset nowUtc)
     {
         if (orderedTrades.Count < 2)
         {
             return (0.0, 0.0, 0.0);
         }
 
-        var dailyGroups = orderedTrades
-            .GroupBy(t => DateTimeOffset.FromUnixTimeSeconds(t.ExitTimeUnix).UtcDateTime.Date)
-            .OrderBy(g => g.Key)
-            .ToList();
-
-        if (dailyGroups.Count < 2)
+        // Annualised with √252 trading days; fewer than MinRiskRatioDays samples are not reported (0).
+        double sharpe = 0.0, sortino = 0.0;
+        var daily = DailyReturns(orderedTrades, equityBefore);
+        if (daily.Count >= MinRiskRatioDays)
         {
-            return (0.0, 0.0, 0.0);
+            var mean = daily.Average();
+            var stdDev = Math.Sqrt(daily.Sum(r => (r - mean) * (r - mean)) / (daily.Count - 1));
+            sharpe = stdDev > 1e-12 ? Math.Round(mean / stdDev * Math.Sqrt(252.0), 2) : 0.0;
+            var downsideDev = Math.Sqrt(daily.Sum(r => r < 0 ? r * r : 0.0) / daily.Count);
+            sortino = downsideDev > 1e-12 ? Math.Round(mean / downsideDev * Math.Sqrt(252.0), 2) : 0.0;
         }
 
-        var dailyReturns = new List<double>(dailyGroups.Count);
-        var equity = initialCapital;
-        foreach (var day in dailyGroups)
-        {
-            var dayPnl = day.Sum(t => t.NetProfit);
-            dailyReturns.Add(dayPnl / Math.Max(equity, 1.0));
-            equity = Math.Max(1.0, equity + dayPnl);
-        }
-
-        var mean = dailyReturns.Average();
-        var variance = dailyReturns.Sum(r => (r - mean) * (r - mean)) / Math.Max(dailyReturns.Count - 1, 1);
-        var stdDev = Math.Sqrt(variance);
-        var sharpe = stdDev > 1e-9 ? Math.Round((mean / stdDev) * Math.Sqrt(252.0), 2) : 0.0;
-
-        var downsideSquares = dailyReturns.Where(r => r < 0).Select(r => r * r).ToList();
-        var downsideDev = downsideSquares.Count > 0
-            ? Math.Sqrt(downsideSquares.Sum() / dailyReturns.Count)
-            : 0.0;
-        var sortino = downsideDev > 1e-9 ? Math.Round((mean / downsideDev) * Math.Sqrt(252.0), 2) : (mean > 0 ? 5.0 : 0.0);
-
-        var spanDays = Math.Max(1.0, (dailyGroups[^1].Key - dailyGroups[0].Key).TotalDays);
-        var annualizedReturnPct = ((totalNetProfit / initialCapital) * 100.0) * (365.0 / Math.Max(spanDays, 30.0));
+        var firstUnix = orderedTrades.Min(t => t.EntryTimeUnix);
+        var spanDays = Math.Max(1.0, (nowUtc - DateTimeOffset.FromUnixTimeSeconds(firstUnix)).TotalDays);
+        var annualizedReturnPct = returnPct * (365.0 / Math.Max(spanDays, 30.0));
         var calmar = maxDrawdownPct > 0.05 ? Math.Round(annualizedReturnPct / maxDrawdownPct, 2) : 0.0;
 
         return (sharpe, sortino, calmar);
@@ -380,39 +444,67 @@ public static class QuantMetricsEngine
 
     private static IReadOnlyList<MonthlyReturnCellDto> ComputeMonthlyReturns(
         IReadOnlyList<MqTradeRoundTripDto> orderedTrades,
-        double initialCapital)
+        IReadOnlyList<double> equityBefore)
     {
-        if (orderedTrades.Count == 0)
-        {
-            return Array.Empty<MonthlyReturnCellDto>();
-        }
-
         var result = new List<MonthlyReturnCellDto>();
-        var runningEquity = initialCapital;
-
-        foreach (var monthGroup in orderedTrades
-                     .GroupBy(t =>
-                     {
-                         var dt = DateTimeOffset.FromUnixTimeSeconds(t.ExitTimeUnix).UtcDateTime;
-                         return (dt.Year, dt.Month);
-                     })
-                     .OrderBy(g => g.Key.Year)
-                     .ThenBy(g => g.Key.Month))
+        var i = 0;
+        while (i < orderedTrades.Count)
         {
-            var monthStartEquity = Math.Max(1.0, runningEquity);
-            var netProfit = Math.Round(monthGroup.Sum(t => t.NetProfit), 2);
-            var retPct = Math.Round((netProfit / monthStartEquity) * 100.0, 2);
-            runningEquity = Math.Max(1.0, runningEquity + netProfit);
+            var month = DateTimeOffset.FromUnixTimeSeconds(orderedTrades[i].ExitTimeUnix).UtcDateTime;
+            var monthStartEquity = Math.Max(1.0, equityBefore[i]);   // includes earlier deposits / withdrawals
+            var netProfit = 0.0;
+            var count = 0;
+            while (i < orderedTrades.Count
+                   && DateTimeOffset.FromUnixTimeSeconds(orderedTrades[i].ExitTimeUnix).UtcDateTime is var dt
+                   && dt.Year == month.Year && dt.Month == month.Month)
+            {
+                netProfit += orderedTrades[i].NetProfit;
+                count++;
+                i++;
+            }
 
+            netProfit = Math.Round(netProfit, 2);
             result.Add(new MonthlyReturnCellDto(
-                Year: monthGroup.Key.Year,
-                Month: monthGroup.Key.Month,
-                ReturnPct: retPct,
+                Year: month.Year,
+                Month: month.Month,
+                ReturnPct: Math.Round(netProfit / monthStartEquity * 100.0, 2),
                 NetProfitUsd: netProfit,
-                TradeCount: monthGroup.Count()));
+                TradeCount: count));
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// F3: drawdown of the portfolio's summed capital + cumulative trading P&amp;L, stepping through every point of the
+    /// strategies' curves (each strategy holds its last value between its points).
+    /// </summary>
+    internal static double CombinedMaxDrawdownPct(IReadOnlyList<(double Capital, IReadOnlyList<EquityPointDto> Curve)> parts)
+    {
+        var capital = parts.Sum(p => Math.Max(p.Capital, 0.0));
+        if (parts.Count == 0 || capital <= 0) return 0.0;
+
+        var events = parts
+            .SelectMany((p, i) => p.Curve.Select(c => (c.TimeUnix, Part: i, c.CumulativePnl)))
+            .OrderBy(e => e.TimeUnix)
+            .ToList();
+        var last = new double[parts.Count];
+        var total = 0.0;
+        var peak = capital;
+        var maxDd = 0.0;
+        for (var k = 0; k < events.Count; k++)
+        {
+            var e = events[k];
+            total += e.CumulativePnl - last[e.Part];
+            last[e.Part] = e.CumulativePnl;
+            if (k + 1 < events.Count && events[k + 1].TimeUnix == e.TimeUnix) continue;   // settle equal timestamps first
+
+            var equity = capital + total;
+            peak = Math.Max(peak, equity);
+            if (peak > 0) maxDd = Math.Max(maxDd, (peak - equity) / peak * 100.0);
+        }
+
+        return Math.Round(maxDd, 2);
     }
 
     private static double[] DownsampleSparkline(IReadOnlyList<EquityPointDto> curve, int targetCount)

@@ -2,22 +2,18 @@ namespace QuantMonitor.Api.Models;
 
 // ================= GMGN-STYLE CFD PAPER TRADING & ARENA DTOs =================
 
+/// <summary>Every field is computed from live state (quotes, real bars, real open positions, settings).</summary>
 public sealed record CfdAuditDto(
-    double SpreadPts,
-    bool SpreadHealthy,
-    double LongCrowdingPct,
-    string EaResonanceLabel,
-    bool EaResonancePositive,
-    double SmartMoneyNetLots,
-    double AdrUsedPct,
-    string MacroRiskLabel,
-    bool MacroSafe,
-    string SessionQuality,
-    double OvernightSwapLong,
-    double OvernightSwapShort,
-    bool ZeroOvernightShieldReady,
-    bool LondonDirectFeed,
-    bool RealSlippageMode);
+    double SpreadPts,            // current spread in points (1 point = TickSize)
+    bool SpreadHealthy,          // fresh quote and spread within 2.5x the symbol's typical spread
+    double LongCrowdingPct,      // long share of all open lots (paper users + published strategies); 50 = no open interest
+    string EaResonanceLabel,     // published strategies currently holding the symbol
+    bool EaResonancePositive,    // true when at least one strategy holds it and all are on the same side
+    double SmartMoneyNetLots,    // net lots (long - short) of published strategies
+    double AdrUsedPct,           // today's range vs the average daily range of the previous days (0 = not enough bars)
+    string SessionQuality,       // trading session derived from the clock
+    double OvernightSwapLong,    // USD per lot per night (setting)
+    double OvernightSwapShort);
 
 public sealed record CfdMarketTickerDto(
     string Symbol,
@@ -48,12 +44,18 @@ public sealed record CfdMarketTickerDto(
     double MinLot,
     double LotStep,
     double MaxLot,
-    string QuoteSource,      // "LONDON_MT5" | "LIVE_FEED" | "ECN_SIM"
+    string QuoteSource,      // "LONDON_MT5" (broker feed) | "DELAYED_PROXY" | "SIMULATED" (Demo mode only)
     double TickSize,
     int Digits,
     double[] Sparkline,
     CfdAuditDto Audit,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    long QuoteAgeMs,         // age of the quote in ms; -1 = no quote received yet
+    bool Tradable,           // false = orders for this symbol are rejected right now
+    string MarketStatus,     // "OPEN" | "CLOSED" | "STALE"
+    double PipSize,          // price move that PipValuePerLotUsd refers to
+    string QuoteCurrency,    // currency the price (and raw PnL) is expressed in
+    double QuoteToUsd);      // live conversion rate quote currency -> USD (0 = unavailable)
 
 public sealed record TrenchCardDto(
     string CardId,
@@ -134,7 +136,35 @@ public sealed record SmartTraderProfileDto(
     int TotalTrades,
     double AvgLongLots,
     double AvgShortLots,
-    bool ZeroOvernightCompliant);
+    bool ZeroOvernightCompliant,
+    string AccountKind);     // "LIVE_STRATEGY" | "SHADOW_STRATEGY" | "PAPER_USER"
+
+/// <summary>GET /api/arena/leaderboard – real ranking of ranked paper accounts by return %.</summary>
+public sealed record LeaderboardEntryDto(
+    int Rank,
+    string? TraderId,        // null for users without a public profile
+    string Handle,
+    string AccountKind,
+    double ReturnPct,
+    double NetPnl,
+    int Trades,
+    double WinRatePct,
+    double MaxDrawdownPct,
+    bool IsSelf);
+
+/// <summary>GET/PUT /api/arena/profile – the caller's public identity in the arena (handle only, never e-mail).</summary>
+public sealed record ArenaProfileDto(
+    string TraderId,
+    string? Handle,
+    bool PublicProfile,
+    bool ZeroOvernightDefault,
+    int ArenaPoints,
+    string ActiveAccountMode);
+
+public sealed record UpdateArenaProfileRequest(
+    string? Handle = null,
+    bool? PublicProfile = null,
+    bool? ZeroOvernightDefault = null);
 
 public sealed record CalloutPostDto(
     string CalloutId,
@@ -217,7 +247,7 @@ public sealed record PaperClosedTradeDto(
     double NetPnl,
     double ReturnPct,
     double HoldMinutes,
-    string ExitReason,       // "MANUAL" | "PARTIAL" | "TP" | "SL" | "EOD_ZERO_SWAP" | "STOP_OUT" | "COPY_EXIT"
+    string ExitReason,       // "MANUAL" | "PARTIAL" | "TP" | "SL" | "ZERO_OVERNIGHT" | "STOP_OUT" | "COPY_EXIT"
     string SourceTag,
     long EntryTimeUnix,
     long ExitTimeUnix);
@@ -237,7 +267,10 @@ public sealed record PaperCopyTaskDto(
     bool Active,
     int CopiedTradesCount,
     double CopiedNetPnlUsd,
-    DateTimeOffset CreatedAtUtc);
+    DateTimeOffset CreatedAtUtc,
+    int SkippedCount = 0,            // leader trades that could not be mirrored
+    string? LastSkipReason = null,   // e.g. insufficient free margin
+    long? LastSkipUnix = null);
 
 public sealed record BattleTerminalResponseDto(
     CfdMarketTickerDto Market,

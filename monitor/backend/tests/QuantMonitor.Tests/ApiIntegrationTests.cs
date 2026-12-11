@@ -7,25 +7,25 @@ using Xunit;
 
 namespace QuantMonitor.Tests;
 
-public sealed class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
+public sealed class ApiIntegrationTests
 {
-    private readonly WebApplicationFactory<Program> _factory;
-
-    public ApiIntegrationTests(WebApplicationFactory<Program> factory)
-    {
-        _factory = factory;
-    }
-
     [Fact]
     public async Task HealthOverviewStrategiesCandlesAndCompare_AllReturnValidPayloads()
     {
+        using var _factory = TestApp.Create();
         using var client = _factory.CreateClient();
 
+        // Public health: status flags only (counts and details live behind /api/admin/diagnostics).
         var health = await client.GetFromJsonAsync<MonitorHealthDto>("/api/health");
         Assert.NotNull(health);
         Assert.Equal("OK", health.Status);
         Assert.Equal("Demo", health.Mode);
-        Assert.True(health.StrategyCount >= 16);
+        Assert.Equal(0, health.StrategyCount);
+        Assert.Null(health.LastError);
+
+        var diagnostics = await client.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/admin/diagnostics");
+        Assert.True(diagnostics.GetProperty("health").GetProperty("strategyCount").GetInt32() >= 16);
+        Assert.Equal("SIMULATED", diagnostics.GetProperty("health").GetProperty("mt5Server").GetString());
 
         var overview = await client.GetFromJsonAsync<PortfolioOverviewDto>("/api/portfolio/overview");
         Assert.NotNull(overview);
@@ -57,18 +57,12 @@ public sealed class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Pr
     [Fact]
     public async Task ScaleTest_100StrategiesRespondFastAndAccurately()
     {
-        using var customFactory = _factory.WithWebHostBuilder(builder =>
+        using var customFactory = TestApp.Create(new Dictionary<string, string?>
         {
-            builder.ConfigureAppConfiguration((_, cfg) =>
-            {
-                cfg.AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["Monitor:Mode"] = "Demo",
-                    ["Monitor:DemoStrategyCount"] = "100",
-                    ["Monitor:Auth:RequireApiKey"] = "true",
-                    ["Monitor:Auth:ApiKey"] = "test-secret-key-2026"
-                });
-            });
+            ["Monitor:Mode"] = "Demo",
+            ["Monitor:DemoStrategyCount"] = "100",
+            ["Monitor:Auth:RequireApiKey"] = "true",
+            ["Monitor:Auth:ApiKey"] = "test-secret-key-2026"
         });
 
         using var client = customFactory.CreateClient();
