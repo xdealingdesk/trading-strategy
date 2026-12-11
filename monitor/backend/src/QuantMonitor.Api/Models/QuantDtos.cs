@@ -204,3 +204,29 @@ public sealed record LiveSnapshotBroadcastDto(
     PortfolioOverviewDto Overview,
     IReadOnlyList<StrategySummaryDto> Strategies,
     DateTimeOffset EmittedAtUtc);
+
+/// <summary>Public read-only view of an MT5 account in the real strategy pool (never exposes password).</summary>
+public sealed record Mt5PoolAccountDto(
+    ulong Login,
+    string Name,
+    string Group,
+    string Server,
+    string Timeframe,
+    string Tag,
+    bool Connected,
+    string TradeMode,
+    int Leverage,
+    double Balance,
+    double Equity,
+    int DealsCount,
+    int OpenPositionsCount,
+    string? Error);
+
+public sealed record AddMt5PoolAccountRequest(
+    ulong Login,
+    string Password,
+    string Server,
+    string? Name,
+    string? Group,
+    string? Timeframe,
+    string? Tag);

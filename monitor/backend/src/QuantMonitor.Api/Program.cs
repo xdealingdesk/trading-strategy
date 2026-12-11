@@ -31,19 +31,25 @@ builder.Services.AddSignalR().AddJsonProtocol(o =>
 
 builder.Services.AddSingleton<SnapshotRepository>();
 builder.Services.AddSingleton<PaperTradingArenaService>();
+builder.Services.AddSingleton<Mt5AccountPoolStore>();
 
-// Bind strictly read-only DataSource based on Monitor:Mode ("Live" vs "Demo")
-if (string.Equals(monitorOptions.Mode, "Live", StringComparison.OrdinalIgnoreCase))
+// Bind strictly read-only DataSource lazily from resolved Monitor:Mode ("RealMt5" | "Live" | "Demo")
+builder.Services.AddSingleton<RealMt5BridgeDataSource>();
+builder.Services.AddSingleton<LiveMt5ManagerDataSource>();
+builder.Services.AddSingleton<DemoSimulationDataSource>();
+builder.Services.AddSingleton<IMt5MonitorDataSource>(sp =>
 {
-    builder.Services.AddSingleton<IMt5MonitorDataSource, LiveMt5ManagerDataSource>();
-}
-else
-{
-    builder.Services.AddSingleton<IMt5MonitorDataSource, DemoSimulationDataSource>();
-}
+    var mode = sp.GetRequiredService<IOptions<MonitorOptions>>().Value.Mode;
+    if (string.Equals(mode, "RealMt5", StringComparison.OrdinalIgnoreCase))
+        return sp.GetRequiredService<RealMt5BridgeDataSource>();
+    if (string.Equals(mode, "Live", StringComparison.OrdinalIgnoreCase))
+        return sp.GetRequiredService<LiveMt5ManagerDataSource>();
+    return sp.GetRequiredService<DemoSimulationDataSource>();
+});
 
 builder.Services.AddHostedService<LiveBroadcastService>();
 builder.Services.AddHostedService<LiveQuoteBridgeService>();
+builder.Services.AddHostedService<RealMt5PollerHostedService>();
 
 builder.Services.AddCors(options =>
 {
@@ -213,6 +219,52 @@ app.MapGet("/api/portfolio/compare", async (string? ids, IMt5MonitorDataSource d
         : ids.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     return Results.Ok(await ds.CompareStrategiesAsync(idList, ct));
+});
+
+// ================= REAL MT5 STRATEGY POOL MANAGEMENT (READ-ONLY INVESTOR LOGINS) =================
+app.MapGet("/api/mt5/pool", async (IMt5MonitorDataSource ds, Mt5AccountPoolStore poolStore, CancellationToken ct) =>
+{
+    if (ds is RealMt5BridgeDataSource realDs)
+    {
+        return Results.Ok(await realDs.GetPoolAccountsAsync(ct));
+    }
+
+    var raw = await poolStore.LoadRawAsync(ct);
+    var publicList = raw.Select(a => new QuantMonitor.Api.Models.Mt5PoolAccountDto(
+        Login: a.Login,
+        Name: a.Name,
+        Group: a.Group,
+        Server: a.Server,
+        Timeframe: a.Timeframe,
+        Tag: a.Tag,
+        Connected: false,
+        TradeMode: "INACTIVE",
+        Leverage: 0,
+        Balance: 0,
+        Equity: 0,
+        DealsCount: 0,
+        OpenPositionsCount: 0,
+        Error: null)).ToList();
+    return Results.Ok(publicList);
+});
+
+app.MapPost("/api/mt5/pool", async (
+    QuantMonitor.Api.Models.AddMt5PoolAccountRequest req,
+    Mt5AccountPoolStore poolStore,
+    CancellationToken ct) =>
+{
+    var (ok, err, acct) = await poolStore.UpsertAccountAsync(req, ct);
+    return ok ? Results.Ok(acct) : Results.BadRequest(new { error = err });
+});
+
+app.MapDelete("/api/mt5/pool/{login:long}", async (
+    long login,
+    Mt5AccountPoolStore poolStore,
+    CancellationToken ct) =>
+{
+    if (login <= 0) return Results.BadRequest(new { error = "Invalid MT5 login." });
+    var removed = await poolStore.RemoveAccountAsync((ulong)login, ct);
+    return removed ? Results.Ok(new { removed = login }) : Results.NotFound(new { error = $"MT5 login {login} not found in pool." });
 });
 
 // ================= GMGN-STYLE CFD PAPER TRADING & ARENA ENDPOINTS =================

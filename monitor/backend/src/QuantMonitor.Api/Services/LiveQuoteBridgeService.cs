@@ -40,66 +40,74 @@ public sealed class LiveQuoteBridgeService(
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(6) };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 TradingX-LondonFeed/1.0");
 
-        // Perform an immediate sync on boot, then poll every 15 seconds
-        await SyncOnceAsync(http, stoppingToken);
+        // Perform an immediate sync on boot, then poll local London MT5 bridge every 5 seconds
+        // (and fill any non-broker reference symbols every 15 seconds)
+        var cycle = 0;
+        await SyncOnceAsync(http, allowFallbackFetch: true, stoppingToken);
 
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
         while (!stoppingToken.IsCancellationRequested && await timer.WaitForNextTickAsync(stoppingToken))
         {
-            await SyncOnceAsync(http, stoppingToken);
+            cycle++;
+            await SyncOnceAsync(http, allowFallbackFetch: cycle % 3 == 0, stoppingToken);
         }
     }
 
-    private async Task SyncOnceAsync(HttpClient http, CancellationToken ct)
+    private async Task SyncOnceAsync(HttpClient http, bool allowFallbackFetch, CancellationToken ct)
     {
-        // 1. Try local Golden River MT5 Terminal Common\Files JSON bridge first
+        // 1. Priority #1: Local Golden River London MT5 quotes (`LONDON_MT5`)
+        var merged = new Dictionary<string, (double Bid, double Ask, string Source)>(StringComparer.OrdinalIgnoreCase);
         if (TryReadLocalMt5TerminalQuotes(out var mt5Quotes) && mt5Quotes.Count > 0)
         {
-            arenaService.ApplyExternalLiveQuotes(mt5Quotes);
-            return;
-        }
-
-        // 2. Fetch live global CFD reference quotes
-        var liveQuotes = new Dictionary<string, (double Bid, double Ask, string Source)>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var (symbol, meta) in SymbolMap)
-        {
-            if (ct.IsCancellationRequested) break;
-            try
+            foreach (var kv in mt5Quotes)
             {
-                var url = $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(meta.YahooTicker)}?interval=1m&range=1d";
-                using var resp = await http.GetAsync(url, ct);
-                if (!resp.IsSuccessStatusCode) continue;
-
-                await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-                if (!doc.RootElement.TryGetProperty("chart", out var chartEl)
-                    || !chartEl.TryGetProperty("result", out var resArr)
-                    || resArr.ValueKind != JsonValueKind.Array
-                    || resArr.GetArrayLength() == 0)
-                {
-                    continue;
-                }
-
-                var first = resArr[0];
-                if (first.TryGetProperty("meta", out var metaEl)
-                    && metaEl.TryGetProperty("regularMarketPrice", out var priceEl)
-                    && priceEl.TryGetDouble(out var mid)
-                    && mid > 0)
-                {
-                    liveQuotes[symbol] = (mid - meta.HalfSpread, mid + meta.HalfSpread, "LIVE_FEED");
-                }
-            }
-            catch
-            {
-                // Non-fatal: continue smoothly with other instruments
+                merged[kv.Key] = kv.Value;
             }
         }
 
-        if (liveQuotes.Count > 0)
+        // 2. Priority #2: Fill any remaining CFD symbols not listed by broker (e.g. GER40) every 15s
+        if (allowFallbackFetch && merged.Count < SymbolMap.Count)
         {
-            arenaService.ApplyExternalLiveQuotes(liveQuotes);
-            logger.LogDebug("LiveQuoteBridge synced {Count} live CFD quotes.", liveQuotes.Count);
+            foreach (var (symbol, meta) in SymbolMap)
+            {
+                if (ct.IsCancellationRequested || merged.ContainsKey(symbol)) continue;
+                try
+                {
+                    var url = $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(meta.YahooTicker)}?interval=1m&range=1d";
+                    using var resp = await http.GetAsync(url, ct);
+                    if (!resp.IsSuccessStatusCode) continue;
+
+                    await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                    using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                    if (!doc.RootElement.TryGetProperty("chart", out var chartEl)
+                        || !chartEl.TryGetProperty("result", out var resArr)
+                        || resArr.ValueKind != JsonValueKind.Array
+                        || resArr.GetArrayLength() == 0)
+                    {
+                        continue;
+                    }
+
+                    var first = resArr[0];
+                    if (first.TryGetProperty("meta", out var metaEl)
+                        && metaEl.TryGetProperty("regularMarketPrice", out var priceEl)
+                        && priceEl.TryGetDouble(out var mid)
+                        && mid > 0)
+                    {
+                        merged[symbol] = (mid - meta.HalfSpread, mid + meta.HalfSpread, "LIVE_FEED");
+                    }
+                }
+                catch
+                {
+                    // Non-fatal: continue smoothly with other instruments
+                }
+            }
+        }
+
+        if (merged.Count > 0)
+        {
+            arenaService.ApplyExternalLiveQuotes(merged);
+            logger.LogDebug("LiveQuoteBridge synced {Count} CFD quotes ({Mt5Count} from LONDON_MT5).",
+                merged.Count, merged.Values.Count(v => v.Source == "LONDON_MT5"));
         }
     }
 

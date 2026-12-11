@@ -4,7 +4,7 @@ public sealed class MonitorOptions
 {
     public const string SectionName = "Monitor";
 
-    /// <summary>"Demo" (built-in simulator) or "Live" (native MetaQuotes MT5 Manager API).</summary>
+    /// <summary>"RealMt5" (Golden River London MT5 real bridge), "Live" (native MT5 Manager API), or "Demo" (simulator).</summary>
     public string Mode { get; set; } = "Demo";
 
     /// <summary>Live push interval in milliseconds for SignalR portfolio ticks.</summary>
@@ -19,6 +19,18 @@ public sealed class MonitorOptions
     public AuthOptions Auth { get; set; } = new();
     public CorsOptions Cors { get; set; } = new();
     public Mt5ManagerOptions Mt5Manager { get; set; } = new();
+    public RealMt5BridgeOptions RealMt5 { get; set; } = new();
+}
+
+public sealed class RealMt5BridgeOptions
+{
+    public string SnapshotPath { get; set; } = @"C:\MT5-Quant\Monitor\data\real_mt5_snapshot.json";
+    public string AccountsPath { get; set; } = @"C:\MT5-Quant\Monitor\data\real_mt5_accounts.json";
+    public bool GroupByMagic { get; set; } = true;
+    public int StaleThresholdSeconds { get; set; } = 120;
+    public bool AutoManagePoller { get; set; } = true;
+    public string PythonExePath { get; set; } = @"C:\MT5-Quant\Monitor\python312\python.exe";
+    public string PollerScriptPath { get; set; } = @"C:\MT5-Quant\Monitor\mt5_real_poller.py";
 }
 
 public sealed class AuthOptions

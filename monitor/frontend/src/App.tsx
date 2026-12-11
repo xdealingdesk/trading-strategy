@@ -10,6 +10,7 @@ import {
   Flame,
   GitCompare,
   Megaphone,
+  Plus,
   Radio,
   Search,
   Settings,
@@ -49,6 +50,7 @@ import { StrategyLeaderboard } from './components/StrategyLeaderboard';
 import { MultiStrategyComparePanel } from './components/MultiStrategyComparePanel';
 import { StrategyDetailView } from './components/StrategyDetailView';
 import { ConnectionModal } from './components/ConnectionModal';
+import { Mt5PoolModal } from './components/Mt5PoolModal';
 
 export const App: React.FC = () => {
   const queryClient = useQueryClient();
@@ -71,14 +73,10 @@ export const App: React.FC = () => {
 
   // Sub-state for 10-100 Quant Strategy Monitor (`monitor` tab)
   const [monitorSubTab, setMonitorSubTab] = useState<'list' | 'compare' | 'detail'>('list');
-  const [selectedStrategyId, setSelectedStrategyId] = useState<string>('gr-s1-supertrend-m30');
-  const [compareIds, setCompareIds] = useState<string[]>([
-    'gr-s1-supertrend-m30',
-    'gr-s2-xhs-ai-h1',
-    'gr-s3-gold-london-orb',
-    'gr-s5-nas-momentum-m15',
-  ]);
+  const [selectedStrategyId, setSelectedStrategyId] = useState<string>('');
+  const [compareIds, setCompareIds] = useState<string[]>([]);
   const [strategyCandleTf, setStrategyCandleTf] = useState<string>('M30');
+  const [poolModalOpen, setPoolModalOpen] = useState(false);
 
   const pushToast = useCallback((text: string, ok = true) => {
     setActionToast({ ok, text });
@@ -180,6 +178,14 @@ export const App: React.FC = () => {
     queryKey: ['strategies', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => quantApi.getStrategies(conn),
     enabled: activeTab === 'monitor',
+    refetchInterval: 5_000,
+  });
+
+  const mt5PoolQuery = useQuery({
+    queryKey: ['mt5-pool', conn.apiBaseUrl, conn.apiKey],
+    queryFn: () => quantApi.getMt5Pool(conn),
+    enabled: activeTab === 'monitor' || poolModalOpen,
+    refetchInterval: poolModalOpen ? 4_000 : 15_000,
   });
 
   const compareQuery = useQuery({
@@ -375,6 +381,22 @@ export const App: React.FC = () => {
   const paperAccount = paperAccountQuery.data;
   const openPositions = openPositionsQuery.data ?? [];
   const strategies = strategiesQuery.data ?? [];
+  const isRealMt5Mode =
+    healthQuery.data?.mode === 'RealMt5' || healthQuery.data?.mode === 'Live';
+
+  // Auto-align selectedStrategyId & compareIds to live real MT5 strategy list
+  useEffect(() => {
+    if (strategies.length === 0) return;
+    const validIds = new Set(strategies.map((s) => s.strategyId));
+    if (!selectedStrategyId || !validIds.has(selectedStrategyId)) {
+      setSelectedStrategyId(strategies[0].strategyId);
+    }
+    setCompareIds((prev) => {
+      const kept = prev.filter((id) => validIds.has(id));
+      if (kept.length > 0) return kept;
+      return strategies.slice(0, Math.min(4, strategies.length)).map((s) => s.strategyId);
+    });
+  }, [strategies, selectedStrategyId]);
 
   const handleOpenPnlCardFromBar = () => {
     const pos = openPositions[0];
@@ -694,13 +716,35 @@ export const App: React.FC = () => {
           {activeTab === 'monitor' && (
             <div className="space-y-3">
               <div className="gm-panel flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-2.5">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Radio className="h-4 w-4 text-[#86D99F]" />
                   <h2 className="text-sm font-extrabold text-[#F0F5F5]">
-                    Trading X · MT5 多策略 EA 监控中心（支持 10–100+ 策略 · 原生 MQ 结算）
+                    Trading X · MT5 多策略 EA 监控中心
                   </h2>
+                  {isRealMt5Mode ? (
+                    <span className="gm-pill-green font-mono-num inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10.5px] font-extrabold">
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          healthQuery.data?.mt5Connected ? 'bg-[#86D99F] animate-pulse' : 'bg-[#F2C366]'
+                        }`}
+                      />
+                      MT5 实盘直连 · {healthQuery.data?.mt5Server || 'GoldenRiverHolding-Trade'}
+                    </span>
+                  ) : (
+                    <span className="rounded-full border border-[#2A2D36] bg-[#18191E] px-2.5 py-0.5 text-[10.5px] font-bold text-[#757E80]">
+                      模拟演示模式
+                    </span>
+                  )}
                 </div>
-                <div className="flex items-center gap-1 rounded-lg bg-[#0C0C0F] p-1 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPoolModalOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#86D99F]/45 bg-[#86D99F]/15 px-2.5 py-1 text-xs font-extrabold text-[#86D99F] transition hover:bg-[#86D99F] hover:text-[#0C0C0F]"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 接入/管理真实 MT5 账号
+                  </button>
+                  <div className="flex items-center gap-1 rounded-lg bg-[#0C0C0F] p-1 text-xs">
                   <button
                     type="button"
                     onClick={() => setMonitorSubTab('list')}
@@ -728,6 +772,7 @@ export const App: React.FC = () => {
                   >
                     <CandlestickChart className="h-3 w-3" /> MQ K线复盘
                   </button>
+                </div>
                 </div>
               </div>
 
@@ -815,6 +860,44 @@ export const App: React.FC = () => {
           saveConnectionConfig(next);
           setConn(next);
           void queryClient.invalidateQueries();
+        }}
+      />
+      <Mt5PoolModal
+        open={poolModalOpen}
+        accounts={mt5PoolQuery.data ?? []}
+        loading={mt5PoolQuery.isFetching}
+        defaultServer={healthQuery.data?.mt5Server || 'GoldenRiverHolding-Trade'}
+        onClose={() => setPoolModalOpen(false)}
+        onRefresh={() => {
+          void queryClient.invalidateQueries({ queryKey: ['mt5-pool'] });
+          void queryClient.invalidateQueries({ queryKey: ['strategies'] });
+          void queryClient.invalidateQueries({ queryKey: ['overview'] });
+        }}
+        onAddAccount={async (req) => {
+          try {
+            await quantApi.addMt5PoolAccount(conn, req);
+            pushToast(`✅ 已添加真实 MT5 账号 ${req.login}，伦敦节点 5 秒内自动同步实盘数据`, true);
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: ['mt5-pool'] }),
+              queryClient.invalidateQueries({ queryKey: ['strategies'] }),
+              queryClient.invalidateQueries({ queryKey: ['overview'] }),
+            ]);
+          } catch (err) {
+            pushToast(err instanceof Error ? err.message : '添加 MT5 账号失败', false);
+          }
+        }}
+        onRemoveAccount={async (login) => {
+          try {
+            await quantApi.removeMt5PoolAccount(conn, login);
+            pushToast(`🗑 已从真实监控池移除 MT5 账号 ${login}`, true);
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: ['mt5-pool'] }),
+              queryClient.invalidateQueries({ queryKey: ['strategies'] }),
+              queryClient.invalidateQueries({ queryKey: ['overview'] }),
+            ]);
+          } catch (err) {
+            pushToast(err instanceof Error ? err.message : '移除 MT5 账号失败', false);
+          }
         }}
       />
     </div>

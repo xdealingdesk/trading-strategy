@@ -215,3 +215,30 @@ export interface LiveSnapshotBroadcastDto {
   strategies: StrategySummaryDto[];
   emittedAtUtc: string;
 }
+
+export interface Mt5PoolAccountDto {
+  login: number;
+  name: string;
+  group: string;
+  server: string;
+  timeframe: string;
+  tag: string;
+  connected: boolean;
+  tradeMode: string;
+  leverage: number;
+  balance: number;
+  equity: number;
+  dealsCount: number;
+  openPositionsCount: number;
+  error: string | null;
+}
+
+export interface AddMt5PoolAccountRequest {
+  login: number;
+  password: string;
+  server: string;
+  name?: string;
+  group?: string;
+  timeframe?: string;
+  tag?: string;
+}

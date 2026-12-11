@@ -1,8 +1,10 @@
 import { buildApiUrl, type ConnectionConfig } from './connection';
 import type {
+  AddMt5PoolAccountRequest,
   MonitorHealthDto,
   MqDealDto,
   MqTradeRoundTripDto,
+  Mt5PoolAccountDto,
   PortfolioOverviewDto,
   StrategyCandlesResponseDto,
   StrategyComparisonResponseDto,
@@ -10,15 +12,30 @@ import type {
   StrategySummaryDto,
 } from '../types/quant';
 
-async function fetchJson<T>(path: string, conn: ConnectionConfig): Promise<T> {
+async function fetchJson<T>(
+  path: string,
+  conn: ConnectionConfig,
+  init?: RequestInit,
+): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
+  if (init?.body) {
+    headers['Content-Type'] = 'application/json';
+  }
   if (conn.apiKey) {
     headers.Authorization = `Bearer ${conn.apiKey}`;
   }
 
-  const res = await fetch(buildApiUrl(path, conn.apiBaseUrl), { headers });
+  const res = await fetch(buildApiUrl(path, conn.apiBaseUrl), { ...init, headers });
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
+    try {
+      const parsed = JSON.parse(text) as { error?: string };
+      if (parsed.error) throw new Error(parsed.error);
+    } catch (e) {
+      if (e instanceof Error && e.message !== text && !e.message.startsWith('Unexpected')) {
+        throw e;
+      }
+    }
     throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
   }
   return (await res.json()) as T;
@@ -59,6 +76,19 @@ export const quantApi = {
     const q = ids.length > 0 ? `?ids=${encodeURIComponent(ids.join(','))}` : '';
     return fetchJson<StrategyComparisonResponseDto>(`/api/portfolio/compare${q}`, conn);
   },
+
+  getMt5Pool: (conn: ConnectionConfig) => fetchJson<Mt5PoolAccountDto[]>('/api/mt5/pool', conn),
+
+  addMt5PoolAccount: (conn: ConnectionConfig, req: AddMt5PoolAccountRequest) =>
+    fetchJson<Mt5PoolAccountDto>('/api/mt5/pool', conn, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+
+  removeMt5PoolAccount: (conn: ConnectionConfig, login: number) =>
+    fetchJson<{ removed: number }>(`/api/mt5/pool/${login}`, conn, {
+      method: 'DELETE',
+    }),
 };
 
 export function exportTradesCsv(strategyName: string, trades: MqTradeRoundTripDto[]): void {

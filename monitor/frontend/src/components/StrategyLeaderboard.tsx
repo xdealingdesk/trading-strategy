@@ -228,7 +228,13 @@ export const StrategyLeaderboard: React.FC<StrategyLeaderboardProps> = ({
 
                   <td className="px-3 py-2.5">
                     <div className="flex items-center gap-2">
-                      <span className="h-2 w-2 shrink-0 rounded-full bg-[#86D99F] shadow-[0_0_6px_#86D99F]" />
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          s.status === 'ONLINE'
+                            ? 'bg-[#86D99F] shadow-[0_0_6px_#86D99F]'
+                            : 'bg-[#F2C366]'
+                        }`}
+                      />
                       <div>
                         <div className="font-bold text-[#F0F5F5] group-hover:text-[#86D99F]">
                           {s.name}
@@ -236,9 +242,15 @@ export const StrategyLeaderboard: React.FC<StrategyLeaderboardProps> = ({
                         <div className="font-mono-num mt-0.5 flex items-center gap-2 text-[10.5px] text-[#757E80]">
                           <span>Login {s.accountLogin}</span>
                           <span>·</span>
-                          <span>Magic {s.magicNumber}</span>
+                          <span>{s.accountGroup}</span>
+                          {s.magicNumber > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>Magic {s.magicNumber}</span>
+                            </>
+                          )}
                           <span className="rounded bg-[#23252C] px-1.5 py-0.2 text-[9.5px] text-[#C4CCCC]">
-                            {s.tag}
+                            净值 {fmtUsd(s.equity)}
                           </span>
                         </div>
                       </div>
@@ -293,9 +305,11 @@ export const StrategyLeaderboard: React.FC<StrategyLeaderboardProps> = ({
                   </td>
 
                   <td className="font-mono-num px-2.5 py-2.5 text-right">
-                    <div className="text-[#F0F5F5]">{s.totalTrades}</div>
+                    <div className="text-[#F0F5F5]">{s.totalTrades} 笔</div>
                     {s.openPositionsCount > 0 ? (
                       <div className="text-[10px] text-[#86D99F]">{s.openPositionsCount} 持仓中</div>
+                    ) : s.totalTrades === 0 ? (
+                      <div className="text-[10px] text-[#757E80]">等待实盘下单</div>
                     ) : (
                       <div className="text-[10px] text-[#5D6466]">空仓</div>
                     )}

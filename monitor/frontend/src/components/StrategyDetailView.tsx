@@ -212,29 +212,35 @@ export const StrategyDetailView: React.FC<StrategyDetailViewProps> = ({
 
         <div className="gm-panel rounded-xl p-3.5">
           <h3 className="mb-2.5 text-sm font-extrabold text-[#F0F5F5]">月度收益热力明细</h3>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-            {detail.monthlyReturns.map((m) => {
-              const pos = m.returnPct >= 0;
-              return (
-                <div
-                  key={`${m.year}-${m.month}`}
-                  className={`rounded-lg border p-2 ${
-                    pos ? 'border-[#86D99F]/30 bg-[#121D18]' : 'border-[#F26682]/30 bg-[#1F1216]'
-                  }`}
-                >
-                  <div className="font-mono-num text-[10.5px] text-[#C4CCCC]">
-                    {m.year}-{String(m.month).padStart(2, '0')}
+          {detail.monthlyReturns.length === 0 ? (
+            <div className="flex h-[200px] items-center justify-center rounded-lg border border-dashed border-[#262932] bg-[#0C0C0F] px-4 text-center text-xs text-[#757E80]">
+              真实 MT5 账号暂无历史平仓月报 · 账户实盘成交后将自动按月汇总真实盈亏
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {detail.monthlyReturns.map((m) => {
+                const pos = m.returnPct >= 0;
+                return (
+                  <div
+                    key={`${m.year}-${m.month}`}
+                    className={`rounded-lg border p-2 ${
+                      pos ? 'border-[#86D99F]/30 bg-[#121D18]' : 'border-[#F26682]/30 bg-[#1F1216]'
+                    }`}
+                  >
+                    <div className="font-mono-num text-[10.5px] text-[#C4CCCC]">
+                      {m.year}-{String(m.month).padStart(2, '0')}
+                    </div>
+                    <div className={`font-mono-num mt-0.5 text-sm font-extrabold ${pos ? 'text-[#86D99F]' : 'text-[#F26682]'}`}>
+                      {fmtPct(m.returnPct)}
+                    </div>
+                    <div className="font-mono-num mt-0.5 text-[10px] text-[#757E80]">
+                      {fmtUsd(m.netProfitUsd, true)} · {m.tradeCount}笔
+                    </div>
                   </div>
-                  <div className={`font-mono-num mt-0.5 text-sm font-extrabold ${pos ? 'text-[#86D99F]' : 'text-[#F26682]'}`}>
-                    {fmtPct(m.returnPct)}
-                  </div>
-                  <div className="font-mono-num mt-0.5 text-[10px] text-[#757E80]">
-                    {fmtUsd(m.netProfitUsd, true)} · {m.tradeCount}笔
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
@@ -287,7 +293,14 @@ export const StrategyDetailView: React.FC<StrategyDetailViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1E2027] font-mono-num">
-                {detail.recentTrades.map((t) => (
+                {detail.recentTrades.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="px-4 py-8 text-center font-sans text-xs text-[#757E80]">
+                      该真实 MT5 账号暂无历史平仓记录（可切换至「原始 MQ Deals」查看初始入金记录；实盘开平仓后 5 秒内自动同步）
+                    </td>
+                  </tr>
+                ) : (
+                  detail.recentTrades.map((t) => (
                   <tr
                     key={`${t.positionId}-${t.exitDealTicket}`}
                     onClick={() => setFocusedTrade(t)}
@@ -317,7 +330,8 @@ export const StrategyDetailView: React.FC<StrategyDetailViewProps> = ({
                       </span>
                     </td>
                   </tr>
-                ))}
+                  ))
+                )}
               </tbody>
             </table>
           )}
