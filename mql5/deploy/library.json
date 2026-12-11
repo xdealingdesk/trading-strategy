@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "note": "Trading X strategy library manifest. One instance = one chart = one EA with its own magic (2026 3SS I: SS strategy number, I instance). 'id' is the EA's TX_STRATEGY_ID (informational: telemetry carries the id compiled into the EA). Symbols are canonical names; the broker suffix is added by the tools (-SymbolSuffix). 'utility' instances never trade and are skipped by the backtester. InpMaxSpreadPoints is set for breakout entries, which a spread spike could otherwise trigger.",
+  "defaults": {
+    "inputs": {
+      "InpAllocatedCapital": 10000
+    }
+  },
+  "instances": [
+    { "ea": "TX_EmaCross_EA",           "id": "tx-ema-cross",      "symbol": "XAUUSD", "tf": "H1",  "magic": 20263010 },
+    { "ea": "TX_SuperTrend_EA",         "id": "tx-supertrend",     "symbol": "XAUUSD", "tf": "M30", "magic": 20263020 },
+    { "ea": "TX_MacdTrend_EA",          "id": "tx-macd-trend",     "symbol": "EURUSD", "tf": "H1",  "magic": 20263030 },
+    { "ea": "TX_Ichimoku_EA",           "id": "tx-ichimoku",       "symbol": "USDJPY", "tf": "H4",  "magic": 20263040 },
+    { "ea": "TX_ParabolicSar_EA",       "id": "tx-psar",           "symbol": "GBPUSD", "tf": "H1",  "magic": 20263050 },
+    { "ea": "TX_UtBot_EA",              "id": "tx-ut-bot",         "symbol": "NAS100", "tf": "H1",  "magic": 20263060 },
+    { "ea": "TX_ChandelierExit_EA",     "id": "tx-chandelier",     "symbol": "US30",   "tf": "H1",  "magic": 20263070 },
+    { "ea": "TX_AdxDmi_EA",             "id": "tx-adx-dmi",        "symbol": "EURJPY", "tf": "H4",  "magic": 20263080 },
+    { "ea": "TX_Donchian_EA",           "id": "tx-donchian",       "symbol": "XAUUSD", "tf": "H4",  "magic": 20263090, "inputs": { "InpMaxSpreadPoints": 100 } },
+    { "ea": "TX_LondonOrb_EA",          "id": "tx-london-orb",     "symbol": "GBPUSD", "tf": "M15", "magic": 20263100, "inputs": { "InpMaxSpreadPoints": 60 } },
+    { "ea": "TX_SqueezeMomentum_EA",    "id": "tx-squeeze",        "symbol": "XAGUSD", "tf": "H1",  "magic": 20263110 },
+    { "ea": "TX_VolatilityBreakout_EA", "id": "tx-vol-breakout",   "symbol": "NAS100", "tf": "M15", "magic": 20263120, "inputs": { "InpMaxSpreadPoints": 80 } },
+    { "ea": "TX_BollingerRsi_EA",       "id": "tx-bb-rsi",         "symbol": "AUDCAD", "tf": "H1",  "magic": 20263130 },
+    { "ea": "TX_Rsi2_EA",               "id": "tx-rsi2",           "symbol": "SPX500", "tf": "H4",  "magic": 20263140 },
+    { "ea": "TX_StochPullback_EA",      "id": "tx-stoch-pullback", "symbol": "USDCAD", "tf": "H1",  "magic": 20263150 },
+    { "ea": "TX_Martingale_EA",         "id": "tx-martingale",     "symbol": "EURGBP", "tf": "M15", "magic": 20263200 },
+    { "ea": "TX_Martingale_EA",         "id": "tx-martingale",     "symbol": "XAUUSD", "tf": "M15", "magic": 20263201 },
+    { "ea": "TX_Grid_EA",               "id": "tx-grid",           "symbol": "AUDCAD", "tf": "M15", "magic": 20263210 },
+    { "ea": "TX_Grid_EA",               "id": "tx-grid",           "symbol": "XAUUSD", "tf": "M15", "magic": 20263211 },
+    { "ea": "TX_Pyramid_EA",            "id": "tx-pyramid",        "symbol": "USOil",  "tf": "H1",  "magic": 20263220 },
+    { "ea": "TX_Pyramid_EA",            "id": "tx-pyramid",        "symbol": "XAUUSD", "tf": "H4",  "magic": 20263221 },
+    { "ea": "TX_MarketFeed_EA",         "id": "tx-market-feed",    "symbol": "XAUUSD", "tf": "M1",  "utility": true }
+  ]
+}

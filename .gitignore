@@ -32,6 +32,7 @@ logs/
 *.sqlite3
 *.ex5
 *.log
+mql5/build/
 
 # .NET Build Outputs
 bin/
