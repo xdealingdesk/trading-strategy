@@ -10,25 +10,20 @@ import {
   FastForward,
   Flame,
   GitCompare,
-  LogIn,
   LogOut,
   Megaphone,
   Plus,
   Radio,
   Search,
-  Settings,
   Trophy,
-  UserCheck,
   Wallet,
   Zap,
 } from 'lucide-react';
 import {
-  buildApiUrl,
   loadConnectionConfig,
-  saveConnectionConfig,
   type ConnectionConfig,
 } from './lib/connection';
-import { getSupabaseClient } from './lib/supabase';
+import { getAuthClient } from './lib/supabase';
 import { quantApi } from './lib/api';
 import { arenaApi } from './lib/arenaApi';
 import { useLiveMonitor } from './hooks/useLiveMonitor';
@@ -55,122 +50,61 @@ import { PortfolioKpiBar } from './components/PortfolioKpiBar';
 import { StrategyLeaderboard } from './components/StrategyLeaderboard';
 import { MultiStrategyComparePanel } from './components/MultiStrategyComparePanel';
 import { StrategyDetailView } from './components/StrategyDetailView';
-import { ConnectionModal } from './components/ConnectionModal';
 import { Mt5PoolModal } from './components/Mt5PoolModal';
-import { SupabaseAuthGate } from './components/SupabaseAuthGate';
-
-interface AuthConfigResponse {
-  requireSupabaseAuth: boolean;
-  supabaseProjectUrl: string;
-  mode: string;
-  groupMask: string;
-}
+import {
+  AuthModal,
+  HomepageAuthHero,
+  ProtectedSectionPrompt,
+  type AuthIntent,
+} from './components/AuthPanel';
 
 export const App: React.FC = () => {
-  const [conn, setConn] = useState<ConnectionConfig>(() => loadConnectionConfig());
+  const [rawConn] = useState<ConnectionConfig>(() => loadConnectionConfig());
   const [session, setSession] = useState<Session | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [authBypassed, setAuthBypassed] = useState(false);
-  const [forceLoginScreen, setForceLoginScreen] = useState(false);
-  const [authCfg, setAuthCfg] = useState<AuthConfigResponse>({
-    requireSupabaseAuth: false,
-    supabaseProjectUrl: 'https://lpbkwfywwwyfbxinkuxd.supabase.co',
-    mode: 'Live',
-    groupMask: 'GR\\Test\\STP_TEST',
-  });
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<AuthIntent>('signin');
 
   useEffect(() => {
-    let active = true;
-    fetch(buildApiUrl('/api/auth/config', conn.apiBaseUrl))
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: AuthConfigResponse | null) => {
-        if (active && data) setAuthCfg(data);
-      })
-      .catch(() => {
-        // Non-fatal fallback
-      });
-    return () => {
-      active = false;
-    };
-  }, [conn.apiBaseUrl]);
+    const client = getAuthClient();
+    if (!client) return;
 
-  const syncSupabaseSession = useCallback(() => {
-    const sb = getSupabaseClient();
-    if (!sb) {
-      setSession(null);
-      setAuthReady(true);
-      return () => {};
-    }
-
-    sb.auth.getSession().then(({ data }) => {
+    client.auth.getSession().then(({ data }) => {
       setSession(data.session ?? null);
-      setAuthReady(true);
     });
 
     const {
       data: { subscription },
-    } = sb.auth.onAuthStateChange((_event, nextSession) => {
+    } = client.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession ?? null);
       if (nextSession) {
-        setForceLoginScreen(false);
-        setAuthBypassed(false);
+        setAuthModalOpen(false);
       }
     });
 
     return () => subscription.unsubscribe();
   }, []);
 
-  useEffect(() => {
-    return syncSupabaseSession();
-  }, [syncSupabaseSession]);
-
-  const handleSignOut = useCallback(async () => {
-    const sb = getSupabaseClient();
-    if (sb) {
-      await sb.auth.signOut();
-    }
-    setSession(null);
-    setAuthBypassed(false);
-    setForceLoginScreen(true);
+  const openAuth = useCallback((mode: AuthIntent = 'signin') => {
+    setAuthModalMode(mode);
+    setAuthModalOpen(true);
   }, []);
 
-  if (!authReady) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0C0C0F] text-xs font-semibold text-[#757E80]">
-        正在连接 Supabase Auth 与伦敦 MT5 节点...
-      </div>
-    );
-  }
-
-  const mustShowLogin = forceLoginScreen || (!session && (authCfg.requireSupabaseAuth || !authBypassed));
-  if (mustShowLogin) {
-    return (
-      <SupabaseAuthGate
-        requireStrictAuth={authCfg.requireSupabaseAuth}
-        onSkipPreview={
-          authCfg.requireSupabaseAuth
-            ? undefined
-            : () => {
-                setForceLoginScreen(false);
-                setAuthBypassed(true);
-              }
-        }
-        onAuthenticated={() => {
-          setForceLoginScreen(false);
-          setAuthBypassed(false);
-          syncSupabaseSession();
-        }}
-      />
-    );
-  }
+  const handleSignOut = useCallback(async () => {
+    const client = getAuthClient();
+    if (client) {
+      await client.auth.signOut();
+    }
+    setSession(null);
+  }, []);
 
   return (
     <TradingXWorkspace
-      conn={conn}
-      onUpdateConn={setConn}
+      conn={rawConn}
       session={session}
-      groupMask={authCfg.groupMask}
-      onOpenLogin={() => setForceLoginScreen(true)}
+      authModalOpen={authModalOpen}
+      authModalMode={authModalMode}
+      onOpenAuth={openAuth}
+      onCloseAuth={() => setAuthModalOpen(false)}
       onSignOut={handleSignOut}
     />
   );
@@ -178,22 +112,25 @@ export const App: React.FC = () => {
 
 interface TradingXWorkspaceProps {
   conn: ConnectionConfig;
-  onUpdateConn: (next: ConnectionConfig) => void;
   session: Session | null;
-  groupMask: string;
-  onOpenLogin: () => void;
+  authModalOpen: boolean;
+  authModalMode: AuthIntent;
+  onOpenAuth: (mode?: AuthIntent) => void;
+  onCloseAuth: () => void;
   onSignOut: () => Promise<void>;
 }
 
 const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
   conn: rawConn,
-  onUpdateConn,
   session,
-  groupMask,
-  onOpenLogin,
+  authModalOpen,
+  authModalMode,
+  onOpenAuth,
+  onCloseAuth,
   onSignOut,
 }) => {
   const queryClient = useQueryClient();
+  const isAuthenticated = Boolean(session?.access_token);
   const conn = useMemo<ConnectionConfig>(
     () => ({
       apiBaseUrl: rawConn.apiBaseUrl,
@@ -201,7 +138,6 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
     }),
     [rawConn.apiBaseUrl, rawConn.apiKey, session?.access_token],
   );
-  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Global Navigation & Layout State
   const [activeTab, setActiveTab] = useState<GmfxTab>('trenches');
@@ -280,19 +216,21 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
   const paperAccountQuery = useQuery({
     queryKey: ['paper-account', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => arenaApi.getPaperAccount(conn),
+    enabled: isAuthenticated,
     refetchInterval: 5_000,
   });
 
   const openPositionsQuery = useQuery({
     queryKey: ['paper-positions', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => arenaApi.getOpenPositions(conn),
+    enabled: isAuthenticated,
     refetchInterval: 5_000,
   });
 
   const closedTradesQuery = useQuery({
     queryKey: ['paper-trades', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => arenaApi.getClosedTrades(conn, 200),
-    enabled: activeTab === 'portfolio' || activeTab === 'rewards',
+    enabled: isAuthenticated && (activeTab === 'portfolio' || activeTab === 'rewards'),
   });
 
   const tradersQuery = useQuery({
@@ -310,52 +248,52 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
   const copyTasksQuery = useQuery({
     queryKey: ['arena-copy-tasks', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => arenaApi.getCopyTasks(conn),
-    enabled: activeTab === 'copytrade',
+    enabled: isAuthenticated && activeTab === 'copytrade',
   });
 
-  // QuantMonitor 10-100 Strategy Queries
+  // QuantMonitor 10-100 Strategy Queries (strictly authenticated)
   const overviewQuery = useQuery({
     queryKey: ['overview', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => quantApi.getOverview(conn),
-    enabled: activeTab === 'monitor',
+    enabled: isAuthenticated && activeTab === 'monitor',
   });
 
   const strategiesQuery = useQuery({
     queryKey: ['strategies', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => quantApi.getStrategies(conn),
-    enabled: activeTab === 'monitor',
+    enabled: isAuthenticated && activeTab === 'monitor',
     refetchInterval: 5_000,
   });
 
   const mt5PoolQuery = useQuery({
     queryKey: ['mt5-pool', conn.apiBaseUrl, conn.apiKey],
     queryFn: () => quantApi.getMt5Pool(conn),
-    enabled: activeTab === 'monitor' || poolModalOpen,
+    enabled: isAuthenticated && (activeTab === 'monitor' || poolModalOpen),
     refetchInterval: poolModalOpen ? 4_000 : 15_000,
   });
 
   const compareQuery = useQuery({
     queryKey: ['compare', conn.apiBaseUrl, conn.apiKey, compareIds.join(',')],
     queryFn: () => quantApi.compareStrategies(conn, compareIds),
-    enabled: activeTab === 'monitor' && monitorSubTab === 'compare' && compareIds.length > 0,
+    enabled: isAuthenticated && activeTab === 'monitor' && monitorSubTab === 'compare' && compareIds.length > 0,
   });
 
   const strategyDetailQuery = useQuery({
     queryKey: ['detail', conn.apiBaseUrl, conn.apiKey, selectedStrategyId],
     queryFn: () => quantApi.getStrategyDetail(conn, selectedStrategyId),
-    enabled: activeTab === 'monitor' && monitorSubTab === 'detail' && Boolean(selectedStrategyId),
+    enabled: isAuthenticated && activeTab === 'monitor' && monitorSubTab === 'detail' && Boolean(selectedStrategyId),
   });
 
   const strategyDealsQuery = useQuery({
     queryKey: ['deals', conn.apiBaseUrl, conn.apiKey, selectedStrategyId],
     queryFn: () => quantApi.getStrategyDeals(conn, selectedStrategyId, 500),
-    enabled: activeTab === 'monitor' && monitorSubTab === 'detail' && Boolean(selectedStrategyId),
+    enabled: isAuthenticated && activeTab === 'monitor' && monitorSubTab === 'detail' && Boolean(selectedStrategyId),
   });
 
   const strategyCandlesQuery = useQuery({
     queryKey: ['candles', conn.apiBaseUrl, conn.apiKey, selectedStrategyId, strategyCandleTf],
     queryFn: () => quantApi.getStrategyCandles(conn, selectedStrategyId, strategyCandleTf, 320),
-    enabled: activeTab === 'monitor' && monitorSubTab === 'detail' && Boolean(selectedStrategyId),
+    enabled: isAuthenticated && activeTab === 'monitor' && monitorSubTab === 'detail' && Boolean(selectedStrategyId),
   });
 
   // ================= LIVE SIGNALR DUAL PUSH =================
@@ -370,13 +308,15 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
   const handleArenaTick = useCallback(
     (tick: ArenaLiveTickDto) => {
       queryClient.setQueryData(['arena-markets', conn.apiBaseUrl, conn.apiKey, 'ALL'], tick.markets);
-      queryClient.setQueryData(['paper-account', conn.apiBaseUrl, conn.apiKey], tick.paperAccount);
-      queryClient.setQueryData(['paper-positions', conn.apiBaseUrl, conn.apiKey], tick.openPositions);
+      if (isAuthenticated) {
+        queryClient.setQueryData(['paper-account', conn.apiBaseUrl, conn.apiKey], tick.paperAccount);
+        queryClient.setQueryData(['paper-positions', conn.apiBaseUrl, conn.apiKey], tick.openPositions);
+      }
       if (tick.surgeToastMessage) {
         setSurgeToast(tick.surgeToastMessage);
       }
     },
-    [queryClient, conn.apiBaseUrl, conn.apiKey],
+    [queryClient, conn.apiBaseUrl, conn.apiKey, isAuthenticated],
   );
 
   const { status: signalRStatus, latencyMs } = useLiveMonitor(
@@ -423,6 +363,10 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
       zeroOvernight: boolean;
       preset: string;
     }) => {
+      if (!isAuthenticated) {
+        onOpenAuth('signin');
+        return;
+      }
       try {
         const res = await arenaApi.placeOrder(conn, payload);
         pushToast(
@@ -434,11 +378,15 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
         pushToast(err instanceof Error ? err.message : '下单失败', false);
       }
     },
-    [conn, pushToast, refreshPaperQueries],
+    [conn, isAuthenticated, onOpenAuth, pushToast, refreshPaperQueries],
   );
 
   const handleClosePosition = useCallback(
     async (positionId: string, closePercent: number) => {
+      if (!isAuthenticated) {
+        onOpenAuth('signin');
+        return;
+      }
       try {
         const res = await arenaApi.closePosition(conn, positionId, closePercent);
         const t = res.closedTrade;
@@ -451,11 +399,15 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
         pushToast(err instanceof Error ? err.message : '平仓失败', false);
       }
     },
-    [conn, pushToast, refreshPaperQueries],
+    [conn, isAuthenticated, onOpenAuth, pushToast, refreshPaperQueries],
   );
 
   const handleQuickCopyTrader = useCallback(
     async (traderId: string) => {
+      if (!isAuthenticated) {
+        onOpenAuth('signin');
+        return;
+      }
       try {
         const task = await arenaApi.createCopyTask(conn, {
           targetTraderId: traderId,
@@ -471,11 +423,15 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
         pushToast(err instanceof Error ? err.message : '创建跟单失败', false);
       }
     },
-    [conn, pushToast, queryClient],
+    [conn, isAuthenticated, onOpenAuth, pushToast, queryClient],
   );
 
   const handleCreateCallout = useCallback(
     async (symbol: string, side: string, content: string, positionId?: string) => {
+      if (!isAuthenticated) {
+        onOpenAuth('signin');
+        return;
+      }
       try {
         await arenaApi.createCallout(conn, { symbol, side, content, positionId });
         pushToast(`📢 实仓绑定观点已发布 (${symbol} ${side})`, true);
@@ -487,11 +443,15 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
         pushToast(err instanceof Error ? err.message : '发布失败', false);
       }
     },
-    [conn, pushToast, queryClient],
+    [conn, isAuthenticated, onOpenAuth, pushToast, queryClient],
   );
 
   const handlePlaceFlashBet = useCallback(
     async (symbol: string, direction: 'UP' | 'DOWN', stakePts: number) => {
+      if (!isAuthenticated) {
+        onOpenAuth('signin');
+        return;
+      }
       try {
         const res = await arenaApi.placeFlashBet(conn, { symbol, direction, stakePts });
         pushToast(
@@ -504,7 +464,7 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
         pushToast(err instanceof Error ? err.message : '下注失败', false);
       }
     },
-    [conn, pushToast, queryClient],
+    [conn, isAuthenticated, onOpenAuth, pushToast, queryClient],
   );
 
   const handleGlobalSearchSubmit = (e: React.FormEvent) => {
@@ -682,46 +642,49 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
           )}
 
           {session?.user?.email ? (
-            <div className="hidden items-center gap-1 rounded-lg border border-[#86D99F]/35 bg-[#121D18] px-2 py-1 text-[11px] sm:inline-flex">
-              <UserCheck className="h-3.5 w-3.5 text-[#86D99F]" />
-              <span className="max-w-[140px] truncate font-semibold text-[#F0F5F5]">
-                {session.user.email}
-              </span>
+            <div className="flex items-center gap-1.5">
+              <div className="hidden items-center gap-2 rounded-full border border-[#24242A] bg-[#141417] py-1 pr-2.5 pl-1.5 text-[11px] sm:inline-flex">
+                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-white text-[10px] font-black text-black">
+                  {session.user.email[0].toUpperCase()}
+                </span>
+                <span className="max-w-[130px] truncate font-medium text-[#E4E4E7]">
+                  {session.user.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void onSignOut()}
+                  title="退出登录"
+                  className="ml-0.5 rounded-full p-0.5 text-[#71717A] transition hover:text-[#F26682]"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={() => void onSignOut()}
-                title="退出 Supabase 登录"
-                className="ml-1 rounded p-0.5 text-[#757E80] transition hover:text-[#F26682]"
+                onClick={handleOpenPnlCardFromBar}
+                className="inline-flex items-center gap-1 rounded-full bg-white px-3 py-1.5 text-[11px] font-bold text-black transition hover:bg-[#E4E4E7]"
               >
-                <LogOut className="h-3.5 w-3.5" />
+                <Award className="h-3.5 w-3.5" /> 战报卡
               </button>
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={onOpenLogin}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#86D99F]/45 bg-[#86D99F]/15 px-2.5 py-1.5 text-[11px] font-extrabold text-[#86D99F] transition hover:bg-[#86D99F] hover:text-[#0C0C0F]"
-            >
-              <LogIn className="h-3.5 w-3.5" /> 登录
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onOpenAuth('signin')}
+                className="rounded-full px-3 py-1.5 text-xs font-semibold text-[#E4E4E7] transition hover:bg-[#1A1A1F] hover:text-white"
+              >
+                登录
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenAuth('signup')}
+                className="rounded-full bg-white px-4 py-1.5 text-xs font-bold text-black transition hover:bg-[#E4E4E7]"
+              >
+                注册
+              </button>
+            </div>
           )}
-
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            title={`后端模式: ${healthQuery.data?.mode ?? 'Demo'} · 点击配置伦敦连接`}
-            className="rounded-lg border border-[#252830] bg-[#15161A] p-1.5 text-[#C4CCCC] transition hover:border-[#86D99F] hover:text-white"
-          >
-            <Settings className="h-3.5 w-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={handleOpenPnlCardFromBar}
-            className="inline-flex items-center gap-1 rounded-lg bg-[#F0F5F5] px-2.5 py-1.5 text-[11px] font-extrabold text-[#0C0C0F] transition hover:bg-white"
-          >
-            <Award className="h-3.5 w-3.5" /> 战报卡
-          </button>
         </div>
       </header>
 
@@ -762,15 +725,26 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
 
         <main className="min-w-0 flex-1 overflow-y-auto p-3">
           {activeTab === 'trenches' && (
-            <TrenchesView
-              board={trenchesQuery.data}
-              category={category}
-              onCategoryChange={setCategory}
-              onOpenSymbol={handleOpenSymbol}
-              onQuickOrder={(sym, side, lots, preset) =>
-                void handlePlaceOrder({ symbol: sym, side, lots, zeroOvernight: true, preset })
-              }
-            />
+            <>
+              {!isAuthenticated && (
+                <HomepageAuthHero
+                  markets={allMarkets}
+                  onSelectSymbol={handleOpenSymbol}
+                  onSuccess={() => {
+                    void queryClient.invalidateQueries();
+                  }}
+                />
+              )}
+              <TrenchesView
+                board={trenchesQuery.data}
+                category={category}
+                onCategoryChange={setCategory}
+                onOpenSymbol={handleOpenSymbol}
+                onQuickOrder={(sym, side, lots, preset) =>
+                  void handlePlaceOrder({ symbol: sym, side, lots, zeroOvernight: true, preset })
+                }
+              />
+            </>
           )}
 
           {activeTab === 'markets' && (
@@ -834,7 +808,15 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
             />
           )}
 
-          {activeTab === 'copytrade' && (
+          {activeTab === 'copytrade' &&
+            (!isAuthenticated ? (
+              <ProtectedSectionPrompt
+                title="登录查看并管理您的智能跟单"
+                description="登录后即可一键跟随高胜率交易员，自定义固定手数、止盈止损与零过夜风控。"
+                onLogin={() => onOpenAuth('signin')}
+                onSignup={() => onOpenAuth('signup')}
+              />
+            ) : (
             <CopyTradeView
               tasks={copyTasksQuery.data ?? []}
               traders={tradersQuery.data ?? []}
@@ -858,9 +840,17 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
                 await queryClient.invalidateQueries({ queryKey: ['arena-copy-tasks'] });
               }}
             />
-          )}
+            ))}
 
-          {(activeTab === 'portfolio' || activeTab === 'rewards') && (
+          {(activeTab === 'portfolio' || activeTab === 'rewards') &&
+            (!isAuthenticated ? (
+              <ProtectedSectionPrompt
+                title="登录查看您的资产与历史账单"
+                description="查看实时净值、在途持仓、平仓盈亏分析与交易赛季排名。"
+                onLogin={() => onOpenAuth('signin')}
+                onSignup={() => onOpenAuth('signup')}
+              />
+            ) : (
             <PaperPortfolioView
               mode={activeTab}
               account={paperAccount}
@@ -881,31 +871,33 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
               onOpenSymbol={handleOpenSymbol}
               onSharePnl={setShareTrade}
             />
-          )}
+            ))}
 
-          {/* Unified Pure-Obsidian 10-100 MT5 Strategy Monitor */}
-          {activeTab === 'monitor' && (
+          {/* Unified Pure-Obsidian Strategy Monitor */}
+          {activeTab === 'monitor' &&
+            (!isAuthenticated ? (
+              <ProtectedSectionPrompt
+                title="登录访问多策略实盘监控中心"
+                description="登录后即可实时查看所有运行中的实盘策略净值、回撤曲线、相关性矩阵与逐笔 K 线复盘。"
+                onLogin={() => onOpenAuth('signin')}
+                onSignup={() => onOpenAuth('signup')}
+              />
+            ) : (
             <div className="space-y-3">
               <div className="gm-panel flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-2.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <Radio className="h-4 w-4 text-[#86D99F]" />
                   <h2 className="text-sm font-extrabold text-[#F0F5F5]">
-                    Trading X · MT5 多策略 EA 监控中心
+                    Trading X · 多策略实盘监控中心
                   </h2>
-                  {isRealMt5Mode ? (
+                  {isRealMt5Mode && (
                     <span className="gm-pill-green font-mono-num inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10.5px] font-extrabold">
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
                           healthQuery.data?.mt5Connected ? 'bg-[#86D99F] animate-pulse' : 'bg-[#F2C366]'
                         }`}
                       />
-                      {healthQuery.data?.mode === 'Live'
-                        ? `MT5 Manager 原生扫描 · ${groupMask}`
-                        : `MT5 实盘直连 · ${healthQuery.data?.mt5Server || 'GoldenRiverHolding-Trade'}`}
-                    </span>
-                  ) : (
-                    <span className="rounded-full border border-[#2A2D36] bg-[#18191E] px-2.5 py-0.5 text-[10.5px] font-bold text-[#757E80]">
-                      模拟演示模式
+                      实盘实时同步
                     </span>
                   )}
                 </div>
@@ -913,10 +905,9 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => setPoolModalOpen(true)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#86D99F]/45 bg-[#86D99F]/15 px-2.5 py-1 text-xs font-extrabold text-[#86D99F] transition hover:bg-[#86D99F] hover:text-[#0C0C0F]"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#2B2D36] bg-[#18191E] px-2.5 py-1 text-xs font-bold text-[#E4E4E7] transition hover:border-white hover:text-white"
                   >
-                    <Plus className="h-3.5 w-3.5" />{' '}
-                    {healthQuery.data?.mode === 'Live' ? '查看 Manager 扫描池' : '接入/管理真实 MT5 账号'}
+                    <Plus className="h-3.5 w-3.5" /> 账户池 ({strategies.length})
                   </button>
                   <div className="flex items-center gap-1 rounded-lg bg-[#0C0C0F] p-1 text-xs">
                   <button
@@ -1008,11 +999,11 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
                 />
               )}
             </div>
-          )}
+            ))}
         </main>
       </div>
 
-      <ArenaPromoBanner onJoin={() => setActiveTab('rewards')} />
+      <ArenaPromoBanner onJoin={() => (isAuthenticated ? setActiveTab('rewards') : onOpenAuth('signup'))} />
 
       <GmgnBottomBar
         activeTab={activeTab}
@@ -1022,17 +1013,15 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
         paperAccount={paperAccount}
         signalRStatus={signalRStatus}
         latencyMs={latencyMs}
-        onOpenPnlShare={handleOpenPnlCardFromBar}
+        onOpenPnlShare={() => (isAuthenticated ? handleOpenPnlCardFromBar() : onOpenAuth('signin'))}
       />
 
       <PnlShareCardModal trade={shareTrade} onClose={() => setShareTrade(null)} />
-      <ConnectionModal
-        open={settingsOpen}
-        config={rawConn}
-        onClose={() => setSettingsOpen(false)}
-        onSave={(next) => {
-          saveConnectionConfig(next);
-          onUpdateConn(next);
+      <AuthModal
+        open={authModalOpen}
+        initialMode={authModalMode}
+        onClose={onCloseAuth}
+        onSuccess={() => {
           void queryClient.invalidateQueries();
         }}
       />
@@ -1040,9 +1029,8 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
         open={poolModalOpen}
         accounts={mt5PoolQuery.data ?? []}
         loading={mt5PoolQuery.isFetching}
-        defaultServer={healthQuery.data?.mt5Server || 'GoldenRiverHolding-Trade'}
+        defaultServer=""
         isNativeManagerMode={healthQuery.data?.mode === 'Live'}
-        groupMask={groupMask}
         onClose={() => setPoolModalOpen(false)}
         onRefresh={() => {
           void queryClient.invalidateQueries({ queryKey: ['mt5-pool'] });
@@ -1052,27 +1040,27 @@ const TradingXWorkspace: React.FC<TradingXWorkspaceProps> = ({
         onAddAccount={async (req) => {
           try {
             await quantApi.addMt5PoolAccount(conn, req);
-            pushToast(`✅ 已添加真实 MT5 账号 ${req.login}，伦敦节点 5 秒内自动同步实盘数据`, true);
+            pushToast(`已添加账号 ${req.login}，正在同步实盘数据`, true);
             await Promise.all([
               queryClient.invalidateQueries({ queryKey: ['mt5-pool'] }),
               queryClient.invalidateQueries({ queryKey: ['strategies'] }),
               queryClient.invalidateQueries({ queryKey: ['overview'] }),
             ]);
           } catch (err) {
-            pushToast(err instanceof Error ? err.message : '添加 MT5 账号失败', false);
+            pushToast(err instanceof Error ? err.message : '添加账号失败', false);
           }
         }}
         onRemoveAccount={async (login) => {
           try {
             await quantApi.removeMt5PoolAccount(conn, login);
-            pushToast(`🗑 已从真实监控池移除 MT5 账号 ${login}`, true);
+            pushToast(`已移除账号 ${login}`, true);
             await Promise.all([
               queryClient.invalidateQueries({ queryKey: ['mt5-pool'] }),
               queryClient.invalidateQueries({ queryKey: ['strategies'] }),
               queryClient.invalidateQueries({ queryKey: ['overview'] }),
             ]);
           } catch (err) {
-            pushToast(err instanceof Error ? err.message : '移除 MT5 账号失败', false);
+            pushToast(err instanceof Error ? err.message : '移除账号失败', false);
           }
         }}
       />

@@ -37,7 +37,9 @@ public sealed class LiveBroadcastService(
             try
             {
                 var snapshot = await dataSource.RefreshAndBuildLiveSnapshotAsync(stoppingToken);
-                await hubContext.Clients.All.SendAsync("PortfolioSnapshot", snapshot, stoppingToken);
+                await hubContext.Clients
+                    .Group(StrategyMonitorHub.AuthenticatedGroup)
+                    .SendAsync("PortfolioSnapshot", snapshot, stoppingToken);
 
                 var arenaTick = arenaService.StepLiveTick();
                 await hubContext.Clients.All.SendAsync("ArenaTick", arenaTick, stoppingToken);

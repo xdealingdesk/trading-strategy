@@ -22,7 +22,6 @@ export const Mt5PoolModal: React.FC<Mt5PoolModalProps> = ({
   loading,
   defaultServer,
   isNativeManagerMode = false,
-  groupMask = 'GR\\Test\\STP_TEST',
   onClose,
   onRefresh,
   onAddAccount,
@@ -30,9 +29,9 @@ export const Mt5PoolModal: React.FC<Mt5PoolModalProps> = ({
 }) => {
   const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
-  const [server, setServer] = useState(defaultServer || 'GoldenRiverHolding-Trade');
+  const [server, setServer] = useState(defaultServer || '');
   const [name, setName] = useState('');
-  const [group, setGroup] = useState('GR\\Test\\STP_TEST');
+  const [group, setGroup] = useState('');
   const [timeframe, setTimeframe] = useState('M30');
   const [tag, setTag] = useState('GR-Test-STP');
   const [submitting, setSubmitting] = useState(false);
@@ -73,14 +72,10 @@ export const Mt5PoolModal: React.FC<Mt5PoolModalProps> = ({
             <Radio className="h-4 w-4 text-[#86D99F]" />
             <div>
               <h3 className="text-sm font-extrabold text-[#F0F5F5]">
-                {isNativeManagerMode
-                  ? 'MT5 Manager API 原生全组扫描池 (只读直连)'
-                  : '真实 MT5 策略账号池管理 (只读观摩直连)'}
+                实盘策略账户池
               </h3>
               <p className="text-[11px] text-[#757E80]">
-                {isNativeManagerMode
-                  ? `已直连 MetaQuotes 原生 C++ Manager API · 自动扫描组别 ${groupMask} 内全部实盘账户与 Deals`
-                  : '支持无限扩容至 10–100+ 真实 MT5 账号 · 伦敦 EC2 每 5 秒拉取真实 MQ Deals 与持仓'}
+                实时同步策略账户净值、持仓与成交明细
               </p>
             </div>
           </div>
@@ -111,7 +106,7 @@ export const Mt5PoolModal: React.FC<Mt5PoolModalProps> = ({
                 当前已接入实盘账号 ({accounts.length})
               </span>
               <span className="font-mono-num text-[10.5px] text-[#757E80]">
-                密码仅存储于伦敦服务器本机，接口绝不明文返回
+                只读权限 · 实时同步
               </span>
             </div>
             <div className="overflow-hidden rounded-xl border border-[#22242A] bg-[#0C0C0F]">
@@ -198,14 +193,12 @@ export const Mt5PoolModal: React.FC<Mt5PoolModalProps> = ({
 
           {/* Native Manager Info Banner OR Add New Real MT5 Account Form */}
           {isNativeManagerMode ? (
-            <div className="rounded-xl border border-[#86D99F]/30 bg-[#121D18] p-4 text-xs">
-              <div className="font-extrabold text-[#86D99F]">
-                原生 MetaQuotes C++ MT5 Manager API 自动组扫描已激活
+            <div className="rounded-xl border border-[#24242A] bg-[#121215] p-4 text-xs">
+              <div className="font-bold text-white">
+                自动账户同步已开启
               </div>
-              <p className="mt-1.5 leading-relaxed text-[#C4CCCC]">
-                当前服务端直接通过 <code className="font-mono-num text-[#F0F5F5]">MT5APIManager64.dll</code>{' '}
-                订阅 <code className="font-mono-num text-[#86D99F]">{groupMask}</code> 组内所有交易账户、实时持仓与历史
-                Deals 事件流。后续在 MT5 Admin / Manager 中向该组新增任何策略账号，Trading X 将自动纳管监控，无需手动录入任何密码。
+              <p className="mt-1.5 leading-relaxed text-[#8E8E93]">
+                系统已接入实时交易账户同步通道，组内新增策略账户、在途持仓与历史成交记录将自动纳入监控，无需手动录入。
               </p>
             </div>
           ) : (
@@ -326,7 +319,7 @@ export const Mt5PoolModal: React.FC<Mt5PoolModalProps> = ({
 
             <div className="flex items-center justify-between pt-1">
               <p className="text-[10.5px] text-[#757E80]">
-                提交后无需重启服务，伦敦 MT5 桥接器 5 秒内自动登录同步全部成交与实时净值。
+                提交后系统将自动开始实时同步账户净值与成交明细。
               </p>
               <button
                 type="submit"

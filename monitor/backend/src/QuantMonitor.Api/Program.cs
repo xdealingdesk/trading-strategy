@@ -98,8 +98,9 @@ app.Use(async (context, next) =>
 {
     var opts = context.RequestServices.GetRequiredService<IOptions<MonitorOptions>>().Value;
     var path = context.Request.Path;
+    var method = context.Request.Method;
 
-    if (HttpMethods.IsOptions(context.Request.Method)
+    if (HttpMethods.IsOptions(method)
         || path.StartsWithSegments("/api/health", StringComparison.OrdinalIgnoreCase)
         || path.StartsWithSegments("/api/auth/config", StringComparison.OrdinalIgnoreCase))
     {
@@ -112,6 +113,7 @@ app.Use(async (context, next) =>
 
     if (!requireApiKey && !requireSupabase)
     {
+        context.Items["IsAuthorizedMonitor"] = true;
         await next();
         return;
     }
@@ -159,24 +161,42 @@ app.Use(async (context, next) =>
         }
     }
 
-    if (!authorized)
+    if (authorized)
     {
-        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-        await context.Response.WriteAsJsonAsync(new { error = "Unauthorized. Please sign in with Supabase or provide a valid Bearer token." });
+        context.Items["IsAuthorizedMonitor"] = true;
+        await next();
         return;
     }
 
-    await next();
+    // Allow public read-only market quotes on homepage (OKX-style public market discovery)
+    // while keeping ALL private MT5 strategies, accounts, paper orders & mutations strictly 401.
+    var isPublicHomepageMarketEndpoint =
+        path.StartsWithSegments("/hub/strategies", StringComparison.OrdinalIgnoreCase)
+        || (HttpMethods.IsGet(method) && (
+            path.StartsWithSegments("/api/arena/markets", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/api/arena/trenches", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/api/arena/terminal", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/api/arena/traders", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/api/arena/callouts", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/api/arena/flash", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/api/arena/replay", StringComparison.OrdinalIgnoreCase)));
+
+    if (isPublicHomepageMarketEndpoint)
+    {
+        context.Items["IsAuthorizedMonitor"] = false;
+        await next();
+        return;
+    }
+
+    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+    await context.Response.WriteAsJsonAsync(new { error = "Unauthorized. Please sign in." });
 });
 
 // ================= REST API ENDPOINTS =================
 
 app.MapGet("/api/auth/config", (IOptions<MonitorOptions> opts) => Results.Ok(new
 {
-    requireSupabaseAuth = opts.Value.Auth.RequireSupabaseAuth,
-    supabaseProjectUrl = opts.Value.Auth.SupabaseProjectUrl,
-    mode = opts.Value.Mode,
-    groupMask = opts.Value.Mt5Manager.GroupMask
+    requireAuth = opts.Value.Auth.RequireSupabaseAuth
 }));
 
 app.MapGet("/api/health", async (IMt5MonitorDataSource ds, CancellationToken ct) =>
