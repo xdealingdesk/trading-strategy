@@ -8,7 +8,24 @@ London 实例 `i-0ff33f8f70e98c4d0`，区域 `eu-west-2`。MT5 server 为 `Golde
 | 988812498 | TX_AsiaRangeFade_EA | 20263240 | EURUSD. M15 | USD 10,000 / 6416750 |
 | 988812499 | TX_NyOrbRetest_EA | 20263250 | NAS100. M15 | USD 10,000 / 6416751 |
 
-本次发布的 TxCore 为 1.4.1。EX5 经核准的 SHA-256 如下。
+## 当前版本：TxCore 1.4.2，SHADOW（2026-12-12 02:45 UTC 起）
+
+三户改用主库 `C:\MT5-Quant\TradingX\mql5` 编译的 EX5（main `6909c9d`，TxCore 1.4.2，MetaEditor 5.0.0.6388），用 `Install-TxStrategyAccount.ps1` 重装为 SHADOW：`InpRunMode=1`、`InpAllowLiveTrading=false`，EA 和终端两级 Algo 关闭，不发单。是否、何时切回 LIVE 由人工决定，命令见下文。
+
+| EA | EX5 SHA-256 |
+| --- | --- |
+| TX_TrendPullback_EA | `AD3DEE5A11F16F9CA82BB118B7FA461328000FB524464BCE47A4F1729B90C08B` |
+| TX_AsiaRangeFade_EA | `478E342D608A4C016C5C13D0E2F19C05A9B1B27B71E12D20F59AEA2C91F7EAF4` |
+| TX_NyOrbRetest_EA | `BFA2A18729021FBDDC7155D850C03F0C2C8CBE07D085BF3C440E8CD74695280B` |
+
+- 重装前：三户为 LIVE（1.4.1），空仓，零成交，净值 10,000，熔断未触发。
+- 重装后（02:45–02:46 UTC，事件 4111）：心跳为 SHADOW、core 1.4.2，`real_account_unlocked` 和 `ea_algo_allowed` 为 false。`terminals\<login>\tx_binding.json` 记下了这次安装。
+- 计划任务按 login、server、magic、策略 id 重新注册，改用主工具目录的 `Watch-TxHost.ps1`，不带 Algo 权限。02:50 UTC 手动触发一轮，结果均为 0，状态文件均为 OK。
+- 02:52 UTC 对三户做了 LIVE 的 `-WhatIf` 预演，全部通过，审计日志没有新增记录。
+- 策略库 API 把三户标为影子策略（`SHADOW_STRATEGY`，模拟）。生产配置 `StrategyLibrary.TestAccountLogins` 已列入三户，切 LIVE 后标为测试金。
+- 研究目录里的 1.4.1 EX5 保留，但不再使用。
+
+## 首次发布：TxCore 1.4.1，LIVE（2026-12-11）
 
 | EA | EX5 SHA-256 |
 | --- | --- |
@@ -16,13 +33,13 @@ London 实例 `i-0ff33f8f70e98c4d0`，区域 `eu-west-2`。MT5 server 为 `Golde
 | TX_AsiaRangeFade_EA | `3975B6E167AFCE8CEA42F3D1DC8C1EE3FE2560993BC0808ACE546F5EE88F986A` |
 | TX_NyOrbRetest_EA | `78732A5D8CD9149407DFF0CBBB07010E37AE632CF41648ED71AA0704A3A408B5` |
 
-悉尼时间 2026-12-12 04:04 左右完成两次心跳采样。三户的时间戳均推进，每户各有一个进程、一张图表，实际 EX5 与表中哈希相符，运行状态为 LIVE、两级 Algo 均开启。三份独立任务均为 Ready，已核对启动与五分钟触发器。该时间点三户均为空仓、零平仓、已实现盈亏为零。主机可用物理内存为 876 MiB，总量 3,920 MiB。
+悉尼时间 2026-12-12 04:04 左右（12-11 17:04 UTC）完成两次心跳采样。三户的时间戳均推进，每户各有一个进程、一张图表，实际 EX5 与表中哈希相符，运行状态为 LIVE、两级 Algo 均开启。三份独立任务均为 Ready，已核对启动与五分钟触发器。该时间点三户均为空仓、零平仓、已实现盈亏为零。主机可用物理内存为 876 MiB，总量 3,920 MiB。
 
 04:08 再次读取 Windows Task Scheduler，三份 watchdog 首次周期执行的 `LastTaskResult` 均为 0，状态均恢复 Ready。三户启动临时文件已清理，启动凭据与终端 config 目录仅 SYSTEM/Administrators 有 Allow 权限。
 
 ## 2026-12-12 起的安全规则
 
-把新版 `mql5\tools`（含新增的 `TxSafety.ps1`）和 `mql5\deploy`（含新增的 `accounts.json`）整体复制到服务器 `$root\mql5\` 后生效。三户终端照常运行，不需要重装。
+工具和绑定只认主库这一份：`C:\MT5-Quant\TradingX\mql5\tools` 和 `C:\MT5-Quant\TradingX\mql5\deploy\accounts.json`，由 `Publish-TxLibrary.ps1` 发布。研究目录 `$root\mql5\tools` 里有 4 个旧版工具，其中 `Install-TxForwardAccount.ps1` 会无条件装成 LIVE。这 4 个工具（另外 3 个是 `Install-TxHostTask.ps1`、`Start-TxHost.ps1`、`Watch-TxHost.ps1`）已于 12-12 02:57 UTC 移到 `C:\MT5-Quant\Archive\research-tools-20261212_025726`，附 `SHA256SUMS.txt`，原处留有 `README-TOOLS-MOVED.txt`。研究目录里剩下的回测辅助脚本与主库相同。
 
 - 账户绑定以 `mql5\deploy\accounts.json` 为准：login、server、组、终端目录、启动配置、profile、计划任务。EA 的品种、周期、Magic 和参数来自 `forward-candidates.json`。
 - 安装默认 SHADOW：`InpRunMode=1`、`InpAllowLiveTrading=false`、`InpAllowedAccount=<login>`，EA 和终端两级 Algo 都关闭，不会发单。
@@ -41,11 +58,12 @@ London 实例 `i-0ff33f8f70e98c4d0`，区域 `eu-west-2`。MT5 server 为 `Golde
 
 ```powershell
 $root = 'C:\MT5-Quant\TradingX-Research-20261212'
-$tools = Join-Path $root 'mql5\tools'
+$tools = 'C:\MT5-Quant\TradingX\mql5\tools'
 $login = 988812497
 $magic = 20263230
 $ea = 'TX_TrendPullback_EA'
 $id = 'tx-trend-pullback'
+$approvedHash = 'AD3DEE5A11F16F9CA82BB118B7FA461328000FB524464BCE47A4F1729B90C08B'   # 当前版本，见上表
 $term = Join-Path $root "terminals\$login"
 $ini = Join-Path $root "broker-secrets\startup_$login.ini"
 $task = "TradingX-Forward-$login"
@@ -77,12 +95,12 @@ Get-EventLog -LogName Application -Source TradingX -Newest 20 -ErrorAction Silen
 
 ```powershell
 & "$tools\Stop-TxHost.ps1" -TerminalDir $term -Hold
-& "$tools\Start-TxHost.ps1" -TerminalDir $term -BaseConfig $ini -ProfileName "Forward-$login" -AllowAlgoTrading
+& "$tools\Start-TxHost.ps1" -TerminalDir $term -BaseConfig $ini -ProfileName "Forward-$login"
 ```
 
-停止命令关闭单户终端并阻止 watchdog 拉起。已在券商侧的持仓、挂单和已提交 SL/TP 继续存在。维护前核对持仓和挂单，并明确停机期间由谁管理敞口。恢复命令解除 hold（包括 watchdog 暂停留下的 hold）。上面是 LIVE 账户的恢复命令；SHADOW 账户去掉 `-AllowAlgoTrading`。恢复后按上节核对新心跳。
+停止命令关闭单户终端并阻止 watchdog 拉起。已在券商侧的持仓、挂单和已提交 SL/TP 继续存在。维护前核对持仓和挂单，并明确停机期间由谁管理敞口。恢复命令解除 hold（包括 watchdog 暂停留下的 hold）。上面是 SHADOW 账户的恢复命令；LIVE 账户加 `-AllowAlgoTrading`。恢复后按上节核对新心跳。
 
-需要重装同一版本或换成经批准的版本时，用发布记录中的 SHA-256 替换 `$approvedHash`。重放不创建账户或入金。先加 `-WhatIf` 看计划：它只做检查并列出步骤，不动终端、文件和任务。
+需要重装同一版本或换成经批准的版本时，用发布记录中的 SHA-256 替换 `$approvedHash`。`Install-TxForwardAccount.ps1` 默认安装 `accounts.json` 里登记的 EX5（主库编译产物）；要装别处的 EX5，用 `-Binary` 指定。重放不创建账户或入金。先加 `-WhatIf` 看计划：它只做检查并列出步骤，不动终端、文件和任务。
 
 ```powershell
 & "$tools\Install-TxForwardAccount.ps1" -Login $login -ExpertName $ea -ExpectedHash $approvedHash -WhatIf
@@ -98,7 +116,7 @@ SHADOW 验证通过、复核影子记录后，由人工切 LIVE：
     -Live -AllowLiveTrading -ConfirmTestGroup 'GR\Test\STP_TEST' -ApprovedBy '<审批人>' -Reason '<工单或说明>'
 ```
 
-三户目前是 LIVE，但还没有 `tx_binding.json`，所以用新工具的第一次重装必须是 SHADOW（在空仓时进行），之后才能切回 LIVE。复核报告（`docs/review/2026-12-12-fix-verification.md`）指出 LIVE→SHADOW→LIVE 会清掉 TxCore 的熔断状态，切换前先确认风控状态。
+三户已于 12-12 按上述流程装成 SHADOW，`tx_binding.json` 里有验证通过的记录，可以直接执行上面的 LIVE 命令（先加 `-WhatIf`）。另两户把 `$login`、`$magic`、`$ea`、`$id`、`$approvedHash` 换成表中对应的值。复核报告（`docs/review/2026-12-12-fix-verification.md`）指出 LIVE→SHADOW→LIVE 会清掉 TxCore 的熔断状态，切换前先确认风控状态。
 
 ## Watchdog
 
@@ -111,9 +129,9 @@ SHADOW 验证通过、复核影子记录后，由人工切 LIVE：
 
 暂停后：读 alert 文件和心跳里的 login、server、strategy_id，查明原因并修正，再用上文的恢复命令启动，它会解除 hold。
 
-现有三户任务是旧参数注册的（没有 `-Server`、`-StrategyId`）。新版 watchdog 照样能用，server 取自启动配置。要同时核对策略 id，只需重新注册任务，不碰终端。三户目前是 LIVE，所以带 `-AllowAlgoTrading`；SHADOW 账户不带：
+安装脚本注册任务时已带上 login、server、magic 和策略 id。只想重新注册任务、不碰终端时，用下面的命令。三户目前是 SHADOW，不带 `-AllowAlgoTrading`；LIVE 账户要带上：
 
 ```powershell
 & "$tools\Install-TxHostTask.ps1" -TerminalDir $term -BaseConfig $ini -ProfileName "Forward-$login" -TaskName $task `
-    -Magic $magic -Login $login -Server 'GoldenRiverHolding-Trade' -StrategyId $id -AllowAlgoTrading
+    -Magic $magic -Login $login -Server 'GoldenRiverHolding-Trade' -StrategyId $id
 ```

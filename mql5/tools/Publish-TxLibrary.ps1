@@ -102,6 +102,9 @@ try {
     `$dest = Join-Path '$RemoteRoot' (`$e.FullName -replace '/', '\')
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent `$dest) | Out-Null
     [System.IO.Compression.ZipFileExtensions]::ExtractToFile(`$e, `$dest, `$true)
+    # zip entries keep the workstation's local time; in another time zone that lands in the future and breaks
+    # the "EX5 newer than before" check of Build-TxLibrary.ps1
+    [System.IO.File]::SetLastWriteTimeUtc(`$dest, [datetime]::UtcNow)
   }
   "unpacked `$(`$a.Entries.Count) files to $RemoteRoot\mql5 (sha256 ok)"
 } finally { `$a.Dispose() }

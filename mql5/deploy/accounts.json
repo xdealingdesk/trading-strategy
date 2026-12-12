@@ -8,7 +8,7 @@
       "instances": "forward-candidates.json", "ea": "TX_TrendPullback_EA", "symbol_suffix": ".",
       "terminal": "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812497",
       "config": "C:\\MT5-Quant\\TradingX-Research-20261212\\broker-secrets\\startup_988812497.ini",
-      "binary": "C:\\MT5-Quant\\TradingX-Research-20261212\\mql5\\Experts\\TradingX\\TX_TrendPullback_EA.ex5",
+      "binary": "C:\\MT5-Quant\\TradingX\\mql5\\Experts\\TradingX\\TX_TrendPullback_EA.ex5",
       "profile": "Forward-988812497", "task": "TradingX-Forward-988812497"
     },
     {
@@ -16,7 +16,7 @@
       "instances": "forward-candidates.json", "ea": "TX_AsiaRangeFade_EA", "symbol_suffix": ".",
       "terminal": "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812498",
       "config": "C:\\MT5-Quant\\TradingX-Research-20261212\\broker-secrets\\startup_988812498.ini",
-      "binary": "C:\\MT5-Quant\\TradingX-Research-20261212\\mql5\\Experts\\TradingX\\TX_AsiaRangeFade_EA.ex5",
+      "binary": "C:\\MT5-Quant\\TradingX\\mql5\\Experts\\TradingX\\TX_AsiaRangeFade_EA.ex5",
       "profile": "Forward-988812498", "task": "TradingX-Forward-988812498"
     },
     {
@@ -24,7 +24,7 @@
       "instances": "forward-candidates.json", "ea": "TX_NyOrbRetest_EA", "symbol_suffix": ".",
       "terminal": "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812499",
       "config": "C:\\MT5-Quant\\TradingX-Research-20261212\\broker-secrets\\startup_988812499.ini",
-      "binary": "C:\\MT5-Quant\\TradingX-Research-20261212\\mql5\\Experts\\TradingX\\TX_NyOrbRetest_EA.ex5",
+      "binary": "C:\\MT5-Quant\\TradingX\\mql5\\Experts\\TradingX\\TX_NyOrbRetest_EA.ex5",
       "profile": "Forward-988812499", "task": "TradingX-Forward-988812499"
     },
     {

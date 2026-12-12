@@ -9,6 +9,21 @@ S1、S2 原来由 Python live runner（Windows 服务 `TradingXStrategyRunner`�
 
 Server 为 `GoldenRiverHolding-Trade`，组为 `GR\Test\STP_TEST`。绑定写在 `mql5\deploy\accounts.json`，EA 参数写在 `mql5\deploy\gold-strategies.json`。策略 id 必须等于 EA 源码里的 `TX_STRATEGY_ID`；EA 源码入库后先跑一次 `Test-TxDeployManifest.ps1`，不一致会报错。
 
+## 当前状态（2026-12-12 02:58 UTC）
+
+- 两户已按下文流程装成 SHADOW（500090 于 02:43:30 UTC，500091 于 02:43:47 UTC，事件 4111）。心跳为 SHADOW、core 1.4.2，`real_account_unlocked`、`ea_algo_allowed` 为 false；watchdog 状态 OK；空仓，0 笔成交。
+- 核准 EX5（main `6909c9d`，TxCore 1.4.2，MetaEditor 5.0.0.6388）：
+
+  | EA | SHA-256 |
+  | --- | --- |
+  | TX_GoldS1_EA | `84BDC340163678E46DDD4914C0C4E7898875E443CB42E557A0AA2FD6D797DEEE` |
+  | TX_GoldS2_EA | `6C65442226860BB2098C915611A800C8D929AC2B23313EA79988B2BFD6796BE8` |
+
+- 启动配置：两户的配置原本都在终端的 `config` 目录里，已原样复制到 `C:\MT5-Quant\TradingX-Secrets`（只有 SYSTEM 和 Administrators 可读），不需要手工新建。
+- Python runner 已于 02:46:44 UTC 退役（事件 4120）：服务注册已删除，`C:\MT5-Quant\Strategies` 归档到 `C:\MT5-Quant\Archive\python-runner-20261212_024644`（`Strategies.zip` 的 SHA-256 为 `B2F05E3D0A220CEC51C42B74E24DF5652B1E9E5107402D9837646191BC99A5E1`）。退役前在券商侧核对，两户均为 0 持仓、0 挂单。
+- 两户 LIVE 的 `-WhatIf` 预演已通过（02:52 UTC）。是否、何时切 LIVE 由人工决定；S2 切 LIVE 前先给 TX-Host 换独立账号（见下文）。
+- 策略库 API 把两户标为影子策略（`SHADOW_STRATEGY`，模拟），在策略库里各出现一次（`lib-20262101`、`lib-20262102`）。原来跟随 S1/S2 旧监控 id 的跟单任务今后只会收到平仓，要改为跟随这两个 id。
+
 以下命令都在服务器上以 SYSTEM 执行（SSM Run Command）。其他账户运行会直接报错退出。
 
 ```powershell

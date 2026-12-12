@@ -55,5 +55,5 @@
 
 [高确信] 2025 年新 EA 的收益更高、回撤更小，2026 年 1–11 月两个指标均由原 EMA 占优。现有结果支持并列观察。把新 EA 当作原策略的升级并提高风险额度，缺乏跨窗口证据。
 
-最终发布为三个独立账户、三份 TxCore 1.4.1 EX5 和九条策略回测。旧的 42 条记录与发布前逐条比对一致。供复查的测试器原始报告保存在 London 的 `C:\MT5-Quant\S2-XHS\tx_reports\*final141*.htm`，窗口 CSV 保存在 `C:\MT5-Quant\TradingX-Research-20261212\mql5\build`。启动、复核和单账户暂停见[运维手册](golden-river-forward.md)。
+最终发布为三个独立账户、三份 TxCore 1.4.1 EX5 和九条策略回测。旧的 42 条记录与发布前逐条比对一致。供复查的测试器原始报告保存在 London 的 `C:\MT5-Quant\S2-XHS\tx_reports\*final141*.htm`，窗口 CSV 保存在 `C:\MT5-Quant\TradingX-Research-20261212\mql5\build`。启动、复核和单账户暂停见[运维手册](golden-river-forward.md)。2026-12-12 02:45 UTC 起，三户改用主库编译的 TxCore 1.4.2 EX5，先以 SHADOW 运行，哈希见运维手册；上面的回测仍是 1.4.1 的结果。
 

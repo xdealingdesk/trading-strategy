@@ -136,3 +136,37 @@
   - strategy 字段只要不是 S1 就按 S2 运行。
   - D1 数据不足时默认看多，应改为不交易。
   - 应删除 `--sequential` 模式。
+
+## 处理结果：12-12 部署
+
+上述问题由 main `6909c9d` 处理：所有策略改为 TxCore 上的 MQL5 EA，Python runner 退役；同时改了部署工具、后端、Bridge 和文档。各项改动见该提交的说明。12-12 02:30–02:58 UTC 部署到生产。
+
+| 部分 | 做了什么 | 核验 |
+| --- | --- | --- |
+| 后端 | 换成 `api-6909c9d`，只替换了 4 个变化的文件。配置沿用 `api-a49a4d77a5ba`，只把 `StrategyLibrary.TestAccountLogins` 补成 5 户。部署前备份数据库到 `C:\MT5-Quant\Monitor\backup\before-api-6909c9d_20261212-023427`；旧版本目录保留，可以回滚 | 健康检查 OK，`mt5Connected` 为 true；策略库 26 个策略全部在线；147 条旧回撤峰值按设计作废后重建 |
+| 前端 | Netlify 生产部署 `6b1cb30b8a047e6b4f4b05df` | 首页和策略库页面正常；对 API 的请求都返回 200，控制台无错误；S1、S2 各出现一次 |
+| TX-Host | `Publish-TxLibrary -Build`，24 个 EA 全部编译；`Deploy-TxHost` 部署为 SHADOW | 22/22 个 EA 加载，watchdog 状态 OK |
+| S1/S2 | `Install-TxStrategyAccount` 装成 SHADOW（TX_GoldS1_EA、TX_GoldS2_EA） | 心跳、计划任务、状态文件正常；LIVE 的 `-WhatIf` 预演通过 |
+| 前向 3 户 | 由 1.4.1 LIVE 重装为 1.4.2 SHADOW，重装前空仓 | 同上 |
+| Python runner | `Uninstall-TxPythonRunner` 退役，归档到 `C:\MT5-Quant\Archive\python-runner-20261212_024644` | 服务注册已删除；退役前在券商侧核对，两户均为 0 持仓、0 挂单 |
+
+5 个专属账户的核准哈希记录在 `docs/operations/gold-s1-s2-ea.md` 和 `docs/operations/golden-river-forward.md`。
+
+部署中发现 3 个工具问题，已修复，修复已发布到服务器：
+
+- `Write-TxJsonFile` 在 Windows PowerShell 5.1 下无法覆盖已有文件：`File.Replace` 的备份路径收到的是空字符串，不是 null。后果有两个：
+  - watchdog 状态文件写不进去；
+  - 再次写 `tx_binding.json` 会失败。例如 SHADOW 之后切 LIVE 时，终端已按 LIVE 启动，脚本才报错。
+
+  现在改为传 `NullString`。用回归脚本在 5.1 下验证：旧代码复现报错，新代码通过；服务器上 6 个 watchdog 的状态文件都已正常写出。
+- `Publish-TxLibrary` 解压时保留了工作站的本地时间（悉尼，UTC+11），服务器上的源码和 EX5 时间戳落在"未来"。结果 `Build-TxLibrary` 把编译成功的 3 个前向 EA 误报为失败。现在解压后把修改时间设为当前时间。
+- 研究目录里还留着旧版 `Install-TxForwardAccount.ps1`（会无条件装成 LIVE）等 4 个工具，运维文档也指向那里。这 4 个工具已移入归档。主库的同名包装脚本改为默认使用 `accounts.json` 登记的 EX5，不再默认使用研究目录里的 1.4.1 版本。
+
+还没做的：
+
+- 5 个专属账户都是 SHADOW，切 LIVE 由人工执行。
+- S2 和 TX-Host 共用账户 500091。S2 切 LIVE 前要给 TX-Host 换一个独立账户，否则 `Deploy-TxHost -Live` 会拒绝。
+- `S2-XHS` 还兼作回测终端，跑回测会停掉 S2 的 EA。
+- 跟随 S1/S2 旧监控 id 的跟单任务要改为跟随 `lib-20262101` / `lib-20262102`。
+- RealMt5 exporter 和 service 的 EX5 仍在 TX-Host、S1-Trad、S2-XHS 的目录里。目前都没有运行，`tradingx_live_quotes.json` 只由 MarketFeed 写；一旦启用，会用另一种格式覆盖这个文件。
+- 主机内存余量小：6 个终端运行时，可用内存约 800 MB（总量 3.9 GB）。

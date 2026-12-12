@@ -134,7 +134,10 @@ function Write-TxJsonFile {
     if ($dir -and -not [System.IO.Directory]::Exists($dir)) { [System.IO.Directory]::CreateDirectory($dir) | Out-Null }
     $tmp = "$Path.tmp"
     [System.IO.File]::WriteAllText($tmp, ($Object | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
-    if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Replace($tmp, $Path, $null) } else { [System.IO.File]::Move($tmp, $Path) }
+    # no backup file: PowerShell turns $null into "" for a string argument, which File.Replace rejects ("path is not
+    # of a legal form") - NullString passes a real null
+    if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Replace($tmp, $Path, [System.Management.Automation.Language.NullString]::Value) }
+    else { [System.IO.File]::Move($tmp, $Path) }
 }
 
 # Application log, source TradingX (created on first use; needs SYSTEM or an administrator). Returns $false on failure.
