@@ -2,17 +2,27 @@
 
 ## 当前绑定
 
-[高确信] 2026-12-12 14:52:43 AEDT，London 实例的账户 `988812497` 开始以 **LIVE** 运行 `TX_TrendPullback_EA`。Manager API 已核对账户和 `GR\Test\STP_TEST` 组。券商端返回 REAL，USD 账户杠杆为 1:500。策略通过 MT5 正常提交 broker 订单，账户本金与盈亏取券商账本。资金在 LP 一侧的处理属于券商运营配置。
+[高确信] 2026-12-12，London 实例运行三个独立 **LIVE** 账户。Manager API 已核对账户和 `GR\Test\STP_TEST` 组。券商端返回 REAL，USD 账户杠杆为 1:500。策略通过 MT5 正常提交 broker 订单，账户本金与盈亏取券商账本。资金在 LP 一侧的处理属于券商运营配置。
+
+| 账户 | 交易品种 | EA | Magic | 原入金 deal | 启用验收 UTC |
+| --- | --- | --- | --- | --- | --- |
+| 988812497 | XAUUSD. H1 | `TX_TrendPullback_EA` | 20263230 | 6416746 | 03:52:43 |
+| 988812498 | US30. H1 | `TX_DivDowMorning_EA` | 20263418 | 6416750 | 05:24:50 |
+| 988812499 | NAS100. H1 | `TX_DivMondayNas_EA` | 20263423 | 6416751 | 05:25:36 |
 
 | 用途 | 配置 |
 | --- | --- |
-| 执行 | `GoldenRiverHolding-Trade`，账户 988812497，XAUUSD. H1，Magic 20263230。单笔风险 0.25%，日损 1.5%，累计回撤阈值 8%。两级 Algo 权限开启 |
+| 执行 | `GoldenRiverHolding-Trade`，每个账户配置本金 10,000 USD。单笔风险 0.25%，日损 1.5%，累计回撤阈值 8%。两级 Algo 权限开启。风险阈值按各户独立计算，不能保证跳空时的最大损失 |
 | 行情 | `C:\MT5-Quant\TX-Host` 使用已有 500091 连接，仅装载 MarketFeed，交易权限关闭。发布 42 个品种的合约信息及报价 |
 | 离线基准 | `TX_EmaCross_EA`，Magic 20263010，XAUUSD. H1。由 `mql5/deploy/benchmark.json` 描述，仅在原生 Strategy Tester 运行 |
 
-[高确信] 上线后两次心跳为 03:54:21 与 03:54:36 UTC。账户余额和净值均为 10,000 USD，唯一资金票据为 6416746，买卖成交、持仓与挂单均为零。两个 watchdog 的最新结果均为 0、状态 OK。这是启用时的快照。生产盈亏在真实成交后按券商记录更新。[上线验收](../review/evidence/2026-12-12-owner-cash-runtime.json)
+[高确信] [黄金首次验收](../review/evidence/2026-12-12-owner-cash-runtime.json)和[两个股指账户上线验收](../review/evidence/2026-12-12-diversified-runtime.json)记录各户初始余额、净值、成交和心跳。股指账户沿用原有入金，未新增资金或强制下单。休市时仅可验证进程、账户和授权，首笔真实成交后才能核对执行价差、滑点及费用。
 
 ## 构建与回测
+
+[高确信] 两个股指策略各追加 2024、2025、2026 年 1–11 月及 12 月 1–10 日四个窗口，共保留 127 份报告。两个 2026 年 1–11 月窗口的 History Quality 均为 97%。12 月短窗口的 100% real ticks 是该窗口内的 tick 覆盖口径，US30. 有 6 笔、NAS100. 无成交。见[股指报告及哈希](../review/evidence/2026-12-12-diversified-tester.csv)。
+
+安装程序核对 EX5 和 `tester_inputs_sha256`。后者按 Tester 输入包含 Magic、交易模式、资金及策略参数，不包含安装时注入的交易许可、账户与服务器锁。新图表与 Tester 均显式关闭 `InpShowHud`。黄金进程与图表沿用原设置，仅在下次重装时同步关闭 HUD，交易参数不变。
 
 [高确信] 生产 TxCore 为 1.5.0。复核的三份 TrendPullback 回测与服务器上装载的 EX5 字节一致。批准 SHA-256 为 `0E2010BDD40B3AB25ABE6F95BB55C419066414403D46E53300AFA0A2223F35DF`。不可变的批准构建位于 `C:\MT5-Quant\TradingX\approved\<SHA256>\TX_TrendPullback_EA.ex5`。回测与前向代码共用该批准构建，前向另行注入精确 login、server 与 LIVE 解锁输入。两套 EA 各复核 2025 全年、2026 年 1–11 月和 12 月 1–10 日，最后一窗的 MT5 报告均确认为 100% real ticks。网站已保留历史 113 份报告并追加 6 份。[回测、参数与原始 HTML 哈希](../review/evidence/2026-12-12-owner-cash-tester.csv)
 
@@ -36,9 +46,12 @@ $release = @{
     Reason = '<变更单>'
 }
 & $tool @release -WhatIf
+if ($LASTEXITCODE -ne 0) { throw 'Installer checks failed' }
 & $tool @release
 ```
 
 ## 退役审计
 
-[高确信] 变更前 5 个券商账户各有且仅有一笔 10,000 USD 入金，各户均无买卖成交、持仓或挂单。原 26 个 Shadow 实例均已退出，原 13 笔持仓属于模拟账本。旧账本、图表、配置、任务定义、对账基线和最终验收证据存放在 London 的 `C:\MT5-Quant\Archive\owner-phase1-cash-150`。账户 988812498、988812499、500090、500091 的四份旧策略任务已禁用。旧账户保留余额和历史记录。当前两份运行任务为 `TradingX-Forward-988812497` 和 `TradingX-EA-Host`。
+[高确信] 首轮退役的 26 个模拟实例及其 13 笔模拟持仓归档在 London 的 `C:\MT5-Quant\Archive\owner-phase1-cash-150`。988812498、988812499 的旧任务已由新策略的独立 watchdog 替换。500090 和 500091 的旧策略任务保持禁用。生产运行三个 `TradingX-Forward-<login>` 任务及行情任务 `TradingX-EA-Host`。
+
+已归档且只有一笔初始资金流水的闲置账户，先用 Manager 核对组别、权限和入金 deal，再以 SYSTEM 调用 `Initialize-TxRetiredAccount.ps1`。传入 `-Login`、`-InitialFundingDeal`、`-ExpectedHash`、`-ExpectedInputsHash`、`-RetirementDir`、`-ConfirmTestGroup` 和 `-ApprovedBy`。先用 `-WhatIf` 验证旧 marker、归档账本和新构建，再运行空白图表预检。预检显式设置 `Enabled=0` 和 `AllowLiveTrading=0`，验证终端已禁止交易、资金流水、全户零敞口与合约权限。通过后仍需执行正式安装。失败时保留 hold、审计记录和原始归档。已有 LIVE 绑定禁止走此路径。

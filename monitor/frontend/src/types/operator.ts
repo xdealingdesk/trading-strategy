@@ -1,5 +1,18 @@
 import type { MqTradeRoundTripDto, OpenPositionDto } from './quant';
 
+export interface Drawdown {
+  peakEquity: number;
+  currentPct: number | null;
+  maxPct: number | null;
+}
+
+export interface SampledDrawdown extends Drawdown {
+  sinceUtc: string;
+  asOfUtc: string;
+  samples: number;
+  longestGapSeconds: number;
+}
+
 export interface OperatorPerformance {
   currency: string;
   balance: number | null;
@@ -8,9 +21,11 @@ export interface OperatorPerformance {
   floatingPnl: number | null;
   totalPnl: number | null;
   returnPct: number | null;
+  drawdown?: SampledDrawdown | null;
 }
 
 export interface OperatorReviewEdit {
+  bindingId: string;
   note: string;
   nextReviewDate: string | null;
   version: number;
@@ -21,6 +36,7 @@ export interface OperatorReview extends OperatorReviewEdit {
 }
 
 export interface OperatorStrategy extends OperatorPerformance {
+  eaDrawdown?: Drawdown | null;
   review: OperatorReview;
   accountVerified: boolean;
   brokerVerified: boolean;
@@ -53,6 +69,8 @@ export interface OperatorStrategy extends OperatorPerformance {
   swap: number | null;
   fee: number | null;
   netFunding: number | null;
+  openingBalance: number | null;
+  netFundingAfterBinding: number | null;
   closedTrades: number | null;
   positions: OpenPositionDto[];
   recentTrades: MqTradeRoundTripDto[];
@@ -60,6 +78,7 @@ export interface OperatorStrategy extends OperatorPerformance {
 
 export interface OperatorPortfolio extends OperatorPerformance {
   asOfUtc: string;
+  brokerAsOfUtc: string | null;
   complete: boolean;
   accountsComplete: boolean;
   verifiedCount: number;

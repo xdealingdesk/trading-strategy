@@ -24,10 +24,20 @@ try {
     Publish-Row
     Publish-Row
     $row.InputsSha256 = 'c' * 64
+    $row.quality = '97%'
+    $row.htmlSha256 = 'd' * 64
     Publish-Row
     $results = (Get-Content -LiteralPath $output -Raw | ConvertFrom-Json).results
     if ($results.Count -ne 3) { throw 'Legacy and versioned backtests must survive without duplicating reruns' }
     if ($results[-1].strategyId -ne 'tx-trend-pullback') { throw 'EA identity lost' }
+    if ($results[-1].quality -ne '97%' -or $results[-1].htmlSha256 -ne $row.htmlSha256) { throw 'Native evidence lost.' }
+    foreach ($invalid in '101%', 'not reported', '') {
+        $row.quality = $invalid
+        $failed = $false
+        try { Publish-Row } catch { $failed = $true }
+        if (!$failed) { throw "Unsafe quality update: $invalid" }
+    }
+    $row.quality = '97%'
 
     . (Join-Path $tools 'TxTesterReport.ps1')
     $native = Join-Path $root 'terminal.htm'

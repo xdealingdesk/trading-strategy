@@ -9,7 +9,7 @@ export function ReviewEditor({ current, save, reload }: { current: OperatorRevie
   const [notice, setNotice] = useState('');
   const [conflict, setConflict] = useState(false);
   function edit() {
-    setDraft({ note: current.note, nextReviewDate: current.nextReviewDate, version: current.version });
+    setDraft({ bindingId: current.bindingId, note: current.note, nextReviewDate: current.nextReviewDate, version: current.version });
     setNotice('');
     setConflict(false);
   }

@@ -9,6 +9,7 @@
       "InpDailyLossPct": 1.5,
       "InpMaxDrawdownPct": 8,
       "InpFridayFlat": true,
+      "InpShowHud": false,
       "InpServerGmtWinter": 2
     }
   },
@@ -25,6 +26,42 @@
         "InpSlippagePoints": 10,
         "InpNoOvernight": false
       }
+    },
+    {
+      "ea": "TX_DivDowMorning_EA",
+      "id": "tx-dow-morning",
+      "symbol": "US30",
+      "tf": "H1",
+      "magic": 20263418,
+      "inputs": {
+        "InpMaxSpreadPoints": 85,
+        "InpSlippagePoints": 12,
+        "InpNoOvernight": true,
+        "InpFlatUtcHour": 14,
+        "InpFlatUtcMin": 25,
+        "InpFridayFlatUtcHour": 14,
+        "InpFridayFlatUtcMin": 25,
+        "InpEntryStopMinutes": 10
+      },
+      "login": 988812498
+    },
+    {
+      "ea": "TX_DivMondayNas_EA",
+      "id": "tx-monday-nas",
+      "symbol": "NAS100",
+      "tf": "H1",
+      "magic": 20263423,
+      "inputs": {
+        "InpMaxSpreadPoints": 45,
+        "InpSlippagePoints": 8,
+        "InpNoOvernight": true,
+        "InpFlatUtcHour": 20,
+        "InpFlatUtcMin": 0,
+        "InpFridayFlatUtcHour": 20,
+        "InpFridayFlatUtcMin": 0,
+        "InpEntryStopMinutes": 10
+      },
+      "login": 988812499
     }
   ]
 }

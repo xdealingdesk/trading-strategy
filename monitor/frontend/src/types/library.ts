@@ -41,6 +41,8 @@ export interface LibraryBacktestDto {
   deposit?: number | null;
   expertSha256?: string | null;
   inputsSha256?: string | null;
+  historyQualityPct?: number | null;
+  htmlSha256?: string | null;
   leverage?: number | null;
   profitFactor: number;
   maxDrawdownPct: number;
@@ -50,6 +52,10 @@ export interface LibraryBacktestDto {
 
 export interface LibraryArchiveDto {
   rejectedRows: number;
+  studies?: { magic: number; id: string; title: string; symbol: string; timeframe: string; expert: string; inputs: string;
+    deposit: number; leverage: number; benchmark: boolean }[] | null;
+  correlation?: { fromDate: string; throughDate: string; note: string;
+    pairs: { left: number; right: number; activeDays: number; mtmRho: number; overlapPctUnion: number }[] } | null;
   groups: { magic: number; ea: string; strategyId: string; symbol: string; timeframe: string; runs: LibraryBacktestDto[] }[];
   coverageGaps?: { magic: number; strategyId: string; ea: string; symbol: string; timeframe: string;
     status: 'MISSING_DATA'; reason: string; from: string; to: string }[];

@@ -38,14 +38,26 @@ function Metric({ name, value, detail, amount }: { name: string; value: string; 
   </div>;
 }
 
+function drawdownPct(value?: number | null) {
+  if (value == null || !Number.isFinite(value) || value < 0) return '—';
+  return value > 0 && value < 0.01 ? '<0.01%' : `${value.toFixed(2)}%`;
+}
+
 function Performance({ data, complete, accountsComplete }: { data: OperatorPerformance; complete: boolean; accountsComplete: boolean }) {
   const visible = (v: number | null) => complete ? v : null;
-  return <dl className="op-metrics">
+  const risk = complete ? data.drawdown : null;
+  const gap = risk && risk.longestGapSeconds > 90 ? ` · 最长采样间隔 ${Math.ceil(risk.longestGapSeconds / 60)} 分钟` : '';
+  return <div><dl className="op-metrics">
     <Metric name="账户净值" value={money(accountsComplete ? data.equity : null, data.currency)} detail={`余额 ${money(accountsComplete ? data.balance : null, data.currency)}`} />
     <Metric name="累计净损益" value={money(visible(data.totalPnl), data.currency, true)} amount={visible(data.totalPnl)} detail={`收益率 ${fmtPct(visible(data.returnPct))}`} />
     <Metric name="已实现损益" value={money(visible(data.realizedPnl), data.currency, true)} amount={visible(data.realizedPnl)} detail="含已入账的佣金、库存费及其他费用" />
     <Metric name="浮动损益" value={money(visible(data.floatingPnl), data.currency, true)} amount={visible(data.floatingPnl)} detail="含持仓未结库存费" />
-  </dl>;
+    <Metric name="当前回撤" value={drawdownPct(risk?.currentPct)} detail={risk ? `调整后峰值 ${money(risk.peakEquity, data.currency)}` : '暂无有效快照'} />
+    <Metric name="最大回撤" value={drawdownPct(risk?.maxPct)} detail={risk ? risk.samples > 1 ? `已采样 ${fmtNum(risk.samples)} 次` : '等待第二个快照' : '暂无有效快照'} />
+  </dl>
+    <p className="op-small mt-3">回撤按绑定本金加累计净损益计算，剔除后续出入金。{risk &&
+      `采样覆盖 ${utc(risk.sinceUtc)} 至 ${utc(risk.asOfUtc)} UTC${gap}。采样间的峰谷可能遗漏。`}</p>
+  </div>;
 }
 
 function Badge({ state }: { state: string }) {
@@ -77,7 +89,7 @@ function StrategyRecord({ s, onBack, onResearch, save, reload }: { s: OperatorSt
     </header>
     {s.state !== 'VERIFIED' && <p className="op-notice" role="status">{s.reason || '等待账户绑定与柜台数据完成核对。'}</p>}
     <Performance data={{ ...s, balance: s.accountBalance, equity: s.accountEquity }} complete={verified} accountsComplete={s.accountVerified} />
-    {s.review && <ReviewEditor key={s.magic} current={s.review} save={edit => save(s.magic, edit)} reload={reload} />}
+    {s.review && <ReviewEditor key={s.review.bindingId} current={s.review} save={edit => save(s.magic, edit)} reload={reload} />}
     <div className="op-detail-grid">
       <section className="op-panel"><h2>账户与运行</h2><dl>
         <KeyValue label="交易账户">{s.login}</KeyValue><KeyValue label="服务器 / 账户组">{s.server} · {s.group}</KeyValue>
@@ -89,13 +101,17 @@ function StrategyRecord({ s, onBack, onResearch, save, reload }: { s: OperatorSt
         <KeyValue label="行情">{yesNo(s.quotesFresh, '有效', '报价过期')}</KeyValue>
         <KeyValue label="日损锁">{yesNo(s.dayBlocked, '已锁定', '未触发')}</KeyValue>
         <KeyValue label="熔断">{yesNo(s.halted, '已触发', '未触发')}</KeyValue>
+        <KeyValue label="EA 自报峰值">{money(verified && s.online ? s.eaDrawdown?.peakEquity ?? null : null, s.currency)}</KeyValue>
+        <KeyValue label="EA 自报当前 / 最大回撤">{verified && s.online && s.eaDrawdown ?
+          `${drawdownPct(s.eaDrawdown.currentPct)} / ${drawdownPct(s.eaDrawdown.maxPct)}` : '—'}</KeyValue>
         <KeyValue label="回测"><button type="button" onClick={() => onResearch(s)} className="op-link">查看本策略报告 <ArrowRight size={14} /></button></KeyValue>
       </dl></section>
     </div>
     <section className="op-panel"><h2>成交与成本</h2><dl className="op-costs">
       <Metric name="已平仓笔数" value={fmtNum(verified ? s.closedTrades : null)} />
       <Metric name="佣金" value={financial(s.commission)} /><Metric name="累计库存费" value={financial(s.swap)} detail={`已结 ${financial(s.realizedSwap)} · 未结 ${financial(s.openSwap)}`} />
-      <Metric name="其他费用" value={financial(s.fee)} /><Metric name="期间净入金" value={financial(s.netFunding)} />
+      <Metric name="其他费用" value={financial(s.fee)} /><Metric name="绑定后净入金" value={financial(s.netFundingAfterBinding)}
+        detail={`绑定本金 ${money(verified ? s.openingBalance : null, s.currency)}`} />
     </dl><dl className="op-review-read">
       <KeyValue label="近 30 日已入账净损益">{financial(s.rolling30DayRealizedPnl)}</KeyValue>
       <KeyValue label="实际覆盖 UTC">{verified && s.rolling30DayFromUtc && s.rolling30DayToUtc
@@ -116,10 +132,28 @@ function StrategyRecord({ s, onBack, onResearch, save, reload }: { s: OperatorSt
   </div>;
 }
 
+const ranks = {
+  totalPnl: { title: '归属净损益', value: (s: OperatorStrategy) => s.totalPnl },
+  returnPct: { title: '收益率', value: (s: OperatorStrategy) => s.returnPct },
+  currentPct: { title: '当前回撤', value: (s: OperatorStrategy) => s.drawdown?.currentPct },
+  maxPct: { title: '最大回撤', value: (s: OperatorStrategy) => s.drawdown?.maxPct },
+};
+type Rank = keyof typeof ranks;
+
+export function rankStrategies(rows: OperatorStrategy[], by: Rank, descending: boolean) {
+  const get = (s: OperatorStrategy) => s.brokerVerified ? ranks[by].value(s) : null;
+  return [...rows].sort((a, b) => {
+    const x = get(a), y = get(b);
+    if (x == null || y == null) return Number(x == null) - Number(y == null);
+    return descending ? y - x : x - y;
+  });
+}
+
 export function PortfolioView({ data, selected, choose, research, save, reload }: {
   save: SaveReview; reload: () => void;
   data: OperatorPortfolio; selected: number | null; choose: (m: number | null) => void; research: (s: OperatorStrategy) => void;
 }) {
+  const [sort, setSort] = useState<{ by: Rank; desc: boolean }>({ by: 'totalPnl', desc: true });
   if (selected !== null) {
     const s = data.strategies.find(row => row.magic === selected);
     return s ? <StrategyRecord s={s} save={save} reload={reload} onBack={() => choose(null)} onResearch={research} />
@@ -133,18 +167,26 @@ export function PortfolioView({ data, selected, choose, research, save, reload }
     {!data.complete && <p className="op-notice" role="status">部分策略盈亏尚待核对，归属不完整的组合指标暂缺。</p>}
     <section className="op-panel"><h2>生产策略</h2>
       {data.strategies.length === 0 ? <p className="op-empty">当前没有生产绑定。</p> : <div className="op-scroll"><table className="op-table">
-        <thead><tr>{['策略 / 品种','绑定账户','归属净损益','浮动损益','平仓笔数','柜台对账','EA 执行',''].map(h => <th key={h}>{h}</th>)}</tr></thead>
-        <tbody>{data.strategies.map(s => {
+        <thead><tr><th>策略 / 品种</th><th>绑定账户</th>
+          {(Object.keys(ranks) as Rank[]).map(by => <th key={by} aria-sort={sort.by !== by ? 'none' : sort.desc ? 'descending' : 'ascending'}>
+            <button type="button" className="op-sort" onClick={() => setSort({ by, desc: by !== sort.by || !sort.desc })}>
+              {ranks[by].title} <span aria-hidden>{by !== sort.by ? '↕' : sort.desc ? '↓' : '↑'}</span></button></th>)}
+          {['浮动损益','平仓笔数','柜台对账','EA 执行',''].map(h => <th key={h}>{h}</th>)}</tr></thead>
+        <tbody>{rankStrategies(data.strategies, sort.by, sort.desc).map(s => {
           const ready = s.brokerVerified === true;
           return <tr key={s.magic}><td><button type="button" className="op-name" onClick={() => choose(s.magic)}>{strategyDisplayName(s.strategyId, s.name)}</button>
             <small>{s.symbol} · {s.timeframe}{s.review?.nextReviewDate && ` · 复核 ${s.review.nextReviewDate}`}</small></td><td>{s.login}</td><td className={pnlClass(ready ? s.totalPnl : null)}>{money(ready ? s.totalPnl : null, s.currency, true)}</td>
+            <td className={pnlClass(ready ? s.returnPct : null)}>{fmtPct(ready ? s.returnPct : null)}</td>
+            <td>{drawdownPct(ready ? s.drawdown?.currentPct : null)}</td>
+            <td>{drawdownPct(ready ? s.drawdown?.maxPct : null)}
+              {ready && s.drawdown && <small>自 {utc(s.drawdown.sinceUtc).slice(0, 10)}</small>}</td>
             <td>{money(ready ? s.floatingPnl : null, s.currency, true)}</td><td>{fmtNum(ready ? s.closedTrades : null)}</td><td><Badge state={ready ? 'VERIFIED' : s.state} /></td>
             <td>{execution[s.executionStatus ?? ''] ?? '未知'}<small>{yesNo(s.online, '心跳在线', '心跳离线')}</small></td>
             <td><button type="button" className="op-link" aria-label={`查看 ${s.name} 明细`} onClick={() => choose(s.magic)}>明细 <ChevronRight size={13} /></button></td></tr>;
         })}</tbody>
       </table></div>}
     </section>
-    <p className="op-small">盈亏按策略绑定核对 broker 成交与持仓。柜台数据更新时间见各策略明细。</p>
+    <p className="op-small">各策略独立核对柜台成交与持仓。组合回撤按同一批次的合计权益采样，成员变更后重新起算。出入金影响简单收益率时，该项留空。</p>
   </div>;
 }
 
@@ -170,7 +212,8 @@ export function PortfolioWorkspace({ userId, selected, choose, research }: { use
   const save: SaveReview = async (magic, edit) => {
     const saved = await protect(requestJson<OperatorReview>(`/api/operator/strategies/${magic}/review`, { method: 'PUT', json: edit, cache: 'no-store' }));
     await client.cancelQueries({ queryKey: key });
-    client.setQueryData<OperatorPortfolio>(key, old => old ? { ...old, strategies: old.strategies.map(s => s.magic === magic ? { ...s, review: saved } : s) } : old);
+    client.setQueryData<OperatorPortfolio>(key, old => old ? { ...old, strategies: old.strategies.map(s =>
+      s.magic === magic && s.review.bindingId === saved.bindingId ? { ...s, review: saved } : s) } : old);
     void client.invalidateQueries({ queryKey: key });
   };
   if (denied) return <section className="op-panel" role="alert"><h2>运营权限已失效</h2>
@@ -181,7 +224,7 @@ export function PortfolioWorkspace({ userId, selected, choose, research }: { use
   return <>
     {query.isError && <p className="op-notice" role="alert">刷新失败，以下是上次成功读取的快照。</p>}
     <PortfolioView data={query.data} selected={selected} choose={choose} research={research} save={save} reload={() => void query.refetch()} />
-    <div className="op-updated"><span>快照 UTC · {utc(query.data.asOfUtc)}</span>
+    <div className="op-updated"><span>组合柜台快照 UTC · {utc(query.data.brokerAsOfUtc)}　读取 UTC · {utc(query.data.asOfUtc)}</span>
       <button type="button" className="op-link" disabled={query.isFetching} onClick={() => void query.refetch()}><RefreshCw size={13} />{query.isFetching ? '刷新中' : '刷新'}</button></div>
   </>;
 }

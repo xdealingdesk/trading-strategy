@@ -5,13 +5,12 @@ import {
   backtestEngineLabel,
   backtestModelLabel,
   drawdownClass,
-  fmtDrawdownPct,
   fmtIsoDate,
   fmtProfitFactor,
 } from '../../lib/libraryMeta';
 import type { LibraryBacktestDto } from '../../types/library';
 
-const BACKTEST_NOTE = '数据来自 MT5 Strategy Tester。历史区间按报告日期展示，截止日零时结束。';
+const BACKTEST_NOTE = '数据来自 MT5 Strategy Tester。历史区间按报告日期展示，截止日零时结束。最大回撤取自 EA 运行记录，可能与 MT5 报告的相对净值回撤有差异。';
 
 function reportKey(b: LibraryBacktestDto): string {
   return [b.strategyId, b.fromUtc, b.toUtc, b.engine, b.model, b.deposit, b.leverage, b.expertSha256, b.inputsSha256].join('|');
@@ -45,8 +44,8 @@ export const BacktestSummary: React.FC<{ backtests: LibraryBacktestDto[] }> = ({
           <tr className="text-left text-[#5D6466]">
             <th className="py-0.5 pr-2 font-medium">区间</th>
             <th className="py-0.5 pr-2 text-right font-medium">净值收益率</th>
-            <th className="py-0.5 pr-2 text-right font-medium">盈亏比</th>
-            <th className="py-0.5 pr-2 text-right font-medium">最大回撤</th>
+            <th className="py-0.5 pr-2 text-right font-medium">盈利因子</th>
+            <th className="py-0.5 pr-2 text-right font-medium">EA 最大回撤</th>
             <th className="py-0.5 text-right font-medium">交易</th>
           </tr>
         </thead>
@@ -60,7 +59,7 @@ export const BacktestSummary: React.FC<{ backtests: LibraryBacktestDto[] }> = ({
               </td>
               <td className={`py-0.5 pr-2 text-right ${pnlClass(b.equityReturnPct)}`} title={b.equityReturnPct == null ? '缺少期末估值或起始资金；平仓盈亏见详情。' : undefined}>{fmtPct(b.equityReturnPct)}</td>
               <td className="py-0.5 pr-2 text-right">{reportProfitFactor(b)}</td>
-              <td className={`py-0.5 pr-2 text-right ${drawdownClass(b.maxDrawdownPct)}`}>{fmtDrawdownPct(b.maxDrawdownPct)}</td>
+              <td className={`py-0.5 pr-2 text-right ${drawdownClass(b.maxDrawdownPct)}`}>{fmtPct(Math.abs(b.maxDrawdownPct), false)}</td>
               <td className="py-0.5 text-right">{fmtNum(b.trades)}</td>
             </tr>
           ))}
@@ -97,8 +96,8 @@ export const BacktestTable: React.FC<{ backtests: LibraryBacktestDto[] }> = ({ b
               <th className="px-2 py-1.5 text-right font-medium">期末浮动</th>
               <th className="px-2 py-1.5 text-right font-medium">净值损益</th>
               <th className="px-2 py-1.5 text-right font-medium">净值收益率</th>
-              <th className="px-2 py-1.5 text-right font-medium">盈亏比</th>
-              <th className="px-2 py-1.5 text-right font-medium">最大回撤</th>
+              <th className="px-2 py-1.5 text-right font-medium">盈利因子</th>
+              <th className="px-2 py-1.5 text-right font-medium">EA 最大回撤</th>
               <th className="px-2 py-1.5 text-right font-medium">熔断</th>
             </tr>
           </thead>
@@ -111,6 +110,7 @@ export const BacktestTable: React.FC<{ backtests: LibraryBacktestDto[] }> = ({ b
                 </td>
                 <td className="px-2 py-1.5 font-sans">
                   {backtestEngineLabel(b.engine)} · {backtestModelLabel(b.model)}
+                  {b.historyQualityPct != null && <p className="mt-1 text-[11px]">历史质量 {b.historyQualityPct}%</p>}
                   <details className="mt-1 text-[10px] text-[#8E98A8]">
                     <summary className="cursor-pointer">运行记录</summary>
                     <dl className="mt-1 space-y-1 whitespace-normal">
@@ -118,17 +118,18 @@ export const BacktestTable: React.FC<{ backtests: LibraryBacktestDto[] }> = ({ b
                       <div><dt>初始资金 / 杠杆</dt><dd>{fmtUsd(b.deposit)} / {b.leverage ? `1:${b.leverage}` : '未记录'}</dd></div>
                       <div><dt>EX5 SHA-256</dt><dd className="max-w-52 break-all font-mono-num">{b.expertSha256 || '未记录'}</dd></div>
                       <div><dt>策略参数 SHA-256</dt><dd className="max-w-52 break-all font-mono-num">{b.inputsSha256 || '未记录'}</dd></div>
+                      <div><dt>HTML 报告 SHA-256</dt><dd className="max-w-52 break-all font-mono-num">{b.htmlSha256 || '未记录'}</dd></div>
                     </dl>
                   </details>
                 </td>
-                <td className="px-2 py-1.5 text-right">{fmtNum(b.trades)}</td>
+                <td className="px-2 py-1.5 text-right">{fmtNum(b.trades)}{b.trades === 0 && <small className="block">无平仓样本</small>}</td>
                 <td className="px-2 py-1.5 text-right">{b.trades > 0 ? fmtPct(b.winRatePct, false) : '—'}</td>
                 <td className={`px-2 py-1.5 text-right ${pnlClass(b.netPnl)}`}>{fmtUsd(b.netPnl, true)}</td>
                 <td className={`px-2 py-1.5 text-right ${pnlClass(b.endFloatingPnl)}`}>{fmtUsd(b.endFloatingPnl, true)}</td>
                 <td className={`px-2 py-1.5 text-right ${pnlClass(b.equityChangePnl)}`}>{fmtUsd(b.equityChangePnl, true)}</td>
                 <td className={`px-2 py-1.5 text-right ${pnlClass(b.equityReturnPct)}`}>{fmtPct(b.equityReturnPct)}</td>
                 <td className="px-2 py-1.5 text-right">{reportProfitFactor(b)}</td>
-                <td className={`px-2 py-1.5 text-right ${drawdownClass(b.maxDrawdownPct)}`}>{fmtDrawdownPct(b.maxDrawdownPct)}</td>
+                <td className={`px-2 py-1.5 text-right ${drawdownClass(b.maxDrawdownPct)}`}>{fmtPct(Math.abs(b.maxDrawdownPct), false)}</td>
                 <td className="px-2 py-1.5 text-right font-sans">
                   {b.halted ? <span className="font-bold text-[#F26682]">已触发</span> : <span className="text-[#5D6466]">否</span>}
                 </td>

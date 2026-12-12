@@ -5,6 +5,8 @@ function Assert-TxBrokerFlat {
         [Parameter(Mandatory)][string]$TerminalDir,
         [Parameter(Mandatory)][ValidateRange(1, 9223372036854775807)][long]$Login,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Server,
+        [long]$InitialFundingDeal = 0,
+        [string]$ExpectedSymbol = '',
         [string]$PythonExe = 'C:\MT5-Quant\Monitor\python312\python.exe',
         [ValidateRange(2, 180)][int]$TimeoutSeconds = 45
     )
@@ -18,7 +20,11 @@ function Assert-TxBrokerFlat {
     $before = @(& $getTerminal)
     if ($before.Count -ne 1) { throw 'The expected portable terminal must already be running exactly once.' }
 
-    $parameters = @{ path = $terminal; login = $Login; server = $Server; timeout_ms = $TimeoutSeconds * 1000 }
+    if (($InitialFundingDeal -gt 0) -ne [bool]$ExpectedSymbol -or $InitialFundingDeal -lt 0) {
+        throw 'InitialFundingDeal and ExpectedSymbol must be supplied together for a first activation.'
+    }
+    $parameters = @{ path = $terminal; login = $Login; server = $Server; timeout_ms = $TimeoutSeconds * 1000
+                     funding = $InitialFundingDeal; symbol = $ExpectedSymbol }
     $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($parameters | ConvertTo-Json -Compress)))
     $source = @"
 import base64, json, os
@@ -50,6 +56,23 @@ def check():
             return 'ACCOUNT_OR_TERMINAL_MISMATCH'
         if orders or positions:
             return 'BROKER_EXPOSURE'
+        if config['funding']:
+            # Only a disabled, chart-only preflight session on a funded, unused T-group login.
+            account, terminal = mt5.account_info(), mt5.terminal_info()
+            if (not account or not terminal or terminal.trade_allowed or not account.trade_allowed
+                    or not account.trade_expert or account.trade_mode != mt5.ACCOUNT_TRADE_MODE_REAL
+                    or account.currency != 'USD' or account.leverage != 500 or account.credit
+                    or account.margin or account.balance != 10000 or account.equity != 10000):
+                return 'INITIAL_ACCOUNT_MISMATCH'
+            deals = mt5.history_deals_get(0, 2147483647)
+            if (deals is None or len(deals) != 1 or deals[0].type != mt5.DEAL_TYPE_BALANCE
+                    or deals[0].ticket != config['funding'] or deals[0].profit != account.balance):
+                return 'FUNDING_MISMATCH'
+            symbol = mt5.symbol_info(config['symbol'])
+            if not symbol or symbol.trade_mode != mt5.SYMBOL_TRADE_MODE_FULL or symbol.trade_tick_size <= 0:
+                return 'SYMBOL_UNAVAILABLE'
+            if not identity_matches():
+                return 'ACCOUNT_OR_TERMINAL_MISMATCH'
         return 'FLAT'
     finally:
         mt5.shutdown()
@@ -72,7 +95,8 @@ print(check())
         $process.StandardInput.Close()
         if (-not $process.WaitForExit($TimeoutSeconds * 1000)) { throw 'Broker exposure probe timed out.' }
         $status = $output.Result.Trim()
-        if ($process.ExitCode -ne 0 -or $status -notin 'FLAT','BROKER_EXPOSURE','IPC_UNAVAILABLE','BROKER_QUERY_FAILED','ACCOUNT_OR_TERMINAL_MISMATCH') {
+        if ($process.ExitCode -ne 0 -or $status -notin 'FLAT','BROKER_EXPOSURE','IPC_UNAVAILABLE','BROKER_QUERY_FAILED','ACCOUNT_OR_TERMINAL_MISMATCH',
+            'INITIAL_ACCOUNT_MISMATCH','FUNDING_MISMATCH','SYMBOL_UNAVAILABLE') {
             throw 'No valid broker exposure result. Check the Python interpreter, MT5 package and terminal connection.'
         }
         if ($status -cne 'FLAT') { throw "Account mode change refused by broker exposure probe ($status)." }

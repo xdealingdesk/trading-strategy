@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text.Json;
 using QuantMonitor.Api.Models;
 using QuantMonitor.Api.Library;
 using QuantMonitor.Api.Analytics;
@@ -12,21 +14,45 @@ public sealed class OwnerDeskOptions
     public string Currency { get; set; } = "USD";
     public DateTimeOffset HistoryFromUtc { get; set; }
     public List<OwnerBinding> Strategies { get; set; } = [];
+    public List<PublishedStudyDto> Studies { get; set; } = [];
+    public StudyCorrelationDto? Correlation { get; set; }
 }
 
 public sealed record OwnerBinding(long Magic, string StrategyId, string Name, ulong Login, string Symbol,
     string Timeframe, ulong FundingDealTicket, DateTimeOffset EffectiveFromUtc)
 {
-    public string ReviewKey(string server) => $"{server}/{Login}/{Magic}/{StrategyId}/{EffectiveFromUtc.ToUnixTimeSeconds()}";
+    // Only the exact original deployment may keep using its v1 note key. A changed binding
+    // cannot inherit those notes, even if an operator accidentally leaves this setting in place.
+    public string? LegacyReviewFingerprint { get; init; }
+
+    public string Fingerprint(OwnerDeskOptions desk) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            desk.Server, desk.Group, desk.Currency, Login, Magic, StrategyId, Symbol, Timeframe,
+            FundingDealTicket, EffectiveFromUtc.UtcTicks
+        })));
+
+    public string ReviewKey(OwnerDeskOptions desk)
+    {
+        var id = Fingerprint(desk);
+        return id == LegacyReviewFingerprint
+            ? $"{desk.Server}/{Login}/{Magic}/{StrategyId}/{EffectiveFromUtc.ToUnixTimeSeconds()}" : id;
+    }
 }
 
 public sealed record ReviewNote(string Note, DateOnly? NextReviewDate, int Version, DateTimeOffset? UpdatedUtc)
 {
+    public string? BindingId { get; init; }
     public static readonly ReviewNote Empty = new("", null, 0, null);
 }
 
 internal sealed record BrokerBook(ulong Login, string Server, string Group, string Currency, DateTimeOffset AsOfUtc,
     bool Complete, double Balance, double Equity, IReadOnlyList<MqDealDto> Deals, IReadOnlyList<OpenPositionDto> Positions, bool AccountSnapshotComplete = true);
+
+internal sealed record EaDrawdown(double PeakEquity, double CurrentPct, double MaxPct);
+internal sealed record SampledDrawdown(double PeakEquity, double? CurrentPct, double? MaxPct, long Samples,
+    DateTimeOffset SinceUtc, DateTimeOffset AsOfUtc, double LongestGapSeconds);
+internal sealed record OwnerReading(IReadOnlyList<OwnerRow> Rows, SampledDrawdown? Drawdown);
 
 internal sealed record OwnerRow(long Magic, string StrategyId, string Name, string Symbol, string Timeframe, ulong Login,
     string Group, string Server, string Currency, string State, string Reason, bool Online, DateTimeOffset? HeartbeatUtc,
@@ -47,12 +73,15 @@ internal sealed record OwnerRow(long Magic, string StrategyId, string Name, stri
     public double? FloatingPnl { get; init; }
     public double? TotalPnl { get; init; }
     public double? ReturnPct { get; init; }
+    public SampledDrawdown? Drawdown { get; init; }
+    public EaDrawdown? EaDrawdown { get; init; }
     public double? Commission { get; init; }
     public double? Swap { get; init; }
     public double? RealizedSwap { get; init; }
     public double? OpenSwap { get; init; }
     public double? Fee { get; init; }
     public double? NetFunding { get; init; }
+    public double? NetFundingAfterBinding { get; init; }
     public double? OpeningBalance { get; init; }
     public int? ClosedTrades { get; init; }
     public IReadOnlyList<OpenPositionDto> Positions { get; init; } = [];
@@ -69,14 +98,15 @@ internal static class OwnerPortfolio
         var online = heartbeat is { } t && t >= now.AddSeconds(-120) && t <= now.AddSeconds(10);
         var row = new OwnerRow(b.Magic, b.StrategyId, b.Name, b.Symbol, b.Timeframe, b.Login, desk.Group, desk.Server,
             desk.Currency, "AWAITING_LIVE", "等待本账户的生产 EA 心跳", online, heartbeat, book?.AsOfUtc,
-            null, null, null, null, review);
+            null, null, null, null, review with { BindingId = b.Fingerprint(desk) });
         bool freshBook = book is not null && book.AccountSnapshotComplete && book.AsOfUtc >= now.AddSeconds(-90) && book.AsOfUtc <= now.AddSeconds(10);
         bool rightAccount = book is not null && book.Login == b.Login && book.Group == desk.Group &&
             book.Server == desk.Server && book.Currency == desk.Currency;
         if (freshBook && rightAccount && book!.Positions.All(p => p.Login == b.Login) &&
+            book.Positions.DistinctBy(p => p.PositionId).Count() == book.Positions.Count &&
             double.IsFinite(book.Balance) && double.IsFinite(book.Equity))
             row = row with { AccountVerified = true, AccountBalance = book.Balance, AccountEquity = book.Equity, AccountPositions = book.Positions };
-        if (ea is null) return row;
+        if (ea is null || heartbeat is null || heartbeat < b.EffectiveFromUtc) return row with { Online = false };
         if (ea.Magic != b.Magic || ea.Login != (long)b.Login || ea.Server != desk.Server || ea.StrategyId != b.StrategyId ||
             ea.Symbol != b.Symbol || ea.Timeframe != b.Timeframe)
             return row with { State = "IDENTITY_MISMATCH", Reason = "EA 心跳与登记的账户、服务器或策略配置不符", Online = false };
@@ -88,11 +118,14 @@ internal static class OwnerPortfolio
             DayBlocked = online ? ea.DayBlocked : null,
             QuotesFresh = online ? ea.QuotesFresh : null
         };
-        if (!freshBook || book is null || !book.Complete)
+        if (!freshBook || book is null || !book.Complete || book.AsOfUtc < b.EffectiveFromUtc)
             return row with { State = "BROKER_UNAVAILABLE", Reason = "等待完整、新鲜的柜台账户、成交和持仓快照" };
         if (!rightAccount)
             return row with { State = "IDENTITY_MISMATCH", Reason = "柜台账户组、币种或服务器与绑定不符" };
         OwnerRow Reject(string reason) => row with { State = "UNRECONCILED", Reason = reason };
+        if (!row.AccountVerified || book.Deals.Any(d => d.TimeUnix > book.AsOfUtc.ToUnixTimeSeconds()) ||
+            book.Deals.DistinctBy(d => d.Ticket).Count() != book.Deals.Count)
+            return Reject("柜台数据包含快照之后的成交或重复的成交、持仓记录");
         var genesis = book.Deals.FirstOrDefault(d => d.Ticket == b.FundingDealTicket);
         var since = b.EffectiveFromUtc.ToUnixTimeSeconds();
         if (genesis is not { Side: "BALANCE", NetProfit: > 0 } || genesis.TimeUnix >= since ||
@@ -134,6 +167,10 @@ internal static class OwnerPortfolio
             State = online ? "VERIFIED" : "STALE_HEARTBEAT",
             Reason = online ? "已核对 MT5 Manager 资金、成交与持仓" : "EA 心跳已过期，柜台账本已核对",
             BrokerVerified = true,
+            EaDrawdown = online && heartbeat >= b.EffectiveFromUtc && ea.PeakEquity is > 0 and double peak &&
+                double.IsFinite(peak) && ea.HasDrawdown && ea.HasMaxDrawdown && ea.DrawdownPct >= 0 &&
+                ea.MaxDrawdownPct >= ea.DrawdownPct && double.IsFinite(ea.MaxDrawdownPct)
+                ? new(peak, ea.DrawdownPct, ea.MaxDrawdownPct) : null,
             Balance = book.Balance,
             Rolling30DayFromUtc = rollingFrom,
             Rolling30DayToUtc = book.AsOfUtc,
@@ -145,6 +182,7 @@ internal static class OwnerPortfolio
             ReturnPct = period.Any(d => d.Side == "BALANCE" && d.NetProfit != 0) ? null : Percent(total, opening),
             OpeningBalance = Money(opening),
             NetFunding = Money(book.Deals.Where(d => d.Side == "BALANCE").Sum(d => d.NetProfit)),
+            NetFundingAfterBinding = Money(period.Where(d => d.Side == "BALANCE").Sum(d => d.NetProfit)),
             Commission = Money(executions.Sum(d => d.Commission)),
             Swap = Money(realizedSwap + openSwap),
             RealizedSwap = realizedSwap,
@@ -156,15 +194,19 @@ internal static class OwnerPortfolio
         };
     }
 
-    internal static object Aggregate(IReadOnlyList<OwnerRow> rows, string currency, DateTimeOffset now)
+    internal static object Aggregate(IReadOnlyList<OwnerRow> rows, string currency, DateTimeOffset now,
+        SampledDrawdown? drawdown = null)
     {
         int verified = rows.Count(r => r.BrokerVerified);
-        var complete = rows.Count > 0 && verified == rows.Count;
+        var synchronized = rows.Count > 0 && rows[0].BrokerAsOfUtc.HasValue && rows.All(r => r.BrokerAsOfUtc == rows[0].BrokerAsOfUtc)
+            && rows.DistinctBy(r => r.Login).Count() == rows.Count;
+        var complete = synchronized && verified == rows.Count;
         double? Sum(Func<OwnerRow, double?> value) => complete ? Money(rows.Sum(r => value(r)!.Value)) : null;
-        var accountsComplete = rows.Count > 0 && rows.All(r => r.AccountVerified);
+        var accountsComplete = synchronized && rows.All(r => r.AccountVerified);
         return new
         {
             asOfUtc = now,
+            brokerAsOfUtc = accountsComplete ? rows[0].BrokerAsOfUtc : null,
             currency,
             complete,
             accountsComplete,
@@ -175,6 +217,7 @@ internal static class OwnerPortfolio
             realizedPnl = Sum(r => r.RealizedPnl),
             floatingPnl = Sum(r => r.FloatingPnl),
             totalPnl = Sum(r => r.TotalPnl),
+            drawdown = complete ? drawdown : null,
             returnPct = complete && rows.All(r => r.ReturnPct.HasValue) ? Percent(rows.Sum(r => r.TotalPnl!.Value), rows.Sum(r => r.OpeningBalance!.Value)) : (double?)null,
             strategies = rows
         };

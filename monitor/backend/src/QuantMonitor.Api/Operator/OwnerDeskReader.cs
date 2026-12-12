@@ -2,21 +2,42 @@ using Microsoft.Extensions.Options;
 using QuantMonitor.Api.Configuration;
 using QuantMonitor.Api.DataSources;
 using QuantMonitor.Api.Library;
+using QuantMonitor.Api.Storage;
 
 namespace QuantMonitor.Api.Operator;
 
 internal sealed class OwnerDeskReader(IOptions<MonitorOptions> settings, StrategyLibraryReader telemetry,
-    LiveMt5ManagerDataSource manager)
+    LiveMt5ManagerDataSource manager, SnapshotRepository db, ILogger<OwnerDeskReader> logger)
 {
-    internal IReadOnlyList<OwnerRow> Read(DateTimeOffset now, IReadOnlyDictionary<string, ReviewNote>? reviews = null)
+    internal async Task<OwnerReading> ReadAsync(DateTimeOffset now, CancellationToken ct, IReadOnlyDictionary<string, ReviewNote>? reviews = null)
     {
         var desk = settings.Value.OwnerDesk;
         var books = manager.OwnerBooks;
         var views = telemetry.Instances;
-        return desk.Strategies.Select(binding =>
-            OwnerPortfolio.Evaluate(desk, binding, views.FirstOrDefault(v => v.Magic == binding.Magic)?.Snapshot,
-                books.GetValueOrDefault(binding.Login), now,
-                reviews?.GetValueOrDefault(binding.ReviewKey(desk.Server)) ?? ReviewNote.Empty)).ToArray();
+        var rows = desk.Strategies.Select(binding =>
+        {
+            var review = reviews?.GetValueOrDefault(binding.ReviewKey(desk)) ?? ReviewNote.Empty;
+            try
+            {
+                return OwnerPortfolio.Evaluate(desk, binding, views.FirstOrDefault(v => v.Magic == binding.Magic)?.Snapshot,
+                    books.GetValueOrDefault(binding.Login), now, review);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Could not reconcile strategy {Magic}.", binding.Magic);
+                return OwnerPortfolio.Evaluate(desk, binding, null, null, now, review)
+                    with { State = "UNRECONCILED", Reason = "单户柜台账本解析失败" };
+            }
+        }).ToArray();
+        try
+        {
+            return await db.ObserveOwnerAsync(desk, rows, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogError(ex, "Owner drawdown sample unavailable.");
+            return new(rows, null);
+        }
     }
 }
 
@@ -27,10 +48,20 @@ internal sealed class OwnerDeskHealthService(OwnerDeskReader reader, TimeProvide
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         var states = new Dictionary<long, string>();
+        bool? portfolioReady = null;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
         while (await timer.WaitForNextTickAsync(ct))
         {
-            foreach (var row in reader.Read(clock.GetUtcNow()))
+            var reading = await reader.ReadAsync(clock.GetUtcNow(), ct);
+            var ready = reading.Drawdown?.Samples >= 2;
+            if (portfolioReady != ready)
+            {
+                portfolioReady = ready;
+                log.LogInformation(new EventId(4141, "OwnerDrawdown"),
+                    "Portfolio drawdown ready {Ready}. Members {Count}, samples {Samples}, since {Since}.",
+                    ready, reading.Rows.Count, reading.Drawdown?.Samples, reading.Drawdown?.SinceUtc);
+            }
+            foreach (var row in reading.Rows)
             {
                 if (states.GetValueOrDefault(row.Magic) == row.State) continue;
                 states[row.Magic] = row.State;

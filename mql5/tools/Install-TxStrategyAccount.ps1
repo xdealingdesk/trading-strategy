@@ -31,6 +31,7 @@ if (-not $Manifest) { $Manifest = Join-Path (Split-Path -Parent $PSScriptRoot) '
 . (Join-Path $PSScriptRoot 'TxSafety.ps1')
 . (Join-Path $PSScriptRoot 'TxModeSwitch.ps1')
 . (Join-Path $PSScriptRoot 'Assert-TxBrokerFlat.ps1')
+. (Join-Path $PSScriptRoot 'TxApprovedBuild.ps1')
 $dryRun = [bool]$WhatIfPreference
 $ExpectedHash = $ExpectedHash.ToUpperInvariant()
 $problems = New-Object System.Collections.Generic.List[string]
@@ -102,6 +103,9 @@ if ($cfgFound) {
 $binFound = Test-Path -LiteralPath $Binary -PathType Leaf
 Assert-TxCheck $binFound "Approved EX5 not found: $Binary"
 if ($binFound) { Assert-TxCheck ((Get-TxSha256 -Path $Binary) -eq $ExpectedHash) "EX5 hash of $Binary differs from the approved build." }
+if ($b.TesterInputsHash) {
+    Assert-TxApprovedBuild -Binding $b -ExpectedHash $ExpectedHash -ExpectedInputsHash $b.TesterInputsHash
+}
 Assert-TxCheck (Test-Path -LiteralPath (Join-Path $terminal 'terminal64.exe')) "Dedicated portable terminal is missing: $terminal"
 $walk = $expertDir
 while ($walk -and $walk.Length -gt $terminal.Length) {
@@ -169,6 +173,7 @@ if ($dryRun) {
 $audit = [ordered]@{
     event = 'install'; phase = 'requested'; login = $Login; server = $b.Server; group = $b.Group; group_confirmed = $ConfirmTestGroup
     ea = $b.Ea; magic = $b.Magic; terminal = $terminal; mode = $mode; hash = $ExpectedHash; approved_by = $ApprovedBy; reason = $Reason
+    tester_inputs_sha256 = $b.TesterInputsHash
 }
 Write-TxAudit -Record $audit -Path $AuditLog
 $ps = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File')
@@ -266,6 +271,7 @@ try {
             schema = 1; role = 'dedicated'; login = $Login; server = $b.Server; group = $b.Group
             ea = $b.Ea; strategy_id = "$($snapshot.strategy_id)"; magic = $b.Magic; symbol = $symbol; timeframe = $b.Tf
             mode = $mode; verified = $true; verified_utc = $verifiedUtc; hash = $ExpectedHash; core_version = "$($snapshot.core_version)"
+            tester_inputs_sha256 = $b.TesterInputsHash
             expert = "Experts\$($b.ExpertFolder)\$($b.Ea).ex5"; profile = $b.Profile; task = $b.Task; manifest = $Manifest
             approved_by = $ApprovedBy; reason = $Reason; installed_by = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         })

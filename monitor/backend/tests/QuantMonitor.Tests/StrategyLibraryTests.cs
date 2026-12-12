@@ -384,6 +384,7 @@ public sealed class StrategyLibraryTests
         object Run(string id, string? hash, int? leverage) => new {
             magic = 20263010, ea = "TX_EmaCross_EA", symbol = "XAUUSD", timeframe = "H1", strategyId = id,
             expertSha256 = hash, inputsSha256 = hash, leverage, from = "2025-01-01", to = "2026-01-01",
+            quality = leverage == 100 ? "97%" : "101%", htmlSha256 = hash,
             engine = "TESTER", trades = 1, wins = 1, netPnl = 20, profitFactor = 0, maxDrawdownPct = 1,
         };
         var a = new string('a', 64);
@@ -393,6 +394,8 @@ public sealed class StrategyLibraryTests
         f.Reader.PollOnce();
         var rows = f.Reader.GetStrategy(20263010)!.Strategy.Backtests;
         Assert.Equal(new[]{a, b}, rows.Select(r => r.ExpertSha256));
+        Assert.Equal(new double?[] { 97, null }, rows.Select(r => r.HistoryQualityPct));
+        Assert.Equal(new[]{a, b}, rows.Select(r => r.HtmlSha256));
         var groups = f.Reader.GetArchive().Groups;
         Assert.Equal(3, groups.Count);
         Assert.Equal(4, groups.Sum(g => g.Runs.Count));

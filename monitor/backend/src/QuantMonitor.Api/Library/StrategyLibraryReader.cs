@@ -674,7 +674,8 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
         b.Deposit > 0 ? Math.Round(b.NetPnl / b.Deposit * 100.0, 2) : null, b.ProfitFactor, b.MaxDrawdownPct,
         b.Halted, b.EndFloatingPnl, b.EndFloatingPnl is double f ? Math.Round(b.NetPnl + f, 2) : null,
         b.Deposit > 0 && b.EndFloatingPnl is double end ? Math.Round((b.NetPnl + end) / b.Deposit * 100.0, 2) : null,
-        b.Deposit > 0 ? b.Deposit : null, b.ExpertSha256, b.InputsSha256, b.Leverage, b.StrategyId);
+        b.Deposit > 0 ? b.Deposit : null, b.ExpertSha256, b.InputsSha256, b.Leverage, b.StrategyId,
+        b.HistoryQualityPct, b.HtmlSha256);
 
     // These are the observable TxCore gates. Strategy-specific filters and broker acceptance are evaluated later.
     private static string EntryCheck(LibraryInstanceView v)

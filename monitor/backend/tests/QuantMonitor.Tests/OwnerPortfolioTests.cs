@@ -2,6 +2,7 @@ using Xunit;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using QuantMonitor.Api.Configuration;
@@ -14,6 +15,16 @@ namespace QuantMonitor.Tests;
 
 public class OwnerPortfolioTests
 {
+    private sealed class TempOperatorDb : IDisposable
+    {
+        public readonly string FileName = Path.Combine(Path.GetTempPath(), $"owner-api-{Guid.NewGuid():N}.db");
+        public void Dispose()
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            foreach (var ext in new[] { "", "-wal", "-shm" }) File.Delete(FileName + ext);
+        }
+    }
+
     static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-12T10:00:00Z");
     static readonly OwnerBinding Binding = new(123, "alpha", "Alpha", 88, "XAUUSD.", "H1", 1, Now.AddHours(-1));
     static readonly OwnerDeskOptions Desk = new() { Enabled = true, Server = "Broker", Group = "Test", Currency = "USD", HistoryFromUtc = Now.AddDays(-3), Strategies = [Binding] };
@@ -47,6 +58,7 @@ public class OwnerPortfolioTests
         var result = Build(Book(), Ea());
         Assert.Equal("VERIFIED", result.State); Assert.Equal(10000d, result.Equity); Assert.Equal(0d, result.TotalPnl);
         Assert.Equal("OUTSIDE_WINDOW", result.ExecutionStatus); Assert.Equal(0, result.ClosedTrades);
+        Assert.Equal(0, result.NetFundingAfterBinding);
     }
 
     [Fact]
@@ -64,6 +76,7 @@ public class OwnerPortfolioTests
         Assert.Equal(91d, result.Rolling30DayRealizedPnl); Assert.Equal(Binding.EffectiveFromUtc, result.Rolling30DayFromUtc);
         Assert.Equal(91d, result.TotalPnl); Assert.Equal(-5d, result.Commission); Assert.Equal(-3d, result.Swap);
         Assert.Equal(-1d, result.Fee); Assert.Equal(11000d, result.NetFunding); Assert.Null(result.ReturnPct); Assert.Single(result.RecentTrades);
+        Assert.Equal(1000, result.NetFundingAfterBinding);
     }
 
     [Fact]
@@ -133,6 +146,110 @@ public class OwnerPortfolioTests
         using var obj = JsonDocument.Parse(JsonSerializer.Serialize(OwnerPortfolio.Aggregate([a, b], "USD", Now)));
         Assert.Equal(JsonValueKind.Null, obj.RootElement.GetProperty("equity").ValueKind);
         Assert.Equal(1, obj.RootElement.GetProperty("verifiedCount").GetInt32());
+        using var unsynced = JsonDocument.Parse(JsonSerializer.Serialize(OwnerPortfolio.Aggregate(
+            [a, a with { Login = 99, BrokerAsOfUtc = Now.AddSeconds(-2) }], "USD", Now)));
+        Assert.False(unsynced.RootElement.GetProperty("complete").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, unsynced.RootElement.GetProperty("equity").ValueKind);
+        using var duplicate = JsonDocument.Parse(JsonSerializer.Serialize(OwnerPortfolio.Aggregate([a, a], "USD", Now)));
+        Assert.False(duplicate.RootElement.GetProperty("accountsComplete").GetBoolean());
+        using var fresh = JsonDocument.Parse(JsonSerializer.Serialize(OwnerPortfolio.Aggregate([a], "USD", Now.AddSeconds(20))));
+        Assert.Equal(Now, fresh.RootElement.GetProperty("brokerAsOfUtc").GetDateTimeOffset());
+    }
+
+    [Fact]
+    public void FutureDealsAndDuplicatePositionsAreNotAttributable()
+    {
+        var open = new OpenPositionDto(77, 88, 123, "XAUUSD.", "LONG", .5, 100, 100, 0, 0, 0, 0, Now.ToUnixTimeSeconds(), "");
+        var book = Book() with { Deals = [Deal(1, "BALANCE", "", 10000), Deal(2, "BUY", "IN", 0)], Positions = [open, open] };
+        Assert.Equal("UNRECONCILED", Build(book, Ea()).State);
+        Assert.False(Build(book, Ea()).AccountVerified);
+        Assert.Empty(Build(book, Ea()).AccountPositions);
+        var future = Deal(3, "SELL", "OUT", -1000) with { TimeUnix = Now.AddSeconds(60).ToUnixTimeSeconds() };
+        var stale = book with { Balance = 9000, Equity = 9000, Positions = [], Deals = [..book.Deals, future] };
+        Assert.Equal("UNRECONCILED", Build(stale, Ea()).State);
+    }
+
+    [Fact]
+    public void EaRiskIsSeparateFromBrokerAndNeedsFreshCompleteTelemetry()
+    {
+        var ea = Ea();
+        ea.PeakEquity = 12500;
+        Assert.Null(Build(Book(), ea).EaDrawdown);
+        ea.DrawdownPct = 20;
+        ea.MaxDrawdownPct = 23;
+        var verified = Build(Book(), ea);
+        Assert.Equal(new EaDrawdown(12500, 20, 23), verified.EaDrawdown);
+        Assert.Null(verified.Drawdown);
+        ea.UpdatedUtc = Now.AddMinutes(-3).ToString("O");
+        Assert.Null(Build(Book(), ea).EaDrawdown);
+        ea.UpdatedUtc = Now.ToString("O");
+        ea.Login++;
+        Assert.Null(Build(Book(), ea).EaDrawdown);
+    }
+
+    [Fact]
+    public async Task DrawdownsAreCashFlowNeutralSynchronousPersistentAndScopedToTheBinding()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"owner-risk-{Guid.NewGuid():N}.db");
+        var options = Options.Create(new MonitorOptions { SnapshotDbPath = path });
+        var other = Binding with { Magic = 234, Login = 89, StrategyId = "beta", Symbol = "EURUSD." };
+        var pair = new OwnerDeskOptions { Server = Desk.Server, Group = Desk.Group, Strategies = [Binding, other] };
+        SnapshotRepository Open() => new(options, NullLogger<SnapshotRepository>.Instance);
+        var repo = Open();
+        var a = Build(Book(), Ea());
+        var b = a with { Magic = 234, Login = 89, StrategyId = "beta", Symbol = "EURUSD." };
+        try
+        {
+            var first = await repo.ObserveOwnerAsync(pair, [a, b], default);
+            Assert.Equal(1, first.Drawdown!.Samples);
+            Assert.Null(first.Drawdown.MaxPct);
+            Assert.Null(first.Rows[0].Drawdown!.CurrentPct);
+            var repeat = await repo.ObserveOwnerAsync(pair, [b, a], default);
+            Assert.Equal(first.Drawdown, repeat.Drawdown);
+
+            // A withdraws 3k, loses 1k, B earns 1k. Portfolio DD must remain zero.
+            var loss = Build(Book() with { Balance = 6000, Equity = 6000,
+                Deals = [Deal(1, "BALANCE", "", 10000), Deal(2, "BUY", "IN", 0),
+                    Deal(3, "SELL", "OUT", -1000), Deal(4, "BALANCE", "", -3000)] }, Ea())
+                with { BrokerAsOfUtc = Now.AddSeconds(15) };
+            var gain = b with { BrokerAsOfUtc = loss.BrokerAsOfUtc, TotalPnl = 1000 };
+            var early = await repo.ObserveOwnerAsync(pair, [loss, b with { BrokerVerified = false }], default);
+            Assert.Null(early.Drawdown);
+            var conflict = await repo.ObserveOwnerAsync(pair, [loss with { TotalPnl = -5000 }, gain], default);
+            Assert.Null(conflict.Drawdown);
+            Assert.Null(conflict.Rows[0].Drawdown);
+            var offset = await repo.ObserveOwnerAsync(pair, [loss, gain], default);
+            Assert.Equal(0, offset.Drawdown!.MaxPct);
+            Assert.Equal(20000, offset.Drawdown.PeakEquity);
+            Assert.Equal(10, offset.Rows[0].Drawdown!.CurrentPct);
+            Assert.Null(offset.Rows[0].ReturnPct);
+
+            var partial = await repo.ObserveOwnerAsync(pair, [loss, b with { BrokerVerified = false }], default);
+            Assert.Null(partial.Drawdown);
+            Assert.Null(partial.Rows[1].Drawdown);
+            var stale = await repo.ObserveOwnerAsync(pair, [a, gain], default);
+            Assert.Null(stale.Drawdown);
+            Assert.Null(stale.Rows[0].Drawdown);
+            repo = Open();
+            var next = Now.AddSeconds(135);
+            var recovered = await repo.ObserveOwnerAsync(pair, [a with { BrokerAsOfUtc = next },
+                b with { BrokerAsOfUtc = next, TotalPnl = -500 }], default);
+            Assert.Equal(3, recovered.Drawdown!.Samples);
+            Assert.Equal(2.5, recovered.Drawdown.MaxPct);
+            Assert.Equal(120, recovered.Drawdown.LongestGapSeconds);
+            Assert.Equal(0, recovered.Rows[0].Drawdown!.CurrentPct);
+            Assert.Equal(10, recovered.Rows[0].Drawdown!.MaxPct);
+            Assert.Equal(Now, recovered.Rows[0].Drawdown!.SinceUtc);
+            var solo = await repo.ObserveOwnerAsync(Desk, [a with { BrokerAsOfUtc = next.AddMinutes(1) }], default);
+            Assert.Null(solo.Drawdown!.CurrentPct);
+            Assert.Equal(10, solo.Rows[0].Drawdown!.MaxPct);
+            var replacement = new OwnerDeskOptions { Server = Desk.Server, Group = Desk.Group,
+                Strategies = [Binding with { EffectiveFromUtc = Now }] };
+            var reset = await repo.ObserveOwnerAsync(replacement, [a with { BrokerAsOfUtc = next.AddMinutes(2) }], default);
+            Assert.Null(reset.Rows[0].Drawdown!.MaxPct);
+            Assert.Null(reset.Drawdown!.MaxPct);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); foreach (var ext in new[] { "", "-wal", "-shm" }) File.Delete(path + ext); }
     }
 
     [Fact]
@@ -164,11 +281,47 @@ public class OwnerPortfolioTests
     }
 
     [Fact]
+    public void DeploymentPreservesLegacyNotesAndPublishesAnExactStudyPerBinding()
+    {
+        var config = new ConfigurationBuilder().SetBasePath(AppContext.BaseDirectory)
+            .AddJsonFile("Fixtures/appsettings.Operator.json").Build();
+        var desk = config.GetRequiredSection("Monitor:OwnerDesk").Get<OwnerDeskOptions>()!;
+        var opts = new MonitorOptions { Mode = "Live", OwnerDesk = desk };
+        opts.Auth.RequireApiKey = true;
+        opts.Auth.ApiKey = TestApp.ApiKey;
+        Assert.Empty(MonitorStartupValidator.Validate(opts, new QuantMonitor.Api.Arena.ArenaOptions(), false));
+        Assert.NotEmpty(desk.Strategies);
+        Assert.Equal(desk.Strategies.Count, desk.Strategies.DistinctBy(b => b.Login).Count());
+        Assert.Equal(desk.Strategies.Count, desk.Strategies.DistinctBy(b => b.Magic).Count());
+        Assert.Equal(desk.Strategies.Count, desk.Strategies.DistinctBy(b => b.StrategyId).Count());
+        foreach (var binding in desk.Strategies)
+        {
+            var study = Assert.Single(desk.Studies, s => s.Magic == binding.Magic);
+            Assert.Equal(binding.Symbol.TrimEnd('.'), study.Symbol.TrimEnd('.'));
+            Assert.Equal(binding.Timeframe, study.Timeframe);
+            Assert.Equal(binding.StrategyId, study.Id);
+            Assert.False(study.Benchmark);
+            Assert.True(binding.EffectiveFromUtc > desk.HistoryFromUtc);
+            Assert.True(binding.FundingDealTicket > 0);
+        }
+        var original = Assert.Single(desk.Strategies, b => b.LegacyReviewFingerprint is not null);
+        Assert.Equal(original.LegacyReviewFingerprint, original.Fingerprint(desk));
+        Assert.StartsWith(desk.Server + "/", original.ReviewKey(desk));
+        var changed = original with { Symbol = "EURUSD.", FundingDealTicket = 99 };
+        Assert.NotEqual(original.ReviewKey(desk), changed.ReviewKey(desk));
+        desk.Strategies.Add(original with { Magic = 777, StrategyId = "other" });
+        Assert.Contains(MonitorStartupValidator.Validate(opts, new QuantMonitor.Api.Arena.ArenaOptions(), false),
+            error => error.Contains("unique funded strategy accounts"));
+    }
+
+    [Fact]
     public async Task OperatorEndpointsEnforceAdminAndArchiveRemainsPublic()
     {
+        using var db = new TempOperatorDb();
         var cfg = new Dictionary<string, string?>
         {
             ["Monitor:Mode"] = "Live",
+            ["Monitor:SnapshotDbPath"] = db.FileName,
             ["Monitor:OwnerDesk:Enabled"] = "true",
             ["Monitor:OwnerDesk:Server"] = "Broker",
             ["Monitor:OwnerDesk:Group"] = "Test",
@@ -181,6 +334,16 @@ public class OwnerPortfolioTests
             ["Monitor:OwnerDesk:Strategies:0:Timeframe"] = "H1",
             ["Monitor:OwnerDesk:Strategies:0:FundingDealTicket"] = "1",
             ["Monitor:OwnerDesk:Strategies:0:EffectiveFromUtc"] = "2026-12-12",
+            ["Monitor:OwnerDesk:Studies:0:Magic"] = "456",
+            ["Monitor:OwnerDesk:Studies:0:Id"] = "fx",
+            ["Monitor:OwnerDesk:Studies:0:Title"] = "FX study",
+            ["Monitor:OwnerDesk:Studies:0:Symbol"] = "EURUSD",
+            ["Monitor:OwnerDesk:Studies:0:Timeframe"] = "H4",
+            ["Monitor:OwnerDesk:Studies:0:Deposit"] = "10000",
+            ["Monitor:OwnerDesk:Studies:0:Leverage"] = "500",
+            ["Monitor:OwnerDesk:Studies:0:Benchmark"] = "false",
+            ["Monitor:OwnerDesk:Studies:0:Expert"] = new string('A', 64),
+            ["Monitor:OwnerDesk:Studies:0:Inputs"] = new string('B', 64),
             ["Monitor:Auth:RequireApiKey"] = "true",
             ["Monitor:Auth:ApiKey"] = TestApp.ApiKey,
             ["Monitor:Auth:AllowPublicArenaRead"] = "true"
@@ -188,11 +351,21 @@ public class OwnerPortfolioTests
         using var app = TestApp.Create(cfg, "Production");
         using var client = app.CreateClient();
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/operator/portfolio")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/library/backtests")).StatusCode);
+        var archive = await client.GetStringAsync("/api/library/backtests");
+        Assert.Contains("FX study", archive);
+        Assert.DoesNotContain("fundingDealTicket", archive);
+        Assert.DoesNotContain("login", archive);
+        Assert.DoesNotContain("alpha", archive);
         // Fallback authentication can challenge unknown routes; verify their absence with an authenticated caller.
         client.DefaultRequestHeaders.Authorization = new("Bearer", TestApp.ApiKey);
         var response = await client.GetAsync("/api/operator/portfolio");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode); Assert.True(response.Headers.CacheControl!.NoStore);
+        using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var bindingId = payload.RootElement.GetProperty("strategies")[0].GetProperty("review").GetProperty("bindingId").GetString();
+        Assert.NotNull(bindingId);
+        const string edit = "/api/operator/strategies/123/review";
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PutAsJsonAsync(edit, new { note = "old", version = 0, bindingId = "changed" })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.PutAsJsonAsync(edit, new { note = "current", version = 0, bindingId })).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/api/library/strategies")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/api/arena/markets")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsJsonAsync("/api/arena/callouts", new { })).StatusCode);

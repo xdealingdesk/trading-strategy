@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Publish Strategy Tester results as tx_backtests.json next to the live telemetry, so the product can show
-  every strategy's backtest beside its live (shadow) record.
+  every strategy's backtest beside its broker record. Preserve native report evidence when supplied.
 
 .DESCRIPTION
   Reads one or more CSV files written by Invoke-TxBacktest.ps1, one per test period, and writes
@@ -66,12 +66,17 @@ for ($n = 0; $n -lt $Csv.Count; $n++) {
         $rowDeposit = if ($r.Deposit) { ConvertTo-TxNumber $r.Deposit } else { $Deposit }
         if ($rowDeposit -le 0) { throw "Invalid tester deposit: $rowDeposit" }
         $floating = if (-not [string]::IsNullOrWhiteSpace($r.Floating)) { ConvertTo-TxNumber $r.Floating } else { $null }
+        if ($r.htmlSha256 -and $r.htmlSha256 -notmatch '^[A-Fa-f0-9]{64}$') { throw 'Invalid native report SHA-256.' }
+        if ($r.quality -and ($r.quality -notmatch '^(\d+(?:[.,]\d+)?)\s*%(?: real ticks)?$' -or
+            (ConvertTo-TxNumber $Matches[1].Replace(',','.')) -gt 100)) { throw 'Invalid native report history quality.' }
         $results.Add([ordered]@{
             magic          = [long]$inst.magic
             strategyId     = $inst.id
             ea             = $r.EA
             expertSha256   = $r.ExpertSha256
             inputsSha256   = $r.InputsSha256
+            quality        = $r.quality
+            htmlSha256     = $r.htmlSha256
             leverage       = if ($r.Leverage) { [int]$r.Leverage } else { $null }
             symbol         = $inst.symbol
             timeframe      = $r.TF
@@ -119,6 +124,8 @@ try {
         if ($rows.Contains($key) -and $null -ne $rows[$key].endFloatingPnl -and $null -eq $row.endFloatingPnl) {
             throw "Cannot replace a marked-to-market result with incomplete legacy data: $key"
         }
+        if ($rows.Contains($key) -and (($rows[$key].htmlSha256 -and !$row.htmlSha256) -or
+            ($rows[$key].quality -and !$row.quality))) { throw "Cannot discard native report evidence: $key" }
         $rows[$key] = $row
     }
     $doc.schema = 2

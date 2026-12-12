@@ -30,6 +30,22 @@ export const FAMILY_ZH: Readonly<Record<string, string>> = {
 export const RISK_ZH: Readonly<Record<string, string>> = { MEDIUM: '中风险', HIGH: '高风险', EXTREME: '极高风险' };
 
 export const STRATEGY_COPY: Readonly<Record<string, StrategyCopy>> = {
+  'tx-dow-morning': {
+    nameZh: '道指欧盘早段',
+    origin: 'Trading X，US30 日内时段研究。',
+    summary: '美国交易日的欧洲早段尝试做多 US30，美股现金市场开盘前退出。',
+    entry: '纽约时间 02:00 的 H1 新柱检查报价和交易日，只尝试一次做多。',
+    stop: '按入场附近的 2 倍 ATR(14) 设置保护止损，需满足点差和金额风险限制。',
+    exit: '触发保护止损或纽约时间 09:25 起发出平仓指令。',
+  },
+  'tx-monday-nas': {
+    nameZh: '纳指周初时段',
+    origin: 'Trading X，NAS100 周初时段研究。',
+    summary: '只在周初交易时段尝试做多 NAS100，周一美股尾盘前退出。',
+    entry: '周一符合交易日条件时，在策略设定的周初 H1 新柱检查行情与风险，只尝试一次做多。',
+    stop: '按入场附近的 2 倍 ATR(14) 设置保护止损，需满足点差和金额风险限制。',
+    exit: '触发保护止损或纽约时间周一 15:00 起发出平仓指令。',
+  },
   'tx-trend-pullback': {
     nameZh: '黄金趋势回踩',
     origin: 'Trading X 原创实现，顺势回踩交易。',

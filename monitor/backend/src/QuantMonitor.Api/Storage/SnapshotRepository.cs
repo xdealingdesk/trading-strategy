@@ -86,6 +86,13 @@ public sealed partial class SnapshotRepository
                     version INTEGER NOT NULL, updated_utc TEXT NOT NULL, PRIMARY KEY (owner, binding)
                 );
 
+                CREATE TABLE IF NOT EXISTS operator_drawdowns (
+                    scope TEXT PRIMARY KEY, composition TEXT NOT NULL,
+                    since_ticks INTEGER NOT NULL, last_ticks INTEGER NOT NULL,
+                    samples INTEGER NOT NULL, longest_gap INTEGER NOT NULL,
+                    peak_cents INTEGER NOT NULL, last_cents INTEGER NOT NULL, max_pct REAL NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS strategy_drawdown_marks (
                     strategy_id TEXT PRIMARY KEY,
                     max_drawdown_pct REAL NOT NULL,

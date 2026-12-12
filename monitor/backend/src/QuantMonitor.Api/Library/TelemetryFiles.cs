@@ -51,8 +51,11 @@ public sealed class TxStrategyFile
     public double ProfitFactor { get; set; }
     public double? GrossLoss { get; set; }
     public double? GrossProfit { get; set; }
-    public double DrawdownPct { get; set; }
-    public double MaxDrawdownPct { get; set; }
+    public double? PeakEquity { get; set; }
+    internal bool HasDrawdown { get; private set; }
+    internal bool HasMaxDrawdown { get; private set; }
+    public double DrawdownPct { get; set { field = value; HasDrawdown = true; } }
+    public double MaxDrawdownPct { get; set { field = value; HasMaxDrawdown = true; } }
     public TxLastSignal? LastSignal { get; set; }
 }
 
@@ -114,7 +117,8 @@ public sealed record TxBacktestResult(
     long Magic, string Label, string From, string To, string Engine,
     int Trades, int Wins, double NetPnl, double ProfitFactor, double MaxDrawdownPct, bool Halted,
     string Model, double Deposit, double? EndFloatingPnl, string Symbol, string Timeframe,
-    string? ExpertSha256, string? InputsSha256, int? Leverage, string Ea, string StrategyId);
+    string? ExpertSha256, string? InputsSha256, int? Leverage, string Ea, string StrategyId,
+    double? HistoryQualityPct = null, string? HtmlSha256 = null);
 
 public sealed record TxBacktestsFile(string Model, double Deposit, IReadOnlyList<TxBacktestResult> Results, int RejectedRows = 0);
 
@@ -195,7 +199,7 @@ public static class TelemetryParser
                 r.TryGetProperty("model", out _) ? Str(r, "model") : model,
                 OptionalNum(r, "deposit") ?? deposit, OptionalNum(r, "endFloatingPnl"), Str(r, "symbol"), Str(r, "timeframe"),
                 Hash(r, "expertSha256"), Hash(r, "inputsSha256"), int.TryParse(Str(r, "leverage"), out var lev) && lev > 0 ? lev : null,
-                Str(r, "ea"), Str(r, "strategyId")));
+                Str(r, "ea"), Str(r, "strategyId"), Quality(Str(r, "quality")), Hash(r, "htmlSha256")));
         }
 
         return new TxBacktestsFile(model, deposit, results, items.Count - results.Count);
@@ -204,6 +208,10 @@ public static class TelemetryParser
             e.TryGetProperty(name, out var v) ? v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : v.ToString() : "";
 
         static double Num(JsonElement e, string name) => OptionalNum(e, name) ?? 0;
+
+        static double? Quality(string text) =>
+            text.EndsWith('%') && double.TryParse(text[..^1], NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture, out var pct) && pct is >= 0 and <= 100 ? pct : null;
 
         static string? Hash(JsonElement e, string name)
         {

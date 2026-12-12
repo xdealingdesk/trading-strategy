@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "note": "FX H4 band return and carry dip. H1 by magic suffix 30-31 Tokyo JPY, 32-35 London fix fade, 36-39 overlap breakout, 40-45 midweek drift.",
+  "defaults": {
+    "inputs": {
+      "InpAllocatedCapital": 10000,
+      "InpSizingMode": 1,
+      "InpRiskPct": 0.25,
+      "InpDailyLossPct": 1.5,
+      "InpMaxDrawdownPct": 8,
+      "InpFridayFlat": true,
+      "InpServerGmtWinter": 2
+    }
+  },
+  "instances": [
+    {"ea": "TX_FxBandReturn_EA", "id": "tx-fx-band-return", "symbol": "USDJPY", "tf": "H4", "magic": 20263510, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxBandReturn_EA", "id": "tx-fx-band-return", "symbol": "EURJPY", "tf": "H4", "magic": 20263511, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxBandReturn_EA", "id": "tx-fx-band-return", "symbol": "EURUSD", "tf": "H4", "magic": 20263512, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxBandReturn_EA", "id": "tx-fx-band-return", "symbol": "GBPUSD", "tf": "H4", "magic": 20263513, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxBandReturn_EA", "id": "tx-fx-band-return", "symbol": "USDCAD", "tf": "H4", "magic": 20263514, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxBandReturn_EA", "id": "tx-fx-band-return", "symbol": "AUDCAD", "tf": "H4", "magic": 20263515, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxBandReturn_EA", "id": "tx-fx-band-return", "symbol": "EURGBP", "tf": "H4", "magic": 20263516, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxCarryDip_EA", "id": "tx-fx-carry-dip", "symbol": "USDJPY", "tf": "H4", "magic": 20263520, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxCarryDip_EA", "id": "tx-fx-carry-dip", "symbol": "EURJPY", "tf": "H4", "magic": 20263521, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxCarryDip_EA", "id": "tx-fx-carry-dip", "symbol": "EURUSD", "tf": "H4", "magic": 20263522, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxCarryDip_EA", "id": "tx-fx-carry-dip", "symbol": "USDCAD", "tf": "H4", "magic": 20263523, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxCarryDip_EA", "id": "tx-fx-carry-dip", "symbol": "AUDCAD", "tf": "H4", "magic": 20263524, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxCarryDip_EA", "id": "tx-fx-carry-dip", "symbol": "EURGBP", "tf": "H4", "magic": 20263525, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": false}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "USDJPY", "tf": "H1", "magic": 20263530, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "EURJPY", "tf": "H1", "magic": 20263531, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "EURUSD", "tf": "H1", "magic": 20263532, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "GBPUSD", "tf": "H1", "magic": 20263533, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "USDJPY", "tf": "H1", "magic": 20263534, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "USDCAD", "tf": "H1", "magic": 20263535, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "EURUSD", "tf": "H1", "magic": 20263536, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "GBPUSD", "tf": "H1", "magic": 20263537, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "USDJPY", "tf": "H1", "magic": 20263538, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxSession_EA", "id": "tx-fx-session", "symbol": "USDCAD", "tf": "H1", "magic": 20263539, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxMidweek_EA", "id": "tx-fx-midweek", "symbol": "USDJPY", "tf": "H1", "magic": 20263540, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxMidweek_EA", "id": "tx-fx-midweek", "symbol": "EURJPY", "tf": "H1", "magic": 20263541, "inputs": {"InpMaxSpreadPoints": 35, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxMidweek_EA", "id": "tx-fx-midweek", "symbol": "EURUSD", "tf": "H1", "magic": 20263542, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxMidweek_EA", "id": "tx-fx-midweek", "symbol": "USDCAD", "tf": "H1", "magic": 20263543, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxMidweek_EA", "id": "tx-fx-midweek", "symbol": "AUDCAD", "tf": "H1", "magic": 20263544, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}},
+    {"ea": "TX_FxMidweek_EA", "id": "tx-fx-midweek", "symbol": "EURGBP", "tf": "H1", "magic": 20263545, "inputs": {"InpMaxSpreadPoints": 26, "InpSlippagePoints": 4, "InpNoOvernight": true}}
+  ]
+}

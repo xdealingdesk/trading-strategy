@@ -1,0 +1,108 @@
+#property copyright "Trading X"
+#property version "1.00"
+#property description "US30 H1 Dow Morning Drift"
+
+#define TX_STRATEGY_ID "tx-dow-morning"
+#define TX_STRATEGY_NAME "Dow Morning Drift"
+#define TX_FAMILY "SEASONAL"
+#define TX_RISK_CLASS "MEDIUM"
+#define TX_DEFAULT_MAGIC 20263418
+#define TX_DEFAULT_DAILY_LOSS 1.5
+#define TX_DEFAULT_MAX_DD 8.0
+#define TX_DEFAULT_FRIDAY_FLAT true
+#define TX_DEFAULT_NO_OVERNIGHT true
+#define TX_DEFAULT_FLAT_HOUR 14
+#define TX_DEFAULT_FLAT_MIN 25
+#define TX_DEFAULT_FRIDAY_FLAT_HOUR 14
+#define TX_DEFAULT_FRIDAY_FLAT_MIN 25
+#define TX_DEFAULT_ENTRY_STOP_MINUTES 10
+input string InpExtraClosedNyDates = "2012.10.29,2012.10.30,2018.12.05,2025.01.09"; // Additional cash market closures, NY dates
+#include <TradingX\TxSingleEntry.mqh>
+
+int OnInit()
+{
+   if(!PilotChartOk("US30", PERIOD_H1)) return INIT_PARAMETERS_INCORRECT;
+   if(!InpNoOvernight || !InpFridayFlat || InpFlatUtcHour != 14 || InpFlatUtcMin != 25 ||
+      InpFridayFlatUtcHour != 14 || InpFridayFlatUtcMin != 25) return INIT_PARAMETERS_INCORRECT;
+   return PilotStart();
+}
+
+void OnDeinit(const int reason)
+{
+   TxDeinit(reason);
+}
+
+int EasterSundayDayOfMonth(const int year, int &month)
+{
+   // Gregorian computus. Good Friday can fall in the preceding month.
+   int a = year % 19, b = year / 100, c = year % 100;
+   int h = (19 * a + b - b / 4 - (b - (b + 8) / 25 + 1) / 3 + 15) % 30;
+   int l = (32 + 2 * (b % 4) + 2 * (c / 4) - h - c % 4) % 7;
+   int n = h + l - 7 * ((a + 11 * h + 22 * l) / 451) + 114;
+   month = n / 31;
+   return n % 31 + 1;
+}
+
+bool ObservedFixedHoliday(const MqlDateTime &d, const int month, const int day)
+{
+   return d.mon == month && (d.day == day || (d.day_of_week == 5 && d.day == day - 1)
+                             || (d.day_of_week == 1 && d.day == day + 1));
+}
+
+bool NyCashDay(const datetime day)
+{
+   MqlDateTime d; TimeToStruct(day, d);
+   if(d.year < 2007 || d.day_of_week == 0 || d.day_of_week == 6) return false;
+   if(StringFind("," + InpExtraClosedNyDates + ",", "," + TimeToString(day, TIME_DATE) + ",") >= 0) return false;
+   if(d.mon == 1 && (d.day == 1 || (d.day_of_week == 1 && d.day == 2))) return false;
+   int week = (d.day - 1) / 7 + 1;
+   if(d.day_of_week == 1 && ((week == 3 && (d.mon == 1 || d.mon == 2)) ||
+      (d.mon == 5 && d.day >= 25) || (d.mon == 9 && week == 1))) return false;
+   if(d.mon == 11 && d.day_of_week == 4 && week == 4) return false;
+   if((d.year >= 2022 && ObservedFixedHoliday(d, 6, 19)) ||
+      ObservedFixedHoliday(d, 7, 4) || ObservedFixedHoliday(d, 12, 25)) return false;
+   if(d.day_of_week == 5 && (d.mon == 3 || d.mon == 4))
+   {
+      int month = 0;
+      int date = EasterSundayDayOfMonth(d.year, month);
+      MqlDateTime sunday = d;
+      sunday.mon = month; sunday.day = date;
+      if(day + 2 * 86400 == StructToTime(sunday)) return false;
+   }
+   // Conservative exclusions around US shortened sessions.
+   if(d.mon == 7 && d.day <= 4 && d.day >= 2) return false;
+   if(d.mon == 11 && d.day_of_week == 5 && d.day >= 23 && d.day <= 29) return false;
+   if(d.mon == 12 && d.day >= 23 && d.day <= 26) return false;
+   return true;
+}
+
+void Evaluate()
+{
+   if(!TxBarsReady(320)) return;
+   datetime bar = iTime(_Symbol, _Period, 0);
+   MqlRates b[];
+   if(CopyRates(_Symbol, _Period, 1, 1, b) != 1) { TxNoteMiss(); return; }
+   MqlRates signal = b[0];
+   int mins = TxSessionMinutesOf(bar);
+   if(TxCount()) { TxSignalHolding("protective SL and session exit"); return; }
+   TxSignal(TX_STAGE_IDLE, 0, 0, 0, "waiting for the session setup");
+   if(mins != 420 || !PilotFresh(bar, signal.time) || !NyCashDay(PilotMidnight(bar))) return;
+   double atr = TxAtrRma(14, 1);
+   if(!TxValid(atr) || atr <= 0) return;
+   TxSignal(TX_STAGE_ARMED, 90, 1, signal.close, "European morning drift");
+   PilotEnter(1, TxAsk() - 2 * atr, 0, atr, 2.5, 0, PilotMidnight(bar), "morning drift");
+}
+
+void OnTick()
+{
+   if(!PilotReady() || !TxOnTickBegin()) return;
+   // Recover on the first quote after an outage which covered the entire scheduled exit.
+   if(TxCount() > 0 && g_txBook[0].time < PilotMidnight(TimeCurrent()))
+   {
+      TxForceFlat("missed prior session exit");
+      return;
+   }
+   if(!TxIsNewBar()) return;
+   Evaluate();
+   TxOnBarEnd();
+}

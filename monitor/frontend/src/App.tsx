@@ -60,7 +60,7 @@ function OperatorShell() {
             {route.magic === null && <ResearchCompare open={research} />}</div>
         : <div className="op-stack">
             <section className="op-gateway"><div className="op-gateway-copy">
-              <h1>自营策略管理台</h1><p className="op-desc">逐户核对策略净损益、成交费用与持仓，跟踪风控和复核记录。</p>
+              <h1>自营策略管理台</h1><p className="op-desc">逐户核对净损益、交易成本与持仓，跟踪各策略和组合的收益及回撤。</p>
               <button type="button" onClick={() => navigate('research')} className="op-research-link">浏览历史回测 <ArrowUpRight size={16} /></button>
             </div><div className="op-signin">
               {auth.user && auth.roleUnavailable ? <><h2>权限核对暂不可用</h2><button className="op-link mt-3" onClick={auth.refreshRole}>重新核对</button></>

@@ -173,7 +173,8 @@ if (app.Services.GetRequiredService<IOptions<MonitorOptions>>().Value.OwnerDesk.
 {
     app.MapOwnerDeskEndpoints();
     // Research reports predate production account bindings and carry no account-holder information.
-    app.MapGet("/api/library/backtests", (StrategyLibraryReader reader) => Results.Ok(reader.GetArchive()))
+    app.MapGet("/api/library/backtests", (StrategyLibraryReader reader, IOptions<MonitorOptions> options) =>
+        Results.Ok(reader.GetArchive() with { Studies = options.Value.OwnerDesk.Studies, Correlation = options.Value.OwnerDesk.Correlation }))
         .RequireAuthorization(TxAuth.PublicArenaReadPolicy);
 }
 else

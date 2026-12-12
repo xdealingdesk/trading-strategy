@@ -90,10 +90,28 @@ public static class MonitorStartupValidator
                 errors.Add("OwnerDesk requires authenticated Live Manager data, an exact server and group, USD and a history origin.");
             if (desk.Strategies.Count == 0 || desk.Strategies.Select(b=>b.Login).Distinct().Count() != desk.Strategies.Count ||
                 desk.Strategies.Select(b=>b.Magic).Distinct().Count() != desk.Strategies.Count ||
+                desk.Strategies.Select(b=>b.StrategyId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != desk.Strategies.Count ||
                 desk.Strategies.Any(b=> b.Login == 0 || b.Magic <= 0 || b.FundingDealTicket == 0 ||
                     string.IsNullOrWhiteSpace(b.Symbol) || string.IsNullOrWhiteSpace(b.Timeframe) || string.IsNullOrWhiteSpace(b.Name) ||
                     string.IsNullOrWhiteSpace(b.StrategyId) || b.EffectiveFromUtc <= desk.HistoryFromUtc))
                 errors.Add("OwnerDesk requires unique funded strategy accounts, distinct magics and complete binding identities.");
+            static bool Hash(string? value) => value?.Length == 64 && value.All(char.IsAsciiHexDigit);
+            if (desk.Studies.Any(s => s.Magic <= 0 || s.Deposit <= 0 || s.Leverage <= 0 ||
+                    string.IsNullOrWhiteSpace(s.Id) || string.IsNullOrWhiteSpace(s.Title) || string.IsNullOrWhiteSpace(s.Symbol) ||
+                    string.IsNullOrWhiteSpace(s.Timeframe) || !Hash(s.Expert) || !Hash(s.Inputs)) ||
+                desk.Studies.Select(s => s.Magic).Distinct().Count() != desk.Studies.Count)
+                errors.Add("Published studies require distinct magics, identities, capital and both SHA-256 fingerprints.");
+            if (desk.Correlation is { } sample)
+            {
+                var ids = desk.Studies.Select(s => s.Magic).ToHashSet();
+                if (!DateOnly.TryParseExact(sample.FromDate, "yyyy-MM-dd", out var start) ||
+                    !DateOnly.TryParseExact(sample.ThroughDate, "yyyy-MM-dd", out var end) || end <= start ||
+                    sample.Pairs.Count == 0 || sample.Pairs.DistinctBy(p => (p.Left, p.Right)).Count() != sample.Pairs.Count ||
+                    sample.Pairs.Any(p => !ids.Contains(p.Left) || !ids.Contains(p.Right) || p.Left >= p.Right ||
+                        p.ActiveDays < 2 || p.ActiveDays > end.DayNumber - start.DayNumber + 1 ||
+                        !(p.MtmRho is >= -1 and <= 1) || !(p.OverlapPctUnion is >= 0 and <= 100)))
+                    errors.Add("Research correlations require a dated sample and unique, ordered pairs of registered studies.");
+            }
         }
 
         return errors;

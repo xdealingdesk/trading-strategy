@@ -25,10 +25,12 @@ param(
     [int]$MaxBars = 20000,
     [int]$VerifySeconds = 120,
     [switch]$AllowAlgoTrading,
+    [switch]$DisableExperts,   # chart-only broker preflight, no algorithm permitted
     [switch]$Restart
 )
 
 $ErrorActionPreference = 'Stop'
+if ($DisableExperts -and $AllowAlgoTrading) { throw 'A disabled preflight cannot enable algorithmic trading.' }
 . (Join-Path $PSScriptRoot 'TxDesktop.ps1')
 . (Join-Path $PSScriptRoot 'TxSafety.ps1')
 
@@ -50,10 +52,11 @@ $charts = @(Get-ChildItem $profileDir -Filter 'chart*.chr' -ErrorAction Silently
 if ($charts.Count -eq 0) { throw "Profile '$ProfileName' has no charts. Run New-TxChartProfile.ps1 first." }
 $expected = 0
 foreach ($c in $charts) { if ([System.IO.File]::ReadAllText($c.FullName, [System.Text.Encoding]::Unicode) -match '<expert>') { $expected++ } }
+if ($DisableExperts -and $expected) { throw 'The broker preflight profile must contain no EA.' }
 
 $lines = @('[Common]') + (Get-TxCommonSection -ConfigPath $BaseConfig) + @(
     '[Charts]', "ProfileLast=$ProfileName", "MaxBars=$MaxBars",
-    '[Experts]', 'Enabled=1', ("AllowLiveTrading={0}" -f $(if ($AllowAlgoTrading) { 1 } else { 0 })), 'AllowDllImport=0', 'Account=0', 'Profile=0')
+    '[Experts]', ("Enabled={0}" -f [int](!$DisableExperts)), ("AllowLiveTrading={0}" -f $(if ($AllowAlgoTrading) { 1 } else { 0 })), 'AllowDllImport=0', 'Account=0', 'Profile=0')
 $ini = Join-Path $TerminalDir 'config\tx_host_launch.ini'
 # it holds a copy of the password: SYSTEM, Administrators and the caller (the terminal's own account) only
 Write-TxRestrictedText -Path $ini -Lines ([string[]]$lines) -Encoding ([System.Text.Encoding]::Unicode) -IncludeCurrentUser
@@ -89,4 +92,5 @@ if (-not (Get-TxTerminalProcess -TerminalDir $TerminalDir)) { Write-Output 'no t
 Write-Output ("experts loaded: {0}/{1}" -f $loaded.Count, $expected)
 foreach ($l in $failed) { Write-Output ("  problem: " + ($l -replace '^\S+\s+\d+\s+', '')) }
 if ($loaded.Count -lt $expected) { exit 2 }
+if ($DisableExperts -and $loaded.Count) { throw 'Unexpected EA in broker preflight.' }
 exit 0

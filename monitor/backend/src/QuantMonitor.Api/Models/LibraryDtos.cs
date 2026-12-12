@@ -8,8 +8,20 @@ public sealed record LibraryStatusDto(bool Configured, int Strategies, int Onlin
 public sealed record LibraryBacktestGroupDto(long Magic, string Ea, string StrategyId, string Symbol, string Timeframe, IReadOnlyList<LibraryBacktestDto> Runs);
 public sealed record LibraryCoverageGapDto(long Magic, string StrategyId, string Ea, string Symbol, string Timeframe,
     string Status, string Reason, string From, string To);
+// Deliberately independent from account bindings. This allowlist is served on the public archive.
+public sealed record PublishedStudyDto(long Magic, string Id, string Title, string Symbol, string Timeframe,
+    string Expert, string Inputs, int Deposit, int Leverage, bool Benchmark);
+public sealed record StudyPairDto(long Left, long Right, int ActiveDays, double MtmRho, double OverlapPctUnion);
+public sealed class StudyCorrelationDto
+{
+    public string FromDate { get; set; } = "";
+    public string ThroughDate { get; set; } = "";
+    public string Note { get; set; } = "";
+    public List<StudyPairDto> Pairs { get; set; } = [];
+}
 public sealed record LibraryArchiveDto(int RejectedRows, IReadOnlyList<LibraryBacktestGroupDto> Groups,
-    IReadOnlyList<LibraryCoverageGapDto> CoverageGaps);
+    IReadOnlyList<LibraryCoverageGapDto> CoverageGaps, IReadOnlyList<PublishedStudyDto>? Studies = null,
+    StudyCorrelationDto? Correlation = null);
 
 public sealed record LibraryBacktestDto(
     string Label,
@@ -31,7 +43,9 @@ public sealed record LibraryBacktestDto(
     string? ExpertSha256 = null,
     string? InputsSha256 = null,
     int? Leverage = null,
-    string StrategyId = "");
+    string StrategyId = "",
+    double? HistoryQualityPct = null,
+    string? HtmlSha256 = null);
 
 public sealed record LibraryPositionSummaryDto(string Side, int Layers, double Lots, double? AvgPrice, double FloatingPnl);
 

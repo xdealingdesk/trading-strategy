@@ -26,6 +26,7 @@
   <ItemGroup>
     <!-- Telemetry fixtures (strategy library). Real files from the server can be dropped into Fixtures\library. -->
     <None Include="Fixtures\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\deploy\appsettings.Operator.json" Link="Fixtures\appsettings.Operator.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
