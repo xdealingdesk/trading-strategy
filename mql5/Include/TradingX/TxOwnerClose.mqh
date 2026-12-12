@@ -4,15 +4,33 @@
 // Opt-in only. The operator service authenticates the caller and checks the exact GR
 // group, funding and binding. The terminal rechecks its own live identity and book.
 // All files are private to this terminal's MQL5\Files folder, never Common\Files.
-input group "=== TX Single-ticket owner close ==="
+input group "=== TX Owner market execution ==="
 input bool   InpEnableOwnerClose = false;
+input bool   InpEnableOwnerOpen = false;
 input string InpOwnerBindingId = "";
 
 #define TX_OWNER_FOLDER "TradingX.Close\\"
 
 bool g_txOwnerTimer = false;
 ulong g_txOwnerCoreAt = 0;
-datetime g_txOwnerCloseBar = 0;
+
+// Persist same-bar protection across restarts. The indexes' automatic signal key
+// is midnight, not the hour of execution, so this uses a distinct reservation.
+bool TxOwnerBarBlocked(const datetime bar)
+{
+   return bar <= 0 || TxStateGet("ownerBar") >= (double)bar;
+}
+
+bool TxOwnerReserveBar(const datetime bar)
+{
+   if(TxOwnerBarBlocked(bar)) return false;
+   string key = TxStateKey("ownerBar");
+   if(!GlobalVariableCheck(key) && !GlobalVariableSet(key, 0.0)) return false;
+   double old = GlobalVariableGet(key);
+   if(old >= (double)bar || !GlobalVariableSetOnCondition(key, (double)bar, old)) return false;
+   GlobalVariablesFlush();
+   return true;
+}
 
 bool TxOwnerHex(const string value)
 {
@@ -39,7 +57,7 @@ bool TxOwnerRequestId(const string value)
 
 bool TxOwnerAuthorized()
 {
-   if(!InpEnableOwnerClose || TxIsTester() || !g_txInitDone || !g_txLive || IsStopped() ||
+   if((!InpEnableOwnerClose && !InpEnableOwnerOpen) || TxIsTester() || !g_txInitDone || !g_txLive || IsStopped() ||
       InpRunMode != TX_RUN_LIVE || !InpAllowLiveTrading || !TxProductionAccountMatches() ||
       InpAllowedServer != "GoldenRiverHolding-Trade" || _Period != PERIOD_H1 ||
       InpMagicNumber != TX_DEFAULT_MAGIC || !TerminalInfoInteger(TERMINAL_CONNECTED) ||
@@ -94,9 +112,8 @@ bool TxOwnerExpiry(const string value)
    return now > 0 && expiry > now && expiry <= now + 5 && IntegerToString(expiry) == value;
 }
 
-bool TxOwnerFresh()
+bool TxOwnerFresh(MqlTick &quote)
 {
-   MqlTick quote;
    if(!SymbolInfoTick(_Symbol, quote) || quote.time <= 0 || quote.time_msc / 1000 != (long)quote.time ||
       !MathIsValidNumber(quote.bid) || !MathIsValidNumber(quote.ask) || quote.bid <= 0 || quote.ask < quote.bid ||
       SymbolInfoInteger(_Symbol, SYMBOL_TRADE_MODE) == SYMBOL_TRADE_MODE_DISABLED) return false;
@@ -110,7 +127,8 @@ bool TxOwnerFresh()
 
 bool TxOwnerMatches(const string &fields[], const ulong ticket)
 {
-   if(!TxOwnerAuthorized() || !TxOwnerExpiry(fields[9]) || !TxOwnerFresh() ||
+   MqlTick quote;
+   if(!InpEnableOwnerClose || !TxOwnerAuthorized() || !TxOwnerExpiry(fields[9]) || !TxOwnerFresh(quote) ||
       ticket == 0 || PositionsTotal() != 1 || OrdersTotal() != 0 ||
       !PositionSelectByTicket(ticket) || (ulong)PositionGetInteger(POSITION_TICKET) != ticket ||
       (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber || PositionGetString(POSITION_SYMBOL) != _Symbol)
@@ -122,36 +140,57 @@ bool TxOwnerMatches(const string &fields[], const ulong ticket)
            (side == POSITION_TYPE_SELL && fields[7] == "SHORT"));
 }
 
+// This receipt is definitive only BEFORE the first execution call. A timeout or
+// rejection from a broker still requires independent reconciliation by the desk.
+void TxOwnerRefuse(const string id, const string code)
+{
+   bool written = TxOwnerWrite(id + ".refused", code);
+   PrintFormat("[TX owner] id=%s refused=%s receipt=%d", id, code, written);
+}
+
+#include <TradingX\TxOwnerOpen.mqh>
+
 void TxOwnerConsume()
 {
    const string pending = TX_OWNER_FOLDER + "pending";
    if(!FileIsExist(pending)) return;
 
    string raw, fields[];
-   if(!TxOwnerRead("pending", raw) || StringSplit(raw, '|', fields) != 10 || !TxOwnerRequestId(fields[1]))
+   if(!TxOwnerRead("pending", raw)) return;
+   int count = StringSplit(raw, '|', fields);
+   if(count < 2 || !TxOwnerRequestId(fields[1]))
    {
       // Never derive a path from an unvalidated ID. Quarantine malformed bytes.
       string bad = TX_OWNER_FOLDER + StringFormat("invalid-%I64u", GetTickCount64());
-      if(FileMove(pending, 0, bad, 0)) Print("[TX close] malformed command quarantined");
+      if(FileMove(pending, 0, bad, 0)) Print("[TX owner] malformed command quarantined");
       return;
    }
    string id = fields[1];
    string claimed = id + ".claimed";
    if(!FileMove(pending, 0, TX_OWNER_FOLDER + claimed, 0)) return;
    string check;
-   if(!TxOwnerRead(claimed, check) || check != raw || fields[0] != "CLOSE" ||
+   bool opening = fields[0] == "OPEN";
+   if(!TxOwnerRead(claimed, check) || check != raw ||
+      !(opening ? count == 12 && InpEnableOwnerOpen : count == 10 && fields[0] == "CLOSE" && InpEnableOwnerClose) ||
       fields[2] != InpOwnerBindingId || fields[3] != IntegerToString(InpAllowedAccount) ||
       fields[4] != StringFormat("%I64u", InpMagicNumber) || fields[5] != _Symbol ||
-      !TxOwnerExpiry(fields[9]) || !FileIsExist(TX_OWNER_FOLDER + id + ".json"))
+      !FileIsExist(TX_OWNER_FOLDER + id + ".json"))
    {
-      PrintFormat("[TX close] id=%s refused: payload, binding or expiry", id);
+      TxOwnerRefuse(id, "BINDING_OR_PAYLOAD");
       return;
    }
+   if(!TxOwnerExpiry(fields[count - 1])) { TxOwnerRefuse(id, "EXPIRED"); return; }
 
    TxRefreshBook();
+   if(opening)
+   {
+      string reason = TxOwnerOpen(fields);
+      if(reason != "") TxOwnerRefuse(id, reason);
+      return;
+   }
    if(ArraySize(g_txBook) != 1 || PositionsTotal() != 1)
    {
-      PrintFormat("[TX close] id=%s refused: no unique owned position", id);
+      TxOwnerRefuse(id, "POSITION_CHANGED");
       return;
    }
    ulong ticket = g_txBook[0].ticket;
@@ -161,17 +200,18 @@ void TxOwnerConsume()
       TxAwaitingOrder(0) || TxAwaitingOrder(ticket) || ArraySize(g_txPending) != 0 ||
       !TxOwnerMatches(fields, ticket))
    {
-      PrintFormat("[TX close] id=%s ticket=%s refused: reservation, book, quote, permission or pending order", id, number);
+      TxOwnerRefuse(id, "POSITION_OR_QUOTE");
       return;
    }
 
    // Even a new request ID cannot replay this ticket after a crash or an ambiguous fill.
    if(!TxOwnerWrite(number + ".consumed", id) || !TxOwnerMatches(fields, ticket))
    {
-      PrintFormat("[TX close] id=%s ticket=%s refused: duplicate, changed book or expired", id, number);
+      TxOwnerRefuse(id, "RESERVED_OR_EXPIRED");
       return;
    }
-   g_txOwnerCloseBar = iTime(_Symbol, _Period, 0);
+   datetime bar = iTime(_Symbol, _Period, 0);
+   if(bar > 0 && !TxOwnerBarBlocked(bar)) TxOwnerReserveBar(bar);
    bool done = TxCloseIndex(0, "owner ticket close");
    PrintFormat("[TX close] id=%s ticket=%s local=%s retcode=%u; verify with broker", id, number,
                done ? "reported-full" : "not-confirmed", g_txTrade.ResultRetcode());
@@ -181,7 +221,7 @@ void TxOwnerConsume()
 // original 5-second timer cadence. The opt-in inbox can respond between sparse ticks.
 void TxOwnerPoll()
 {
-   if(!InpEnableOwnerClose || TxIsTester()) return;
+   if((!InpEnableOwnerClose && !InpEnableOwnerOpen) || TxIsTester()) return;
    static ulong nextPoll = 0, nextReady = 0;
    ulong ms = GetTickCount64();
    if(ms < nextPoll) return;
@@ -195,8 +235,10 @@ void TxOwnerPoll()
    if(ms >= nextReady)
    {
       nextReady = ms + 5000;
-      if(!TxOwnerWrite("ready", InpOwnerBindingId, true))
+      if(InpEnableOwnerClose && !TxOwnerWrite("ready", InpOwnerBindingId, true))
          PrintFormat("[TX close] readiness write failed, error=%d", GetLastError());
+      if(InpEnableOwnerOpen && !TxOwnerWrite("open.ready", InpOwnerBindingId, true))
+         PrintFormat("[TX open] readiness write failed, error=%d", GetLastError());
    }
    TxOwnerConsume();
 }

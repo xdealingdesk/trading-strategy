@@ -70,7 +70,8 @@ double number(const Json& value) {
 
 Snapshot decode(const Json& message, uint64_t previous) {
     require(message.at("type") == "snapshot");
-    Snapshot snapshot{id(message.at("seq")), instant(message.at("asOfUtc")), {}, message.value("closeEnabled", false)};
+    Snapshot snapshot{id(message.at("seq")), instant(message.at("asOfUtc")), {},
+                      message.value("closeEnabled", false), message.value("openEnabled", false)};
     auto now = utc_now();
     require(snapshot.sequence > previous && snapshot.time >= now - 10s && snapshot.time <= now + 2s);
     const auto& strategies = message.at("portfolio").at("strategies");
@@ -86,10 +87,16 @@ Snapshot decode(const Json& message, uint64_t previous) {
         if (row.contains("heartbeatUtc") && !row.at("heartbeatUtc").is_null()) strategy.heartbeat = instant(row.at("heartbeatUtc"));
         const auto& positions = row.at("positions");
         require(positions.is_array());
-        strategy.close_ready = snapshot.close_enabled && strategy.verified && row.value("accountVerified", false)
+        const bool eligible = (snapshot.open_enabled || snapshot.close_enabled)
+            && strategy.verified && row.value("accountVerified", false)
             && row.contains("online") && row.at("online") == true && row.at("state") == "VERIFIED"
-            && row.at("executionStatus").is_string() && row.at("executionStatus") != "ALGO_DISABLED"
-            && row.at("executionStatus") != "UNKNOWN" && positions.size() == 1 && positions == row.at("accountPositions");
+            && row.at("executionStatus").is_string() && row.contains("accountPositions") && positions == row.at("accountPositions");
+        strategy.close_ready = snapshot.close_enabled && eligible && positions.size() == 1
+            && row.at("executionStatus") != "ALGO_DISABLED" && row.at("executionStatus") != "UNKNOWN";
+        strategy.open_ready = snapshot.open_enabled && eligible && positions.empty()
+            && row.at("executionStatus") == "ACTIVE" && row.contains("halted") && row.at("halted") == false
+            && row.contains("dayBlocked") && row.at("dayBlocked") == false
+            && row.contains("quotesFresh") && row.at("quotesFresh") == true;
         std::set<uint64_t> tickets;
         for (const auto& p : positions) {
             Position position{id(p.at("positionId")), id(p.at("login")), id(p.at("magicNumber")),
@@ -264,7 +271,8 @@ public:
 
 std::string new_id() {
     std::array<UCHAR,16> bytes{};
-    transport(BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+    if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        throw std::runtime_error("Cannot generate a request ID");
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     std::string id;
@@ -277,6 +285,33 @@ std::string new_id() {
     return id;
 }
 
+bool valid_id(std::string_view id) {
+    if (id.size() != 36 || id == "00000000-0000-0000-0000-000000000000") return false;
+    for (size_t i = 0; i < id.size(); ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (id[i] != '-') return false;
+        } else if (!(id[i] >= '0' && id[i] <= '9') && !(id[i] >= 'a' && id[i] <= 'f')) return false;
+    }
+    return true;
+}
+
+bool valid_entry(const OpenIntent& intent, const Quote& quote) {
+    const bool buy = intent.side == Side::buy;
+    if (!buy && intent.side != Side::sell) return false;
+    const double stop = intent.stop_loss, target = intent.take_profit;
+    const auto exact = [](double n, double scale) {
+        return n > 0 && n < 1e12 && std::round(n * scale) / scale == n;
+    };
+    if (!quote.digits || *quote.digits > 8) return false;
+    const auto scale = std::pow(10.0, *quote.digits);
+    if (!exact(intent.lots, 1e8) || !exact(intent.price, scale) || !exact(stop, scale) || !exact(target, scale)
+        || intent.price != (buy ? quote.ask : quote.bid)
+        || (buy ? stop >= quote.bid : stop <= quote.ask)) return false;
+    const double risk = std::abs(intent.price - stop);
+    const double reward = buy ? target - intent.price : intent.price - target;
+    return reward > risk + 1e-12 * intent.price;
+}
+
 // One explicit request at a time. Pending state survives only to report ambiguity.
 // A timed-out or disconnected ticket remains locked throughout this subscription.
 struct Orders {
@@ -284,35 +319,71 @@ struct Orders {
     std::optional<Execution> pending{};
     steady_clock::time_point sent{};
     std::set<std::pair<uint64_t, uint64_t>> locked{};
+    std::set<std::string> submitted{};
+    std::set<uint64_t> unresolved{}, awaiting_position{};
 
-    std::optional<std::string> close(Exchange& ws, const Snapshot& snap, uint64_t magic, uint64_t ticket) {
-        const auto now = utc_now();
-        if (!callbacks.execution || !snap.close_enabled || pending || locked.contains({magic,ticket})
+    void observe(const Snapshot& snap) {
+        // Don't accept an older flat book in the gap between OPENED and the position update.
+        for (const auto& s : snap.strategies)
+            if (s.verified && !s.positions.empty()) awaiting_position.erase(s.magic);
+    }
+
+    const Strategy* eligible(const Snapshot& snap, uint64_t magic, Timestamp now) const {
+        if (!callbacks.execution || pending
             || now - snap.time > 5s || now < snap.time - 500ms
-            || (sent != steady_clock::time_point{} && steady_clock::now() - sent < 2100ms)) return {};
+            || (sent != steady_clock::time_point{} && steady_clock::now() - sent < 2100ms)) return nullptr;
         for (const auto& s : snap.strategies) {
-            if (s.magic != magic || !s.close_ready || !s.quote || !s.quote->usable(now) || s.binding.empty()
+            if (s.magic != magic || !s.quote || !s.quote->usable(now) || s.binding.empty()
                 || !s.broker_time || *s.broker_time > now + 500ms || now - *s.broker_time > 10s
                 || !s.heartbeat || *s.heartbeat > now + 500ms || now - *s.heartbeat > 30s) continue;
-            for (const auto& p : s.positions) {
-                if (p.ticket != ticket) continue;
-                auto id = new_id();
-                auto wire = Json{{"type","close"}, {"requestId",id}, {"magic",magic}, {"bindingId",s.binding},
-                                  {"positionTicket",std::to_string(ticket)}, {"lots",p.lots}, {"side",p.side},
-                                  {"issuedUtc", std::format("{:%FT%TZ}", now)}}.dump();
-                pending = Execution{id, magic, ticket, Outcome::pending, {}};
-                sent = steady_clock::now();
-                ws.send(wire);
-                return id;
-            }
+            return &s;
         }
-        return {};
+        return nullptr;
+    }
+
+    std::optional<std::string> submit(Exchange& ws, Json command, uint64_t magic, uint64_t ticket,
+                                      const std::string& id, Timestamp issued_at) {
+        command["requestId"] = id;
+        command["magic"] = magic;
+        command["issuedUtc"] = std::format("{:%FT%TZ}", issued_at);
+        const auto wire = command.dump();
+        if (!submitted.emplace(id).second) return {};
+        pending = Execution{id, magic, ticket, Outcome::pending, {}};
+        sent = steady_clock::now();
+        ws.send(wire);
+        return id;
+    }
+
+    std::optional<std::string> open(Exchange& ws, const Snapshot& snap, const OpenIntent& intent) {
+        const auto now = utc_now();
+        const auto* s = eligible(snap, intent.magic, now);
+        if (!s || !s->open_ready || intent.login != s->login || intent.binding != s->binding
+            || unresolved.contains(s->magic) || awaiting_position.contains(s->magic)
+            || !valid_id(intent.request_id) || intent.issued_at < now - 5s || intent.issued_at > now + 500ms
+            || !valid_entry(intent, *s->quote)) return {};
+        return submit(ws, {{"type","open"}, {"bindingId",s->binding}, {"lots",intent.lots},
+                           {"side",intent.side == Side::buy ? "LONG" : "SHORT"}, {"price",intent.price},
+                           {"stopLoss",intent.stop_loss}, {"takeProfit",intent.take_profit}},
+                      s->magic, 0, intent.request_id, intent.issued_at);
+    }
+
+    std::optional<std::string> close(Exchange& ws, const Snapshot& snap, uint64_t magic, uint64_t ticket, Timestamp issued_at) {
+        const auto now = utc_now();
+        const auto* s = eligible(snap, magic, now);
+        if (!s || !s->close_ready || s->positions.front().ticket != ticket || locked.contains({magic,ticket})
+            || issued_at < now - 5s || issued_at > now + 500ms) return {};
+        const auto& p = s->positions.front();
+        return submit(ws, {{"type","close"}, {"bindingId",s->binding}, {"positionTicket",std::to_string(ticket)},
+                           {"lots",p.lots}, {"side",p.side}}, magic, ticket, new_id(), issued_at);
     }
 
     void notify(Outcome state, std::string reason) {
         if (!pending) return;
         Execution result{pending->request_id, pending->magic, pending->ticket, state, std::move(reason)};
-        if (state == Outcome::unknown || state == Outcome::closed) locked.emplace(result.magic, result.ticket);
+        if (state == Outcome::unknown) unresolved.emplace(result.magic);
+        if (state == Outcome::opened) awaiting_position.emplace(result.magic);
+        if (result.ticket && (state == Outcome::unknown || state == Outcome::closed))
+            locked.emplace(result.magic, result.ticket);
         if (state != Outcome::pending) pending.reset();
         callbacks.execution(result);
     }
@@ -323,7 +394,8 @@ struct Orders {
         auto& status = message.at("status");
         if (status == "PENDING") notify(Outcome::pending, reason);
         else if (status == "REJECTED") notify(Outcome::rejected, reason);
-        else if (status == "CLOSED") notify(Outcome::closed, reason);
+        else if (status == "CLOSED" && pending->ticket) notify(Outcome::closed, reason);
+        else if (status == "OPENED" && !pending->ticket) notify(Outcome::opened, reason);
         else if (status == "UNKNOWN") notify(Outcome::unknown, reason);
         else require(false);
     }
@@ -367,14 +439,20 @@ void session(const Endpoint& endpoint, const Callbacks& callbacks, std::stop_tok
         }
         sequence = snapshot.sequence;
         active = true;
-        CloseChannel channel([&](uint64_t magic, uint64_t ticket) -> std::optional<std::string> {
+        orders.observe(snapshot);
+        TradeChannel channel([&](uint64_t magic, uint64_t ticket, Timestamp issued_at) -> std::optional<std::string> {
             if (stop.stop_requested()) return {};
-            return orders.close(ws, snapshot, magic, ticket);
+            return orders.close(ws, snapshot, magic, ticket, issued_at);
+        }, [&](const OpenIntent& intent) -> std::optional<std::string> {
+            if (stop.stop_requested()) return {};
+            return orders.open(ws, snapshot, intent);
         });
         callbacks.snapshot(snapshot, channel);
     }
 }
 } // namespace
+
+std::string new_request_id() { return new_id(); }
 
 bool Quote::usable(Timestamp now) const noexcept {
     return fresh && time <= now + milliseconds{500} && now - time <= seconds{5};

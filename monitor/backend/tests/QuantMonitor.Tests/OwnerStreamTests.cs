@@ -2,6 +2,8 @@ using System.Net.WebSockets;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Configuration;
 using QuantMonitor.Api.DataSources;
 using QuantMonitor.Api.Models;
 using QuantMonitor.Api.Operator;
@@ -12,6 +14,125 @@ namespace QuantMonitor.Tests;
 public sealed class OwnerStreamTests
 {
     private const string Route = "wss://localhost/api/operator/stream";
+
+    [Fact]
+    public async Task AuthenticatedOrderRoundTripRequiresFreshBrokerEvidence()
+    {
+        // No real MT5 session or production paths. Use the exact service, WSS parser, reader,
+        // request journal and observer. Only the Manager callbacks and EA are simulated.
+        if (!OperatingSystem.IsWindows()) return; // the terminal binding check requires Windows paths
+        var root = Directory.CreateTempSubdirectory("tx-order-flow-");
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var desk = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+                .SetBasePath(AppContext.BaseDirectory).AddJsonFile("Fixtures/appsettings.Operator.json")
+                .Build().GetRequiredSection("Monitor:OwnerDesk").Get<OwnerDeskOptions>()!;
+            desk.HistoryFromUtc = now.AddDays(-2);
+            desk.Studies.Clear();
+            desk.Correlation = null;
+            desk.CloseInboxes.Clear();
+            desk.Strategies = desk.Strategies.Select(x => x with { EffectiveFromUtc = now.AddDays(-1),
+                LegacyReviewFingerprint = null }).ToList();
+            foreach (var item in desk.Strategies)
+                desk.CloseInboxes[item.Fingerprint(desk)] = Path.Combine(root.FullName, item.Login.ToString(),
+                    "MQL5", "Files", "TradingX.Close");
+            var b = desk.Strategies[0];
+            var bindingId = b.Fingerprint(desk);
+            var dir = Directory.CreateDirectory(desk.CloseInboxes[bindingId]);
+            string FileIn(string name) => Path.Combine(dir.FullName, name);
+            File.WriteAllText(FileIn("ready"), bindingId);
+            File.WriteAllText(FileIn("open.ready"), bindingId);
+            File.WriteAllText(Path.Combine(root.FullName, $"tx_strategy_{b.Magic}.json"), JsonSerializer.Serialize(new
+            {
+                magic = b.Magic, login = b.Login, symbol = b.Symbol, timeframe = b.Timeframe, server = desk.Server,
+                strategy_id = b.StrategyId, account_mode = "REAL", real_account_unlocked = true, run_mode = "LIVE",
+                updated_utc = now.ToString("O"), quotes_fresh = true, entry_window_open = true, day_blocked = false,
+                terminal_algo_allowed = true, ea_algo_allowed = true, halted = false
+            }));
+            using var issuer = new TestJwtIssuer();
+            using var factory = TestApp.CreateWithSupabase(issuer, new Dictionary<string, string?>
+            {
+                ["Monitor:Mode"] = "Live", ["Monitor:AdminUserIds:0"] = "owner",
+                ["StrategyLibrary:TelemetryDir"] = root.FullName,
+                ["Monitor:DbPath"] = Path.Combine(root.FullName, "isolated.db")
+            }).WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+            {
+                services.PostConfigure<QuantMonitor.Api.Configuration.MonitorOptions>(o => o.OwnerDesk = desk);
+                // No background services, no real feeds.
+                services.RemoveAll<Microsoft.Extensions.Hosting.IHostedService>();
+            }));
+            var services = factory.Services;
+            var reader = services.GetRequiredService<QuantMonitor.Api.Library.StrategyLibraryReader>();
+            Assert.Single(reader.PollOnce().Instances);
+            var manager = services.GetRequiredService<LiveMt5ManagerDataSource>();
+            var market = (OwnerMarketStream)typeof(LiveMt5ManagerDataSource)
+                .GetField("_ownerStream", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(manager)!;
+            market.Connect();
+            market.SetDigits(b.Symbol, 2);
+            var ms = now.ToUnixTimeMilliseconds();
+            market.Accept(market.Current, b.Symbol, 3000, 3000.1, ms / 1000, ms, 0, now, false);
+            var funding = new MqDealDto(b.FundingDealTicket, 1, 0, b.Login, 0, "", "BALANCE", "", 0, 0, 0, 0,
+                10000, 0, 0, 0, 10000, now.AddHours(-25).ToUnixTimeSeconds(), "", "");
+            var flat = new BrokerBook(b.Login, desk.Server, desk.Group, "USD", now, true, 10000, 10000, [funding], []);
+            void Publish(BrokerBook book) => market.SetBooks(market.Current, new Dictionary<ulong, BrokerBook> { [b.Login] = book });
+            Publish(flat);
+
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            var ct = stop.Token;
+            using var ws = await factory.Server.CreateWebSocketClient().ConnectAsync(new Uri(Route), ct);
+            await SignIn(ws, issuer.CreateToken("owner"), ct);
+            var snapshot = await Read(ws, ct);
+            Assert.True(snapshot.GetProperty("openEnabled").GetBoolean());
+            Assert.True(snapshot.GetProperty("closeEnabled").GetBoolean());
+            var firstRow = snapshot.GetProperty("portfolio").GetProperty("strategies").EnumerateArray()
+                .Single(r => r.GetProperty("magic").GetInt64() == b.Magic);
+            Assert.Equal("VERIFIED", firstRow.GetProperty("state").GetString());
+
+            async Task Receipt(string id, string expected)
+            {
+                JsonElement evt;
+                do { evt = await Read(ws, ct); } while (evt.GetProperty("type").GetString() == "snapshot");
+                Assert.Equal(id, evt.GetProperty("requestId").GetString());
+                Assert.True(evt.GetProperty("status").GetString() == expected, evt.ToString());
+            }
+            async Task Claim(object message, string id, string action)
+            {
+                await ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(message).AsMemory(), WebSocketMessageType.Text, true, ct);
+                await Receipt(id, "PENDING");
+                Assert.StartsWith(action + "|" + id + "|" + bindingId + "|", File.ReadAllText(FileIn("pending")));
+                File.Move(FileIn("pending"), FileIn(id + ".claimed"));
+            }
+            var openId = Guid.NewGuid().ToString("D");
+            await Claim(new { type = "open", requestId = openId, magic = b.Magic, bindingId, lots = 0.02,
+                side = "LONG", price = 3000.1, stopLoss = 2998, takeProfit = 3006, issuedUtc = DateTimeOffset.UtcNow },
+                openId, "OPEN");
+            var pos = new OpenPositionDto(ulong.MaxValue, b.Login, (ulong)b.Magic, b.Symbol, "LONG", 0.02,
+                3000.1, 3000.1, 2998, 3006, 0, 0, now.ToUnixTimeSeconds(), "TXO-" + openId.Replace("-", "")[..20]);
+            var fill = new MqDealDto(100, 90, pos.PositionId, b.Login, pos.MagicNumber, b.Symbol, "BUY", "IN", 0.02,
+                3000.1, 2998, 3006, 0, 0, 0, 0, 0, now.ToUnixTimeSeconds(), "EXPERT", pos.Comment);
+            Publish(flat with { Positions = [pos], Deals = [funding, fill], AsOfUtc = DateTimeOffset.UtcNow });
+            await Receipt(openId, "OPENED");
+            Assert.False(File.Exists(FileIn("open.reserved")));
+            await Task.Delay(2100, ct); // real per-session throttle
+            var closeId = Guid.NewGuid().ToString("D");
+            var stamp = DateTimeOffset.UtcNow;
+            ms = stamp.ToUnixTimeMilliseconds();
+            market.Accept(market.Current, b.Symbol, 3000, 3000.1, ms / 1000, ms, 0, stamp, false);
+            await Claim(new { type = "close", requestId = closeId, magic = b.Magic, bindingId, lots = 0.02,
+                side = "LONG", positionTicket = pos.PositionTicket, issuedUtc = stamp }, closeId, "CLOSE");
+            var exit = fill with { Ticket = 101, Side = "SELL", EntryType = "OUT" };
+            Publish(flat with { Deals = [funding, fill, exit], AsOfUtc = DateTimeOffset.UtcNow });
+            await Receipt(closeId, "CLOSED");
+            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", ct);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            root.Delete(true);
+        }
+    }
     private sealed class Feed : IOwnerStreamSource
     {
         private TaskCompletionSource _next = new(TaskCreationOptions.RunContinuationsAsynchronously);

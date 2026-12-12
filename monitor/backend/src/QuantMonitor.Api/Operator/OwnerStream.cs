@@ -42,6 +42,11 @@ internal sealed class OwnerStream(IOwnerStreamSource source, OwnerExecution exec
     private static readonly TimeSpan Heartbeat = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan Batch = TimeSpan.FromMilliseconds(100);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions OrderJson = new(JsonSerializerDefaults.Web)
+    {
+        PropertyNameCaseInsensitive = false,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict
+    };
     private sealed record Auth(string Type, string Token);
 
     internal static bool AllowOrigin(HttpRequest request, MonitorOptions monitor, bool development)
@@ -148,7 +153,28 @@ internal sealed class OwnerStream(IOwnerStreamSource source, OwnerExecution exec
         await socket.CloseOutputAsync((WebSocketCloseStatus)status, reason, timeout.Token);
     }
 
-    private static async Task<TicketClose?> ReceiveCommandAsync(WebSocket socket, CancellationToken ct)
+    internal static OwnerOrder? ParseCommand(ReadOnlyMemory<byte> bytes)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(bytes);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type)
+                || type.ValueKind != JsonValueKind.String) return null;
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!root.EnumerateObject().All(p => keys.Add(p.Name))) return null;
+            OwnerOrder? request = type.GetString() switch
+            {
+                "close" => root.Deserialize<TicketClose>(OrderJson),
+                "open" => root.Deserialize<MarketOpen>(OrderJson),
+                _ => null
+            };
+            return request is not null && Guid.TryParseExact(request.RequestId, "D", out _) ? request : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private static async Task<OwnerOrder?> ReceiveCommandAsync(WebSocket socket, CancellationToken ct)
     {
         var bytes = new byte[MaxPayload];
         var count = 0;
@@ -158,17 +184,7 @@ internal sealed class OwnerStream(IOwnerStreamSource source, OwnerExecution exec
             if (part.MessageType != WebSocketMessageType.Text) return null;
             count += part.Count;
             if (!part.EndOfMessage) continue;
-            try
-            {
-                using var document = JsonDocument.Parse(bytes.AsMemory(0, count));
-                if (document.RootElement.ValueKind != JsonValueKind.Object) return null;
-                var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                if (!document.RootElement.EnumerateObject().All(p => keys.Add(p.Name))) return null;
-                var request = document.Deserialize<TicketClose>(Json);
-                return request is { Type: "close" } && Guid.TryParseExact(request.RequestId, "D", out _)
-                    ? request : null;
-            }
-            catch (JsonException) { return null; }
+            return ParseCommand(bytes.AsMemory(0, count));
         }
         return null;
     }
@@ -227,7 +243,7 @@ internal sealed class OwnerStream(IOwnerStreamSource source, OwnerExecution exec
             await SendAsync(socket, new
             {
                 type = "snapshot", seq = ++seq, asOfUtc = now, portfolio, quotes = source.Quotes(now),
-                closeEnabled = execution.Enabled
+                closeEnabled = execution.Enabled, openEnabled = execution.OpenEnabled
             }, ct);
             // Only one wait per connection, even when the market is closed.
             var pulse = changed.WaitAsync(Heartbeat, ct);

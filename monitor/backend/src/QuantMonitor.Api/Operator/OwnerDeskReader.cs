@@ -73,12 +73,13 @@ internal sealed class OwnerDeskReader(IOptions<MonitorOptions> settings, Strateg
 }
 
 // Log state transitions so a stopped EA or a failed reconciliation is visible to the operator in Windows Event Log.
-internal sealed class OwnerDeskHealthService(OwnerDeskReader reader, TimeProvider clock,
+internal sealed class OwnerDeskHealthService(OwnerDeskReader reader, TimeProvider clock, OwnerExecution execution,
     ILogger<OwnerDeskHealthService> log) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         var states = new Dictionary<long, string>();
+        var capabilities = new Dictionary<long, (bool Open, bool Close)>();
         bool? portfolioReady = null;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
         while (await timer.WaitForNextTickAsync(ct))
@@ -94,6 +95,14 @@ internal sealed class OwnerDeskHealthService(OwnerDeskReader reader, TimeProvide
             }
             foreach (var row in reading.Rows)
             {
+                var current = execution.Readiness(row, clock.GetUtcNow());
+                if (!capabilities.TryGetValue(row.Magic, out var previous) || current != previous)
+                {
+                    capabilities[row.Magic] = current;
+                    log.LogInformation(new EventId(4143, "OwnerExecutionReady"),
+                        "Execution channels for strategy {Magic}: open={Open} close={Close}.",
+                        row.Magic, current.Open, current.Close);
+                }
                 if (states.GetValueOrDefault(row.Magic) == row.State) continue;
                 states[row.Magic] = row.State;
                 log.Log(row.State == "VERIFIED" ? LogLevel.Information : LogLevel.Warning, new EventId(4140, "OwnerReconciliation"),

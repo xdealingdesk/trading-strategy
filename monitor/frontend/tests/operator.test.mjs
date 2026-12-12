@@ -11,7 +11,7 @@ const server = await createServer({ root, logLevel: 'error', optimizeDeps: { noD
 after(() => server.close());
 const { PortfolioView, rankStrategies } = await server.ssrLoadModule('/src/components/operator/PortfolioWorkspace.tsx');
 const { ResearchCompare } = await server.ssrLoadModule('/src/components/operator/ResearchCompare.tsx');
-const { closeTarget, createCloseBook, streamUrl, startOperatorStream, parseSnapshot, keepNewerReviews } = await server.ssrLoadModule('/src/lib/operatorStream.ts');
+const { closeTarget, openTarget, createTradeBook, streamUrl, startOperatorStream, parseSnapshot, keepNewerReviews } = await server.ssrLoadModule('/src/lib/operatorStream.ts');
 const { setAccessTokenProvider } = await server.ssrLoadModule('/src/lib/http.ts');
 const ignore = () => {};
 const data = {
@@ -277,14 +277,81 @@ test('ticket close needs fresh live permission, exact binding/side and an unambi
   }
   const render = (stream) => renderToStaticMarkup(React.createElement(PortfolioView, {
     data: frame.portfolio, selected: row.magic, choose: ignore, research: ignore, save: ignore,
-    reload: ignore, stream, execute: { close: ignore, receipt: null, book: createCloseBook() },
+    reload: ignore, stream, execute: { close: ignore, receipt: null, book: createTradeBook() },
   }));
   assert.match(render({ mode: 'live', frame }), />平仓<\/button>/);
   assert.doesNotMatch(render({ mode: 'live', frame: { ...frame, closeEnabled: false } }), />平仓<\/button>/);
   assert.doesNotMatch(render({ mode: 'fallback' }), />平仓<\/button>/);
 });
 
-test('close is sent only once with exact ticket, receipts correlated, and disconnect never replays orders', async () => {
+function liveEmpty() {
+  const base = liveHolding();
+  const row = { ...base.row, halted: false, dayBlocked: false, quotesFresh: true, positions: [], accountPositions: [] };
+  const frame = { ...base.frame, openEnabled: true, portfolio: { ...base.frame.portfolio, strategies: [row] } };
+  const long = { side: 'LONG', lots: 0.06, stopLoss: 3080, takeProfit: 3096 };
+  const short = { side: 'SHORT', lots: 0.06, stopLoss: 3087, takeProfit: 3075 };
+  return { row, frame, long, short, base };
+}
+
+test('open requires a fresh flat binding, both EA risk checks and the specific opening permission', () => {
+  const { row, frame, long, short, base } = liveEmpty();
+  const now = Date.now();
+  const buy = openTarget({ ...frame, closeEnabled: false }, row, long, now);
+  assert.deepEqual(buy, { ...long, price: tick.ask, magic: row.magic, login: row.login, symbol: row.symbol, bindingId: row.review.bindingId });
+  assert.equal(openTarget(frame, row, short, now).price, tick.bid);
+  for (const invalid of [
+    { openEnabled: false }, { openEnabled: undefined }, { openEnabled: 'true' }, { quotes: [] },
+    { quotes: [...frame.quotes, ...frame.quotes] }, { quotes: [{ ...frame.quotes[0], fresh: false }] },
+    { quotes: [{ ...frame.quotes[0], digits: null }] }, { quotes: [{ ...frame.quotes[0], digits: 1 }] },
+    { quotes: [{ ...frame.quotes[0], timeUtc: new Date(now - 5001).toISOString() }] },
+    { quotes: [{ ...frame.quotes[0], symbol: 'OTHER' }] }, { asOfUtc: new Date(now - 5001).toISOString() },
+  ]) assert.equal(typeof openTarget({ ...frame, ...invalid }, row, long, now), 'string');
+  for (const bad of [
+    { halted: true }, { dayBlocked: true }, { halted: null }, { dayBlocked: null }, { quotesFresh: false },
+    { positions: [base.p] }, { accountPositions: [base.p] }, { state: 'UNRECONCILED' }, { executionStatus: 'OUTSIDE_WINDOW' },
+    { executionStatus: 'ALGO_DISABLED' }, { online: false }, { brokerVerified: false }, { accountVerified: false },
+    { review: null }, { heartbeatUtc: new Date(now - 30001).toISOString() }, { brokerAsOfUtc: new Date(now - 10001).toISOString() },
+  ]) assert.equal(typeof openTarget(frame, { ...row, ...bad }, long, now), 'string');
+  // Intraday entry locks must not prevent an independently authorised exit.
+  assert.deepEqual(closeTarget(base.frame, { ...base.row, halted: true, dayBlocked: true, executionStatus: 'HALTED' }, base.p, now), base.target);
+});
+
+test('opening prices are exact, directional, outside the spread and above 1:1 gross reward/risk', () => {
+  const { row, frame, long, short } = liveEmpty();
+  for (const order of [long, short]) {
+    for (const bad of [
+      { side: 'BUY' }, { side: null }, { lots: NaN }, { lots: 0 }, { lots: -2 }, { lots: '0.01' }, { lots: 0.000000001 },
+      { stopLoss: 0 }, { stopLoss: null }, { stopLoss: 3084.3 }, { takeProfit: Infinity }, { takeProfit: 0 },
+      { takeProfit: 3084.3 }, { stopLoss: order.takeProfit }, { takeProfit: order.stopLoss }, { stopLoss: order.stopLoss + 0.001 },
+      { takeProfit: order.side === 'LONG' ? 3088.94 : 3081.5 },
+    ]) assert.equal(typeof openTarget(frame, row, { ...order, ...bad }, Date.now()), 'string', JSON.stringify(bad));
+  }
+});
+
+test('entry panel has no preset side or lots, disables trading on stale prices and vanishes on REST fallback', () => {
+  const { row, frame } = liveEmpty();
+  const render = (stream) => renderToStaticMarkup(React.createElement(PortfolioView, {
+    data: frame.portfolio, selected: row.magic, choose: ignore, research: ignore, save: ignore,
+    reload: ignore, stream, execute: { open: ignore, close: ignore, receipt: null, book: createTradeBook() },
+  }));
+  const view = render({ mode: 'live', frame });
+  assert.match(view, /市价开仓/);
+  assert.match(view, /买入做多/);
+  assert.match(view, /卖出做空/);
+  assert.match(view, /止损价 SL/);
+  assert.match(view, /止盈价 TP/);
+  assert.match(view, /主动交易计入策略业绩/);
+  assert.doesNotMatch(view, /aria-pressed="true"|确认买入开仓|确认卖出开仓/);
+  assert.equal(view.match(/inputMode="decimal"[^>]+value=""/g)?.length, 3);
+  const stale = render({ mode: 'live', frame: { ...frame, quotes: [{ ...frame.quotes[0], fresh: false }] } });
+  assert.match(stale, /<fieldset[^>]+disabled/);
+  assert.match(stale, /等待有效的实时买卖报价/);
+  const fallback = render({ mode: 'fallback' });
+  assert.match(fallback, /当前只读/);
+  assert.doesNotMatch(fallback, /买入做多|卖出做空|核对开仓/);
+});
+
+async function withTradeStream(run) {
   const oldSocket = globalThis.WebSocket, oldWindow = globalThis.window, oldDocument = globalThis.document;
   const sockets = [], receipts = [], frames = [], calls = [], timers = new Map();
   let id = 0;
@@ -303,12 +370,29 @@ test('close is sent only once with exact ticket, receipts correlated, and discon
   globalThis.document = { addEventListener: ignore, removeEventListener: ignore };
   setAccessTokenProvider(renew => { calls.push(renew); return 'dummy'; });
   const listener = { snapshot: ignore, receipt: r => receipts.push(r), fallback: ignore, renewing: ignore, denied: ignore };
-  const book = createCloseBook();
+  const book = createTradeBook();
   let stream = startOperatorStream(listener, book);
   const turn = () => new Promise(resolve => setImmediate(resolve));
-  const { frame, target, row, p } = liveHolding();
+  const restart = () => {
+    stream.stop();
+    stream = startOperatorStream(listener, book);
+    return stream;
+  };
   try {
     await turn();
+    await run({ stream, sockets, frames, receipts, timers, calls, turn, book, restart });
+  } finally {
+    stream.stop();
+    setAccessTokenProvider(() => null);
+    globalThis.WebSocket = oldSocket;
+    globalThis.window = oldWindow;
+    globalThis.document = oldDocument;
+  }
+}
+
+test('close is sent only once with exact ticket, receipts correlated, and disconnect never replays orders', () =>
+  withTradeStream(async ({ stream, sockets, frames, receipts, timers, calls, turn, book, restart }) => {
+    const { frame, target, row, p } = liveHolding();
     const socket = sockets[0];
     socket.onopen();
     assert.equal(stream.close(target), false);
@@ -345,8 +429,7 @@ test('close is sent only once with exact ticket, receipts correlated, and discon
     assert.equal(stream.close(target), false);
     assert.equal(frames.filter(x => x.type === 'close').length, 2);
     assert.equal(Array.from(timers.values()).some(x => x.delay === 15_000), false);
-    stream.stop();
-    stream = startOperatorStream(listener, book);
+    stream = restart();
     await turn();
     sockets[2].onopen();
     const partial = { ...p, lots: 0.04 };
@@ -364,11 +447,68 @@ test('close is sent only once with exact ticket, receipts correlated, and discon
     sockets[2].receive({ ...receipt, requestId: last.requestId, status: 'CLOSED', reason: 'verified' });
     assert.equal(book.last.status, 'CLOSED');
     assert.equal(frames.filter(x => x.type === 'close').length, 3);
-  } finally {
-    stream.stop();
-    setAccessTokenProvider(() => null);
-    globalThis.WebSocket = oldSocket;
-    globalThis.window = oldWindow;
-    globalThis.document = oldDocument;
-  }
-});
+  }));
+
+test('market orders send only the exact WSS protocol and wait for matching broker evidence before re-entry', () =>
+  withTradeStream(async ({ stream, sockets, frames, receipts, book, turn }) => {
+    const { frame, row, short, long, base } = liveEmpty();
+    const target = openTarget(frame, row, short, Date.now());
+    const socket = sockets[0];
+    socket.onopen();
+    assert.equal(stream.open(target), false);
+    socket.receive(frame);
+    for (const bad of [{ login: 9 }, { bindingId: 'old' }, { symbol: 'OTHER' }, { magic: -1 }, { price: tick.ask }, { lots: 0 }])
+      assert.equal(stream.open({ ...target, ...bad }), false);
+    socket.receive({ ...frame, seq: 2, quotes: [{ ...frame.quotes[0], bid: tick.bid + 0.1 }] });
+    assert.equal(stream.open(target), false);
+    socket.receive({ ...frame, seq: 3 });
+    assert.equal(stream.open(target), true);
+    assert.equal(stream.open(target), false);
+    const command = frames[1];
+    assert.deepEqual(command, { type: 'open', requestId: command.requestId, magic: row.magic, bindingId: row.review.bindingId,
+      ...short, price: tick.bid, issuedUtc: command.issuedUtc });
+    assert.match(command.requestId, /^[a-f0-9-]{36}$/);
+    assert.ok(Number.isFinite(Date.parse(command.issuedUtc)));
+    const receipt = { type: 'execution', requestId: command.requestId, status: 'OPENED', reason: 'verified' };
+    socket.receive({ ...receipt, status: 'CLOSED' });
+    socket.receive({ ...receipt, requestId: 'other' });
+    assert.equal(receipts.length, 1);
+    socket.receive(receipt);
+    assert.equal(book.last.status, 'OPENED');
+    const clock = Date.now;
+    try {
+      Date.now = () => clock() + 2500;
+      const buy = openTarget(frame, row, long, Date.now());
+      socket.receive({ ...frame, seq: 4 });
+      assert.equal(stream.open(buy), false);
+      socket.receive({ ...base.frame, openEnabled: true, seq: 5 });
+      assert.equal(stream.open(buy), false);
+      socket.receive({ ...frame, seq: 6 });
+      assert.equal(stream.open(buy), true);
+      assert.equal(frames.at(-1).price, tick.ask);
+      socket.onclose({ code: 4401 });
+      assert.equal(book.last.status, 'UNKNOWN');
+      await turn();
+      sockets[1].onopen();
+      sockets[1].receive(frame);
+      assert.equal(stream.open(target), false);
+      assert.equal(frames.filter(x => x.type === 'open').length, 2);
+    } finally { Date.now = clock; }
+  }));
+
+test('opening timeout or unconfirmed disconnect blocks new opens for this binding even across workspace remounts', () =>
+  withTradeStream(async ({ stream, sockets, frames, timers, book, turn, restart }) => {
+    const { frame, row, long, short } = liveEmpty();
+    const target = openTarget(frame, row, long, Date.now());
+    sockets[0].onopen();
+    sockets[0].receive(frame);
+    assert.equal(stream.open(target), true);
+    [...timers.values()].find(t => t.delay === 15_000).fn();
+    assert.equal(book.last.status, 'UNKNOWN');
+    stream = restart();
+    await turn();
+    sockets[1].onopen();
+    sockets[1].receive(frame);
+    assert.equal(stream.open(openTarget(frame, row, short, Date.now())), false);
+    assert.equal(frames.filter(x => x.type === 'open').length, 1);
+  }));

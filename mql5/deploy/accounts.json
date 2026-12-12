@@ -15,9 +15,10 @@
       "symbol_suffix": ".",
       "terminal": "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812497",
       "config": "C:\\MT5-Quant\\TradingX-Research-20261212\\broker-secrets\\startup_988812497.ini",
-      "binary": "C:\\MT5-Quant\\TradingX\\approved\\0E2010BDD40B3AB25ABE6F95BB55C419066414403D46E53300AFA0A2223F35DF\\TX_TrendPullback_EA.ex5",
+      "binary": "C:\\MT5-Quant\\TradingX\\approved\\108A46399DCD9E8A04BE7ACCC0D2D1BF9E6E9D1A812282C3A89C6FDAA048E266\\TX_TrendPullback_EA.ex5",
       "profile": "Forward-988812497",
-      "task": "TradingX-Forward-988812497"
+      "task": "TradingX-Forward-988812497",
+      "owner_binding_id": "0CBAA751F34155446854B6872DEDB8AA2DE29D5F346661024355DBD52B56EEE6"
     },
     {
       "login": 988812498,
@@ -29,9 +30,10 @@
       "symbol_suffix": ".",
       "terminal": "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812498",
       "config": "C:\\MT5-Quant\\TradingX-Research-20261212\\broker-secrets\\startup_988812498.ini",
-      "binary": "C:\\MT5-Quant\\TradingX\\approved\\C41C54AC7F230E387FE71EF295CB585A09F2446DA83B4C8B3EE73D9A1FCDE7D1\\TX_DivDowMorning_EA.ex5",
+      "binary": "C:\\MT5-Quant\\TradingX\\approved\\40425770592CF2296795B5554134A6E7B06A57C1BFFB87CA2E00A32C0B08DD73\\TX_DivDowMorning_EA.ex5",
       "profile": "Forward-988812498",
-      "task": "TradingX-Forward-988812498"
+      "task": "TradingX-Forward-988812498",
+      "owner_binding_id": "E31A2264C6464644AA6D1F0A943BBB85F4A2FFAE9F6D7B696D5447D81D99DD76"
     },
     {
       "login": 988812499,
@@ -43,9 +45,10 @@
       "symbol_suffix": ".",
       "terminal": "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812499",
       "config": "C:\\MT5-Quant\\TradingX-Research-20261212\\broker-secrets\\startup_988812499.ini",
-      "binary": "C:\\MT5-Quant\\TradingX\\approved\\33AE82975667E74FE5B749FC49EE741F450E985BFB62A1F9A504943384A31E14\\TX_DivMondayNas_EA.ex5",
+      "binary": "C:\\MT5-Quant\\TradingX\\approved\\54586269D39CD69C4C1F3E81639802D46FCB307DABD512BD819B53430DE1DF81\\TX_DivMondayNas_EA.ex5",
       "profile": "Forward-988812499",
-      "task": "TradingX-Forward-988812499"
+      "task": "TradingX-Forward-988812499",
+      "owner_binding_id": "36F07AC4D300A46360B80F319E02CCA3CA9B94B8C76054F3AAF89785AE422387"
     }
   ]
 }

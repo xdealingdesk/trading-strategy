@@ -74,6 +74,114 @@ def snapshot(seq, stale=False, verified=True, *, enabled=False, old=False, ticke
                            portfolio=dict(strategies=[strategy]))).encode()
 
 
+def book(seq, *, flat=True, stale=False, enabled=True, **fields):
+    data = json.loads(snapshot(seq, stale=stale))
+    data["openEnabled"] = enabled
+    row = data["portfolio"]["strategies"][0]
+    row.update(halted=False, dayBlocked=False, quotesFresh=True)
+    if flat:
+        row.update(positions=[], accountPositions=[])
+    row.update(**fields)
+    return frame(json.dumps(data).encode())
+
+
+def check_open(order, long):
+    rid = order["requestId"]
+    assert uuid.UUID(rid).version == 4 and rid == str(uuid.UUID(rid))
+    issued = datetime.fromisoformat(order["issuedUtc"].replace("Z", "+00:00"))
+    assert issued.utcoffset() == timedelta(0)
+    assert abs(datetime.now(timezone.utc) - issued) < timedelta(seconds=5)
+    assert order == dict(type="open", requestId=rid, magic=3001, bindingId="owner-test",
+                         lots=0.25, side="LONG" if long else "SHORT",
+                         price=11.05 if long else 11, stopLoss=10 if long else 12,
+                         takeProfit=13 if long else 9, issuedUtc=order["issuedUtc"])
+    return rid
+
+
+def receipt(rid, status):
+    return frame(json.dumps(dict(type="execution", requestId=rid, status=status, reason="ok")).encode())
+
+
+def trade_once(listener, client, url):
+    def run(action, expected, status=None, age=0):
+        now = int(time.time() * 1000) - age
+        rid = str(uuid.uuid4())
+        command = action.format(time=now, rid=rid)
+        with subprocess.Popen([client, url, "--trade-once"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write(f"loopback-test-only\n{command}\n".encode())
+                proc.stdin.flush()
+                with accept(listener) as stream, stream.makefile("rb") as messages:
+                    opening = command.startswith("OPEN ")
+                    stream.sendall(book(1) if opening else frame(snapshot(1, enabled=True)))
+                    if expected == 5:
+                        try:
+                            assert not messages.read(1), "A refused approval must not submit anything"
+                        except ConnectionResetError:  # WinHTTP may close the socket with a reset
+                            pass
+                    else:
+                        order = read_json(messages)
+                        if opening:
+                            assert check_open(order, True) == rid
+                        else:
+                            assert order["type"] == "close" and order["positionTicket"] == "12345678901234567890"
+                            rid = order["requestId"]
+                        assert round(datetime.fromisoformat(order["issuedUtc"].replace("Z", "+00:00")).timestamp() * 1000) == now
+                        if status:
+                            stream.sendall(receipt(rid, "PENDING") + receipt(rid, status))
+                out, err = proc.communicate(timeout=4)
+                assert proc.returncode == expected and b"loopback-test-only" not in out + err, (out, err)
+                if expected != 5:
+                    assert f"{'UNKNOWN' if expected == 7 else status} {rid}".encode() in out, out
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    print(proc.communicate())
+
+    entry = "OPEN {time} 1101 3001 owner-test LONG 0.25 11.05 10 13 {rid}"
+    exit_ = "CLOSE {time} 1101 3001 owner-test LONG 0.25 12345678901234567890"
+    run(entry, 0, "OPENED")
+    run(exit_, 0, "CLOSED")
+    run(entry, 6, "REJECTED")
+    run(entry, 7)
+    run(entry, 7, "CLOSED")  # mismatched receipt is never success
+    run(entry, 5, age=6000)
+    run(exit_, 5, age=6000)
+    run(exit_.replace("LONG", "SHORT"), 5)
+    run(exit_.replace("0.25", "0.20"), 5)
+    run(exit_.replace("1101", "1102"), 5)
+    print("Trade once approval, rejection, uncertain execution, wrong direction and expiry passed")
+
+
+def opens(listener, fixture):
+    with subprocess.Popen([fixture, str(listener.getsockname()[1]), "open"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            with accept(listener) as stream, stream.makefile("rb") as messages:
+                old = (datetime.now(timezone.utc) - timedelta(seconds=31)).isoformat()
+                stream.sendall(book(1, enabled=False) + book(2, stale=True) + book(3, flat=False)
+                               + book(4, accountPositions=[dict(login=1101)]) + book(5, halted=True)
+                               + book(6, dayBlocked=True) + book(7, executionStatus="OUTSIDE_WINDOW")
+                               + book(8, heartbeatUtc=old) + book(9, quotesFresh=None) + book(10))
+                rid = check_open(read_json(messages), True)
+                stream.sendall(receipt(rid, "PENDING") + receipt(rid, "OPENED"))
+                time.sleep(2.2)
+                stream.sendall(book(11) + book(12, flat=False) + book(13))
+                assert check_open(read_json(messages), False) != rid
+                # The second opening may have executed. Do not resend, even under a different request ID.
+            with accept(listener) as stream:
+                time.sleep(2.2)
+                stream.sendall(book(1) + frame(struct.pack("!H", 4401), 136))
+                out, err = proc.communicate(timeout=6)
+            assert proc.returncode == 0 and b"Open guards" in out, (out, err)
+            print(out.decode().strip())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                print(proc.communicate())
+
+
 def orders(listener, fixture):
     with subprocess.Popen([fixture, str(listener.getsockname()[1])], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
@@ -146,6 +254,8 @@ def main(production, client, fixture):
         assert b"loopback-test-only" not in stdout + stderr and b"Refresh" in stderr
         print("WinHTTP auth, fragmentation, 64-bit tickets, staleness, identity, reconnect, expiry passed")
         orders(listener, fixture)
+        opens(listener, fixture)
+        trade_once(listener, client, url)
 
 
 if __name__ == "__main__":

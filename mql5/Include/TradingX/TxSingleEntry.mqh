@@ -135,8 +135,10 @@ void PilotEnter(const int dir, double stop, double target, const double atr,
 {
    if(!PilotAccountOk() || TxCount()) return;
 #ifdef TX_OWNER_CLOSE
-   if(g_txOwnerCloseBar > 0 && iTime(_Symbol, _Period, 0) <= g_txOwnerCloseBar)
-      { PilotBlocked("owner close in this bar"); return; }
+   if(!TxIsTester() && (InpEnableOwnerOpen || InpEnableOwnerClose) &&
+      (TxOwnerBarBlocked(iTime(_Symbol, _Period, 0)) ||
+       (InpEnableOwnerOpen && FileIsExist(TX_OWNER_FOLDER + "open.reserved"))))
+      { PilotBlocked("owner reservation or entry cooldown"); return; }
 #endif
    if(!TxCanEnter()) { PilotBlocked("risk, spread or session gate"); return; }
    if(PilotBrokerExposure()) { PilotBlocked("existing broker position or order"); return; }
@@ -190,6 +192,11 @@ void PilotEnter(const int dir, double stop, double target, const double atr,
    if(g_txLive && (!OrderCalcMargin(side, _Symbol, lots, riskEntry, margin) ||
       margin > AccountInfoDouble(ACCOUNT_MARGIN_FREE))) { PilotBlocked("insufficient free margin or unavailable margin quote"); return; }
    if(!PilotReserve(key)) { PilotBlocked("entry reservation unavailable"); return; }
+#ifdef TX_OWNER_CLOSE
+   if(!TxIsTester() && InpEnableOwnerOpen && (FileIsExist(TX_OWNER_FOLDER + "open.reserved") ||
+      !TxOwnerReserveBar(iTime(_Symbol, _Period, 0))))
+      { PilotBlocked("owner reservation or entry cooldown"); return; }
+#endif
    if(!TxOpen(dir, lots, stop, target, comment)) PilotBlocked("order rejected; signal/session reserved");
 }
 

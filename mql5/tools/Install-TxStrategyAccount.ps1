@@ -143,6 +143,22 @@ $archiveOld = $sourceMode -and $sourceMode -cne $mode
 
 #--- 4. plan -----------------------------------------------------------------------------------------------------
 $overrides = @{ InpRunMode=2; InpAllowLiveTrading=$true; InpAllowedAccount=$Login; InpAllowedServer=$b.Server }
+if ($b.OwnerBindingId) {
+    $inbox = Join-Path $terminal 'MQL5\Files\TradingX.Close'
+    $directory = Get-Item -LiteralPath $inbox -Force
+    Assert-TxCheck ($directory.PSIsContainer -and !($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Expected a private local execution directory.'
+    $acl = Get-Acl -LiteralPath $inbox
+    $unsafe = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin 'S-1-5-18','S-1-5-32-544'
+    })
+    Assert-TxCheck ($acl.AreAccessRulesProtected -and !$unsafe.Count) 'Only SYSTEM and local Administrators may access the execution directory.'
+    foreach ($file in 'pending','open.reserved') {
+        Assert-TxCheck (!(Test-Path -LiteralPath (Join-Path $inbox $file))) 'Reconcile outstanding trade requests before installation.'
+    }
+    $overrides['InpEnableOwnerOpen'] = $true
+    $overrides['InpEnableOwnerClose'] = $true
+    $overrides['InpOwnerBindingId'] = $b.OwnerBindingId
+}
 $expertMode = 1
 $algo = 'on'
 Write-Output ("binding  login {0} on {1}, group {2}" -f $Login, $b.Server, $b.Group)
@@ -173,7 +189,7 @@ if ($dryRun) {
 $audit = [ordered]@{
     event = 'install'; phase = 'requested'; login = $Login; server = $b.Server; group = $b.Group; group_confirmed = $ConfirmTestGroup
     ea = $b.Ea; magic = $b.Magic; terminal = $terminal; mode = $mode; hash = $ExpectedHash; approved_by = $ApprovedBy; reason = $Reason
-    tester_inputs_sha256 = $b.TesterInputsHash
+    tester_inputs_sha256 = $b.TesterInputsHash; owner_binding_id = $b.OwnerBindingId
 }
 Write-TxAudit -Record $audit -Path $AuditLog
 $ps = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File')
@@ -255,6 +271,13 @@ try {
             if ($Live -and $snapshot.terminal_algo_allowed -ne $true) { $p += 'terminal_algo_allowed false' }
             $why = $p -join ', '
         }
+        if ($b.OwnerBindingId) {
+            foreach ($stamp in 'ready','open.ready') {
+                $stampPath = Join-Path $inbox $stamp
+                if (!(Test-Path -LiteralPath $stampPath) -or [IO.File]::GetLastWriteTimeUtc($stampPath) -lt $startedAt -or
+                    [IO.File]::ReadAllText($stampPath) -cne $b.OwnerBindingId) { $why = "Awaiting EA execution capability $stamp" }
+            }
+        }
         $ready = $snapshot -and -not $why
     } until ($ready -or [datetime]::UtcNow -ge $until)
     if (-not $ready) { throw "Heartbeat verification failed: $why" }
@@ -271,7 +294,7 @@ try {
             schema = 1; role = 'dedicated'; login = $Login; server = $b.Server; group = $b.Group
             ea = $b.Ea; strategy_id = "$($snapshot.strategy_id)"; magic = $b.Magic; symbol = $symbol; timeframe = $b.Tf
             mode = $mode; verified = $true; verified_utc = $verifiedUtc; hash = $ExpectedHash; core_version = "$($snapshot.core_version)"
-            tester_inputs_sha256 = $b.TesterInputsHash
+            tester_inputs_sha256 = $b.TesterInputsHash; owner_binding_id = $b.OwnerBindingId
             expert = "Experts\$($b.ExpertFolder)\$($b.Ea).ex5"; profile = $b.Profile; task = $b.Task; manifest = $Manifest
             approved_by = $ApprovedBy; reason = $Reason; installed_by = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         })

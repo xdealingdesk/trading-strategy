@@ -415,13 +415,22 @@ function Test-TxDeployManifests {
             $folder = "$(Get-TxProp $a 'expert_folder')"
             if (-not $folder) { $folder = 'TradingX-Approved' }
             $inputHash = "$(Get-TxProp $a 'tester_inputs_sha256')"
+            $ownerId = "$(Get-TxProp $a 'owner_binding_id')"
+            if ($ownerId -and ($ownerId -cnotmatch '^[A-F0-9]{64}$' -or !$inputHash -or
+                $login -notin @(988812497,988812498,988812499) -or $group -cne 'GR\Test\STP_TEST' -or
+                "$(Get-TxProp $a 'server')" -cne 'GoldenRiverHolding-Trade')) {
+                $errors.Add("$where invalid owner trading binding")
+            }
+            foreach ($reserved in 'InpEnableOwnerOpen','InpEnableOwnerClose','InpOwnerBindingId') {
+                if ($inputs.ContainsKey($reserved)) { $errors.Add("$where owner access must be set by the dedicated installer") }
+            }
             if ($inputHash -and $inputHash -notmatch '^[a-fA-F0-9]{64}$') { $errors.Add("${where}: malformed tester_inputs_sha256") }
             $bindings.Add([pscustomobject]@{
                     Login = $login; Server = "$(Get-TxProp $a 'server')"; Group = $group
                     InstancesFile = $instFile; Ea = $ea; Id = "$(Get-TxProp $inst 'id')"
                     Symbol = "$(Get-TxProp $inst 'symbol')"; Tf = "$(Get-TxProp $inst 'tf')"; Magic = [long](Get-TxProp $inst 'magic')
                     Inputs = $inputs; SymbolSuffix = "$(Get-TxProp $a 'symbol_suffix')"
-                    TesterInputsHash = $inputHash
+                    TesterInputsHash = $inputHash; OwnerBindingId = $ownerId
                     Terminal = "$(Get-TxProp $a 'terminal')".TrimEnd('\'); Config = "$(Get-TxProp $a 'config')"; Binary = "$(Get-TxProp $a 'binary')"
                     Profile = "$(Get-TxProp $a 'profile')"; Task = "$(Get-TxProp $a 'task')"; ExpertFolder = $folder
                 })

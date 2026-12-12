@@ -2,6 +2,8 @@
 
 ## 当前绑定
 
+三个专户已开放 [WSS 市价开仓及按票全平](owner-stream.md)。账户切换或重装前须检查未决交易。
+
 [高确信] 2026-12-12，London 实例运行三个独立 **LIVE** 账户。Manager API 已核对账户和 `GR\Test\STP_TEST` 组。券商端返回 REAL，USD 账户杠杆为 1:500。策略通过 MT5 正常提交 broker 订单，账户本金与盈亏取券商账本。资金在 LP 一侧的处理属于券商运营配置。
 
 | 账户 | 交易品种 | EA | Magic | 原入金 deal | 启用验收 UTC |
@@ -22,9 +24,11 @@
 
 [高确信] 两个股指策略各追加 2024、2025、2026 年 1–11 月及 12 月 1–10 日四个窗口，共保留 127 份报告。两个 2026 年 1–11 月窗口的 History Quality 均为 97%。12 月短窗口的 100% real ticks 是该窗口内的 tick 覆盖口径，US30. 有 6 笔、NAS100. 无成交。见[股指报告及哈希](../review/evidence/2026-12-12-diversified-tester.csv)。
 
-安装程序核对 EX5 和 `tester_inputs_sha256`。后者按 Tester 输入包含 Magic、交易模式、资金及策略参数，不包含安装时注入的交易许可、账户与服务器锁。新图表与 Tester 均显式关闭 `InpShowHud`。黄金进程与图表沿用原设置，仅在下次重装时同步关闭 HUD，交易参数不变。
+安装程序核对 EX5 和 `tester_inputs_sha256`。后者按 Tester 输入包含 Magic、交易模式、资金及策略参数，不包含安装时注入的交易许可、账户与服务器锁。新图表与 Tester 均显式关闭 `InpShowHud`。WSS 版本还会在专户安装时注入执行权限与绑定指纹，策略交易参数不变。
 
-[高确信] 生产 TxCore 为 1.5.0。复核的三份 TrendPullback 回测与服务器上装载的 EX5 字节一致。批准 SHA-256 为 `0E2010BDD40B3AB25ABE6F95BB55C419066414403D46E53300AFA0A2223F35DF`。不可变的批准构建位于 `C:\MT5-Quant\TradingX\approved\<SHA256>\TX_TrendPullback_EA.ex5`。回测与前向代码共用该批准构建，前向另行注入精确 login、server 与 LIVE 解锁输入。两套 EA 各复核 2025 全年、2026 年 1–11 月和 12 月 1–10 日，最后一窗的 MT5 报告均确认为 100% real ticks。网站已保留历史 113 份报告并追加 6 份。[回测、参数与原始 HTML 哈希](../review/evidence/2026-12-12-owner-cash-tester.csv)
+[高确信] 生产 TxCore 为 1.5.0。WSS 上线前的三份 TrendPullback 回测使用旧版 EX5。旧版 SHA-256 为 `0E2010BDD40B3AB25ABE6F95BB55C419066414403D46E53300AFA0A2223F35DF`。不可变的批准构建位于 `C:\MT5-Quant\TradingX\approved\<SHA256>\TX_TrendPullback_EA.ex5`。回测与前向代码共用该批准构建，前向另行注入精确 login、server 与 LIVE 解锁输入。两套 EA 各复核 2025 全年、2026 年 1–11 月和 12 月 1–10 日，最后一窗的 MT5 报告均确认为 100% real ticks。网站已保留历史 113 份报告并追加 6 份。[回测、参数与原始 HTML 哈希](../review/evidence/2026-12-12-owner-cash-tester.csv)
+
+[高确信] 本次三个执行终端均已换用支持主动交易的 EX5。新旧版本在 2026-10-01 至 2026-12-11 的自动交易回归测试中，交易数、净收益和回撤相同。[本次 EX5 哈希及回归记录](../review/evidence/2026-12-12-owner-execution.csv)
 
 ## 发布与停用
 
@@ -38,7 +42,7 @@ $tool = 'C:\MT5-Quant\TradingX\mql5\tools\Install-TxStrategyAccount.ps1'
 $release = @{
     Login = 988812497
     ExpertName = 'TX_TrendPullback_EA'
-    ExpectedHash = '0E2010BDD40B3AB25ABE6F95BB55C419066414403D46E53300AFA0A2223F35DF'
+    ExpectedHash = '108A46399DCD9E8A04BE7ACCC0D2D1BF9E6E9D1A812282C3A89C6FDAA048E266'
     Live = $true
     AllowLiveTrading = $true
     ConfirmTestGroup = 'GR\Test\STP_TEST'

@@ -17,6 +17,8 @@
 #define TX_DEFAULT_FRIDAY_FLAT_MIN 0
 #define TX_DEFAULT_ENTRY_STOP_MINUTES 10
 input string InpExtraClosedNyDates = "2012.10.29,2012.10.30,2018.12.05,2025.01.09"; // Additional cash market closures, NY dates
+#define TX_OWNER_CLOSE
+#define TX_OWNER_INDEX
 #include <TradingX\TxSingleEntry.mqh>
 
 int OnInit()

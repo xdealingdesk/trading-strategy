@@ -39,6 +39,7 @@ struct Strategy {
     std::optional<Quote> quote;
     // Authoritative strategy-owned positions only. Unverified means unknown, even when empty.
     std::vector<Position> positions;
+    bool open_ready{}; // account gates only, quote and timestamps checked again at submission
 };
 
 struct Snapshot {
@@ -46,29 +47,54 @@ struct Snapshot {
     Timestamp time;
     std::vector<Strategy> strategies;
     bool close_enabled;
+    bool open_enabled{};
 };
 
-enum class Outcome { pending, rejected, closed, unknown };
+enum class Side { buy, sell };
+struct OpenIntent {
+    // Allocate once on approval. Never generate another ID to retry an uncertain order.
+    std::string request_id;
+    Timestamp issued_at;
+    std::uint64_t magic, login;
+    std::string binding;
+    Side side;
+    double lots, price, stop_loss, take_profit;
+};
+[[nodiscard]] std::string new_request_id();
+
+enum class Outcome { pending, rejected, closed, unknown, opened };
 struct Execution {
     std::string request_id;
-    std::uint64_t magic, ticket;
+    std::uint64_t magic, ticket; // zero for open requests. Read actual tickets from the broker snapshot.
     Outcome outcome;
     std::string reason;
 };
 
-// Borrowed for one snapshot callback only. No queues and no open or resize operation.
+// Borrowed for one snapshot callback only. Kept the original name for source compatibility.
 class CloseChannel {
     using Submit = std::function<std::optional<std::string>(std::uint64_t, std::uint64_t)>;
-    Submit send_;
+    using TimedSubmit = std::function<std::optional<std::string>(std::uint64_t, std::uint64_t, Timestamp)>;
+    using Open = std::function<std::optional<std::string>(const OpenIntent&)>;
+    TimedSubmit send_;
+    Open open_;
 public:
-    explicit CloseChannel(Submit send) : send_(std::move(send)) {}
+    explicit CloseChannel(Submit send)
+        : send_([f = std::move(send)](auto magic, auto ticket, Timestamp) { return f(magic, ticket); }) {}
+    CloseChannel(TimedSubmit send, Open open) : send_(std::move(send)), open_(std::move(open)) {}
     CloseChannel(const CloseChannel&) = delete;
     CloseChannel& operator=(const CloseChannel&) = delete;
     // Returns a request ID if submitted. Only the execution callback reports the outcome.
     [[nodiscard]] std::optional<std::string> close_position(std::uint64_t magic, std::uint64_t ticket) const {
-        return send_(magic, ticket);
+        return send_(magic, ticket, std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now()));
+    }
+    [[nodiscard]] std::optional<std::string> close_position(std::uint64_t magic, std::uint64_t ticket, Timestamp issued_at) const {
+        return send_(magic, ticket, issued_at);
+    }
+    [[nodiscard]] std::optional<std::string> open_position(const OpenIntent& intent) const {
+        return open_ ? open_(intent) : std::nullopt;
     }
 };
+using TradeChannel = CloseChannel;
 
 enum class Status { disconnected, invalid_frame, auth_required, access_denied };
 struct Callbacks {

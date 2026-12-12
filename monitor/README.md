@@ -2,6 +2,8 @@
 
 生产网站由 React / TypeScript 和伦敦的 ASP.NET Core .NET 10 服务组成。当前阶段由运营者提供策略。公开页面提供历史回测。私有页面通过已有的运营者身份查看柜台账户、成交、持仓和风险状态，并保存每个策略的运营记录。
 
+登录后在「明细与交易」提交市价开仓和按票全平。仅限三个 T 组专户，必须由绑定 EA 完成最终风控和交易。手动交易与自动策略共用同一账户的损益、回撤和风险限额。
+
 ## 数据与身份
 
 - 私有组合页和 [C++20 客户端](../native/TradingX.Stream/README.md)订阅 `wss://<API 主机>/api/operator/stream`。首帧使用运营者 Supabase access token。服务端按精确账户组读取行情，发布全量组合、持仓与报价，详情见[推送与执行手册](../docs/operations/owner-stream.md)。连接正常时停用组合 REST 轮询，断线后最多每 10 秒获取一次只读快照。

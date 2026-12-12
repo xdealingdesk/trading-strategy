@@ -102,22 +102,32 @@ export interface OperatorSnapshot {
   asOfUtc: string;
   portfolio: OperatorPortfolio;
   quotes: OperatorQuote[];
+  openEnabled?: boolean;
   closeEnabled?: boolean;
 }
 
-export interface CloseTarget {
+interface TradeTarget {
   magic: number;
   login: number;
   symbol: string;
   bindingId: string;
-  positionTicket: string;
   lots: number;
   side: 'LONG' | 'SHORT';
 }
 
-export interface CloseReceipt {
+export interface OpenTarget extends TradeTarget {
+  price: number;
+  stopLoss: number;
+  takeProfit: number;
+}
+
+export interface CloseTarget extends TradeTarget {
+  positionTicket: string;
+}
+
+export interface TradeReceipt {
   requestId: string;
-  target: CloseTarget;
-  status: 'REJECTED' | 'PENDING' | 'CLOSED' | 'UNKNOWN';
+  target: OpenTarget | CloseTarget;
+  status: 'REJECTED' | 'PENDING' | 'OPENED' | 'CLOSED' | 'UNKNOWN';
   reason: string;
 }

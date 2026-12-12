@@ -779,9 +779,11 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         if (_manager is null || session is null) return true;
         var previous = session.Books;
         if (previous.Count == 0) return false;
-        if (!session.HasPositions && Volatile.Read(ref _positionVersion) == _appliedPositionVersion) return true;
-
         var at = DateTimeOffset.UtcNow;
+        // Flat accounts still need a recent broker observation before admitting an open.
+        if (!session.HasPositions && Volatile.Read(ref _positionVersion) == _appliedPositionVersion &&
+            (!_options.OwnerDesk.EnableMarketOpen || previous.Values.All(b => at - b.AsOfUtc < TimeSpan.FromSeconds(2))))
+            return true;
         var logins = previous.Keys.ToArray();
         var positions = ReadPositionsUnlocked(logins, true, out var complete);
         var refreshed = new Dictionary<ulong, BrokerBook>();

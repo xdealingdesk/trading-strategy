@@ -11,6 +11,7 @@
 #define TX_DEFAULT_MAX_DD 8.0
 #define TX_DEFAULT_FRIDAY_FLAT true
 
+#define TX_OWNER_CLOSE
 #include <TradingX\TxSingleEntry.mqh>
 
 int fast = INVALID_HANDLE, slow = INVALID_HANDLE;

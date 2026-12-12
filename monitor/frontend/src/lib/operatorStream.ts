@@ -1,4 +1,4 @@
-import type { CloseReceipt, CloseTarget, OperatorPortfolio, OperatorSnapshot, OperatorStrategy } from '../types/operator';
+import type { CloseTarget, OpenTarget, OperatorPortfolio, OperatorSnapshot, OperatorStrategy, TradeReceipt } from '../types/operator';
 import type { OpenPositionDto } from '../types/quant';
 import { apiUrl, getAccessToken } from './http';
 
@@ -49,26 +49,68 @@ interface StreamListener {
   fallback: () => void;
   denied: () => void;
   renewing: () => void;
-  receipt: (message: CloseReceipt) => void;
+  receipt: (message: TradeReceipt) => void;
 }
 
-export function closeTarget(frame: OperatorSnapshot, row: OperatorStrategy, position: OpenPositionDto, now: number): CloseTarget | null {
+// The permission is per operation. A daily loss lock must never prevent a risk-reducing exit.
+export function tradeGate(frame: OperatorSnapshot, row: OperatorStrategy, action: 'open' | 'close', now: number) {
   const valid = (at: string | null, maxAge: number) => {
     const age = now - Date.parse(at ?? '');
     return age >= -500 && age <= maxAge;
   };
+  if ((action === 'open' ? frame.openEnabled : frame.closeEnabled) !== true) return '该账户未开放此操作。';
+  if (!valid(frame.asOfUtc, 5_000) || !valid(row.brokerAsOfUtc, 10_000)) return '等待最新柜台快照。';
+  if (row.state !== 'VERIFIED' || row.brokerVerified !== true || row.accountVerified !== true ||
+      !Number.isSafeInteger(row.login) || !row.review?.bindingId) return '请先核对账户和策略绑定。';
+  if (row.online !== true || !valid(row.heartbeatUtc, 30_000) || !row.executionStatus ||
+      ['ALGO_DISABLED', 'UNKNOWN', 'STALE_HEARTBEAT'].includes(row.executionStatus)) return '请检查 EA 心跳和算法交易权限。';
+  const quotes = frame.quotes.filter(q => q.magic === row.magic && q.symbol === row.symbol);
+  if (quotes.length !== 1 || quotes[0].fresh !== true || !valid(quotes[0].timeUtc, 5_000) ||
+      !(quotes[0].bid > 0 && quotes[0].ask >= quotes[0].bid && Number.isFinite(quotes[0].ask))) return '等待有效的实时买卖报价。';
+  if (action === 'open') {
+    if (row.positions.length !== 0 || row.accountPositions.length !== 0) return '专户已有持仓，不允许加仓。';
+    const digits = quotes[0].digits;
+    if (digits == null || !Number.isInteger(digits) || digits < 0 || digits > 8) return '等待柜台确认报价精度。';
+    if (row.halted !== false || row.dayBlocked !== false) return '请核对 EA 日损锁和熔断状态。';
+    if (row.executionStatus === 'OUTSIDE_WINDOW') return '当前在 EA 入场时段外。';
+    if (row.executionStatus !== 'ACTIVE' || row.quotesFresh !== true) return '等待 EA 确认允许入场。';
+  }
+  return quotes[0];
+}
+
+export type OpenOrder = Pick<OpenTarget, 'side' | 'lots' | 'stopLoss' | 'takeProfit'>;
+
+export function openTarget(frame: OperatorSnapshot, row: OperatorStrategy, order: OpenOrder, now: number): OpenTarget | string {
+  const quote = tradeGate(frame, row, 'open', now);
+  if (typeof quote === 'string') return quote;
+  const { side, lots, stopLoss, takeProfit } = order;
+  const valid = (n: number, digits: number) => Number.isFinite(n) && n > 0 && n < 1e12 && Number(n.toFixed(digits)) === n;
+  if (side !== 'LONG' && side !== 'SHORT') return '请选择交易方向。';
+  if (!valid(lots, 8)) return '请输入有效手数。';
+  const long = side === 'LONG';
+  const price = long ? quote.ask : quote.bid;
+  const digits = quote.digits;
+  if (digits == null || !valid(price, digits)) return '柜台报价精度异常。';
+  if (!valid(stopLoss, digits) || !valid(takeProfit, digits)) return `止损和止盈均须填写正数，最多 ${digits} 位小数。`;
+  if (long ? stopLoss >= quote.bid || takeProfit <= price : stopLoss <= quote.ask || takeProfit >= price)
+    return long ? '买入止损须低于 Bid，止盈须高于 Ask。' : '卖出止损须高于 Ask，止盈须低于 Bid。';
+  // Compare in price points to avoid accepting a 1:1 order due to floating-point rounding.
+  const points = (n: number) => Math.round(n * 10 ** digits);
+  if (Math.abs(points(takeProfit) - points(price)) <= Math.abs(points(price) - points(stopLoss)))
+    return '目标盈利距离须大于止损距离。';
+  return { login: row.login, magic: row.magic, symbol: row.symbol, bindingId: row.review.bindingId,
+    price, lots, side, stopLoss, takeProfit };
+}
+
+export function closeTarget(frame: OperatorSnapshot, row: OperatorStrategy, position: OpenPositionDto, now: number): CloseTarget | null {
   const ticket = position.positionTicket;
   const { side, lots } = position;
   const account = row.accountPositions[0];
-  const quotes = frame.quotes.filter(q => q.magic === row.magic && q.symbol === row.symbol);
-  if (frame.closeEnabled !== true || !valid(frame.asOfUtc, 5_000) || !valid(row.brokerAsOfUtc, 10_000) ||
-      row.state !== 'VERIFIED' || !row.online || !row.brokerVerified || !row.accountVerified || !row.review?.bindingId ||
-      !valid(row.heartbeatUtc, 30_000) || !row.executionStatus || ['ALGO_DISABLED', 'UNKNOWN'].includes(row.executionStatus) ||
+  if (typeof tradeGate(frame, row, 'close', now) === 'string' ||
       row.accountPositions.length !== 1 || row.positions.length !== 1 || account.positionTicket !== ticket ||
       account.login !== position.login || account.magicNumber !== position.magicNumber ||
       account.symbol !== position.symbol || account.lots !== lots || account.side !== side ||
-      quotes.length !== 1 || quotes[0].fresh !== true || !valid(quotes[0].timeUtc, 5_000) ||
-      !Number.isSafeInteger(row.login) || row.login !== position.login || row.magic !== position.magicNumber ||
+      row.login !== position.login || row.magic !== position.magicNumber ||
       !ticket || typeof ticket !== 'string' || !/^[1-9]\d{0,19}$/.test(ticket) || BigInt(ticket) > 18446744073709551615n ||
       row.positions[0].positionTicket !== ticket ||
       row.symbol !== position.symbol || !Number.isFinite(lots) || lots <= 0 || (side !== 'LONG' && side !== 'SHORT')) return null;
@@ -80,18 +122,35 @@ export function targetKey(target: CloseTarget) {
   return JSON.stringify([target.bindingId, target.magic, target.login, target.symbol, target.positionTicket, target.side, target.lots]);
 }
 
-// A partial fill must not make an unresolved ticket eligible for resubmission.
-export function ticketKey(target: CloseTarget) {
-  return JSON.stringify([target.bindingId, target.login, target.positionTicket]);
+// Reserve entries by account binding and exits by ticket, even after a partial fill.
+export function reservationKey(target: { bindingId: string; login: number; positionTicket?: string }) {
+  return JSON.stringify([target.bindingId, target.login, target.positionTicket ?? 'open']);
 }
 
-export function createCloseBook() {
-  return { blocked: new Map<string, CloseReceipt>(), last: null as CloseReceipt | null };
+export function createTradeBook() {
+  return { blocked: new Map<string, TradeReceipt>(), last: null as TradeReceipt | null };
 }
-export type CloseBook = ReturnType<typeof createCloseBook>;
+export type TradeBook = ReturnType<typeof createTradeBook>;
+
+// Never release an entry on an old flat snapshot or UNKNOWN. Require broker evidence
+// of the newly opened position before another flat state can accept a new entry.
+function observeEntries(book: TradeBook, frame: OperatorSnapshot) {
+  for (const row of frame.portfolio.strategies) {
+    if (!row.review?.bindingId || row.state !== 'VERIFIED' || !row.brokerVerified || !row.accountVerified ||
+        row.positions.length !== 1 || row.accountPositions.length !== 1) continue;
+    const key = reservationKey({ login: row.login, bindingId: row.review.bindingId });
+    const receipt = book.blocked.get(key);
+    if (receipt?.status !== 'OPENED') continue;
+    const { target } = receipt;
+    const p = row.positions[0];
+    if (p.positionTicket && p.positionTicket === row.accountPositions[0].positionTicket &&
+        p.login === target.login && p.magicNumber === target.magic && p.symbol === target.symbol &&
+        p.side === target.side && p.lots === target.lots) book.blocked.delete(key);
+  }
+}
 
 // One socket per signed-in workspace. No token in the URL, logs, React state or query cache.
-export function startOperatorStream(listener: StreamListener, book = createCloseBook()) {
+export function startOperatorStream(listener: StreamListener, book = createTradeBook()) {
   let stopped = false;
   let current: WebSocket | null = null;
   let failures = 0;
@@ -100,43 +159,58 @@ export function startOperatorStream(listener: StreamListener, book = createClose
   let lastAt = 0;
   let lastCommand = 0;
   let latest: OperatorSnapshot | null = null;
-  let pending: CloseReceipt | undefined;
+  let pending: TradeReceipt | undefined;
   let deadline: number;
 
-  function finish(status: CloseReceipt['status'], reason: string) {
+  function finish(status: TradeReceipt['status'], reason: string) {
     if (!pending) return;
     const receipt = { ...pending, status, reason };
     if (status !== 'PENDING') {
       window.clearTimeout(deadline);
       pending = undefined;
     }
-    const key = ticketKey(receipt.target);
+    const key = reservationKey(receipt.target);
     if (status === 'REJECTED') book.blocked.delete(key);
     else book.blocked.set(key, receipt);
+    if (status === 'OPENED' && latest) observeEntries(book, latest);
     book.last = receipt;
     if (!stopped) listener.receipt(receipt);
   }
 
-  function close(expected: CloseTarget) {
-    if (!latest || !current || current.readyState !== WebSocket.OPEN || pending || book.blocked.has(ticketKey(expected))
-        || Date.now() - lastCommand < 2_250) return false;
-    const row = latest.portfolio.strategies.find(s => s.magic === expected.magic);
-    const position = row?.positions.find(p => p.positionTicket === expected.positionTicket);
-    const target = row && position && closeTarget(latest, row, position, Date.now());
-    if (!target || targetKey(target) !== targetKey(expected) || !globalThis.crypto?.randomUUID) return false;
-    const { magic, bindingId, positionTicket, lots, side } = target;
+  function submit(target: OpenTarget | CloseTarget) {
+    if (!current || current.readyState !== WebSocket.OPEN || pending || book.blocked.has(reservationKey(target))
+        || Date.now() - lastCommand < 2_250 || !globalThis.crypto?.randomUUID) return false;
+    const { magic, bindingId, lots, side } = target;
+    const action = 'positionTicket' in target
+      ? { type: 'close', positionTicket: target.positionTicket }
+      : { type: 'open', price: target.price, stopLoss: target.stopLoss, takeProfit: target.takeProfit };
     const requestId = crypto.randomUUID();
     lastCommand = Date.now();
     pending = { requestId, target, status: 'PENDING', reason: '等待服务端确认，尚未确认成交。' };
-    book.blocked.set(ticketKey(target), pending);
+    book.blocked.set(reservationKey(target), pending);
     book.last = pending;
     listener.receipt(pending);
     deadline = window.setTimeout(() => finish('UNKNOWN', '回报超时，请先核对柜台持仓和成交。'), 15_000);
     try {
-      current.send(JSON.stringify({ type: 'close', requestId, magic, bindingId, positionTicket, lots, side,
-        issuedUtc: new Date().toISOString() }));
+      current.send(JSON.stringify({ ...action, requestId, magic, bindingId, lots, side, issuedUtc: new Date().toISOString() }));
     } catch { finish('UNKNOWN', '发送状态未知，请先核对柜台持仓和成交。'); }
     return true;
+  }
+
+  function open(expected: OpenTarget) {
+    if (!latest) return false;
+    const row = latest.portfolio.strategies.find(s => s.magic === expected.magic);
+    const target = row && openTarget(latest, row, expected, Date.now());
+    return !!target && typeof target !== 'string' && target.bindingId === expected.bindingId &&
+      target.login === expected.login && target.symbol === expected.symbol && target.price === expected.price && submit(target);
+  }
+
+  function close(expected: CloseTarget) {
+    if (!latest) return false;
+    const row = latest.portfolio.strategies.find(s => s.magic === expected.magic);
+    const position = row?.positions.find(p => p.positionTicket === expected.positionTicket);
+    const target = row && position && closeTarget(latest, row, position, Date.now());
+    return !!target && targetKey(target) === targetKey(expected) && submit(target);
   }
 
   function disconnect() {
@@ -186,16 +260,19 @@ export function startOperatorStream(listener: StreamListener, book = createClose
         if (!frame) {
           try {
             const message = JSON.parse(event.data);
-            if (message.type !== 'execution' || !['PENDING', 'REJECTED', 'CLOSED', 'UNKNOWN'].includes(message.status)
+            if (message.type !== 'execution' || !['PENDING', 'REJECTED', 'OPENED', 'CLOSED', 'UNKNOWN'].includes(message.status)
                 || typeof message.reason !== 'string') return;
+            const success = message.status === 'OPENED' || message.status === 'CLOSED';
+            const matches = (r: TradeReceipt) => !success || ('positionTicket' in r.target) === (message.status === 'CLOSED');
             if (pending && message.requestId === pending.requestId) {
-              finish(message.status, message.reason.slice(0, 250));
-            } else if (message.status === 'CLOSED') {
+              if (matches(pending)) finish(message.status, message.reason.slice(0, 250));
+            } else if (success) {
               // A delayed confirmation can resolve a timeout, never reopen the ticket.
               for (const [key, old] of book.blocked) {
-                if (old.status !== 'UNKNOWN' || old.requestId !== message.requestId) continue;
-                const receipt = { ...old, status: 'CLOSED' as const, reason: message.reason.slice(0, 250) };
+                if (old.status !== 'UNKNOWN' || old.requestId !== message.requestId || !matches(old)) continue;
+                const receipt = { ...old, status: message.status, reason: message.reason.slice(0, 250) };
                 book.blocked.set(key, receipt);
+                if (latest) observeEntries(book, latest);
                 if (book.last?.requestId === receipt.requestId) {
                   book.last = receipt;
                   listener.receipt(receipt);
@@ -208,6 +285,7 @@ export function startOperatorStream(listener: StreamListener, book = createClose
         if (frame.seq <= seq) return;
         const first = seq === 0;
         latest = frame;
+        observeEntries(book, frame);
         seq = frame.seq;
         lastAt = Date.now();
         failures = 0;
@@ -246,5 +324,5 @@ export function startOperatorStream(listener: StreamListener, book = createClose
     window.removeEventListener('tx:session-ended', stop);
   }
   window.addEventListener('tx:session-ended', stop);
-  return { stop, close };
+  return { stop, open, close };
 }
