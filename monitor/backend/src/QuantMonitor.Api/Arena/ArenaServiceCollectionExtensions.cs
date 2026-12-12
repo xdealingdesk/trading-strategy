@@ -12,7 +12,7 @@ public static class ArenaServiceCollectionExtensions
     /// The arena: one quote book, one converter, one engine, one background loop (<see cref="ArenaEngineService"/>).
     /// Classes with a test constructor are registered with factories so the DI constructor is explicit.
     /// </summary>
-    public static IServiceCollection AddArenaServices(this IServiceCollection services)
+    public static IServiceCollection AddArenaServices(this IServiceCollection services, bool runPaperEngine = true)
     {
         services.TryAddSingleton(TimeProvider.System);
 
@@ -65,7 +65,7 @@ public static class ArenaServiceCollectionExtensions
 
         services.AddSingleton<ArenaEngineService>();
         services.AddSingleton<IArenaDiagnostics>(sp => sp.GetRequiredService<ArenaEngineService>());
-        services.AddHostedService(sp => sp.GetRequiredService<ArenaEngineService>());
+        if (runPaperEngine) services.AddHostedService(sp => sp.GetRequiredService<ArenaEngineService>());
         return services;
     }
 }

@@ -13,12 +13,12 @@
   running (MT5 allows one instance per data folder).
 
   Jobs come from -Jobs, a specific -Manifest, or all strategy manifests in deploy/. Catalog runs
-  default to Strategy Tester broker execution. Use -ExtraInputs @{InpRunMode=1} for a Shadow comparison.
+  use the MT5 Strategy Tester order engine. Shadow ledger runs are historical archive records.
 
 .EXAMPLE
   .\Invoke-TxBacktest.ps1 -TerminalDir C:\MT5-Quant\TesterLab -Login 1234 -Server Broker-Demo -SymbolSuffix '.'
 .EXAMPLE
-  .\Invoke-TxBacktest.ps1 -TerminalDir D:\mt5\Portable -Login 1234 -Server Broker-Demo -Jobs @(@{ ea='TX_Grid_EA'; symbol='EURUSD'; tf='M15'; inputs=@{ InpRunMode=1 } })
+  .\Invoke-TxBacktest.ps1 -TerminalDir D:\mt5\Portable -Login 1234 -Server Broker-Demo -Jobs @(@{ ea='TX_EmaCross_EA'; symbol='XAUUSD.'; tf='H1'; inputs=@{ InpMagicNumber=20263010 } })
 #>
 [CmdletBinding()]
 param(
@@ -119,6 +119,10 @@ $rows = foreach ($job in $Jobs) {
     if ($job.magic) { $inputs['InpMagicNumber'] = $job.magic }
     if ($job.inputs) { foreach ($k in $job.inputs.Keys) { $inputs[$k] = $job.inputs[$k] } }
     foreach ($k in $ExtraInputs.Keys) { $inputs[$k] = $ExtraInputs[$k] }
+    if ($inputs.ContainsKey('InpRunMode') -and [int]$inputs['InpRunMode'] -ne 2) {
+        throw 'This runner requires native tester orders (InpRunMode=2).'
+    }
+    $inputs['InpRunMode'] = 2
     $jobDeposit = $Deposit
     if (-not $depositSpecified -and $inputs.ContainsKey('InpAllocatedCapital')) { $jobDeposit = [double]$inputs['InpAllocatedCapital'] }
     if ($jobDeposit -le 0 -or ($ExtraInputs.ContainsKey('InpAllocatedCapital') -and [double]$ExtraInputs['InpAllocatedCapital'] -ne $jobDeposit)) {

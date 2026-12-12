@@ -152,10 +152,13 @@ try {
             $expLogin = $cfg.Login
             if (-not $expServer -and -not $cfg.ServerIsAddress) { $expServer = $cfg.Server }
         }
-        else { Write-TxLog "start config unreadable ($cfgError): host telemetry is matched by magic only" }
+        else { throw "Cannot verify the quote host login: $cfgError" }
         $lib = Read-TxJson -Path $Manifest
         $magics = @($lib.instances | Where-Object { $_.magic -and -not ($_.PSObject.Properties['enabled'] -and -not $_.enabled) } | ForEach-Object { [long]$_.magic })
-        if ($magics.Count -eq 0) { throw "no strategy instance with a magic in $Manifest" }
+        if ($magics.Count -or @($lib.instances).Count -ne 1 -or $lib.instances[0].ea -cne 'TX_MarketFeed_EA' -or $lib.instances[0].utility -ne $true) {
+            throw 'The quote host must contain exactly the MarketFeed utility.'
+        }
+        if (!$cfg -or $AllowAlgoTrading) { throw 'Quote host requires a verified login and disabled trading.' }
     }
 
     if ($procs.Count -eq 0) {
@@ -173,12 +176,12 @@ try {
     $startedUtc = $procs[0].CreationDate.ToUniversalTime()
     foreach ($p in $procs) { if ($p.CreationDate.ToUniversalTime() -lt $startedUtc) { $startedUtc = $p.CreationDate.ToUniversalTime() } }
     $uptimeMin = ([datetime]::UtcNow - $startedUtc).TotalMinutes
-    $verdictArgs = @{ TelemetryDir = $TelemetryDir; Magics = $magics; ExpectedLogin = $expLogin; ExpectedServer = $expServer; EvidenceSinceUtc = $startedUtc }
     if ($dedicated) {
-        $verdictArgs['ExpectedStrategyId'] = $StrategyId
-        if (-not $AllowAlgoTrading) { $verdictArgs['ForbidLive'] = $true }
+        $v = Get-TxTelemetryVerdict -TelemetryDir $TelemetryDir -Magics $magics -ExpectedLogin $expLogin -ExpectedServer $expServer `
+            -ExpectedStrategyId $StrategyId -EvidenceSinceUtc $startedUtc -RequireLive:$AllowAlgoTrading -ForbidLive:(-not $AllowAlgoTrading)
+    } else {
+        $v = Get-TxFeedVerdict $TelemetryDir $expLogin $expServer $startedUtc
     }
-    $v = Get-TxTelemetryVerdict @verdictArgs
     if ($v.Mismatches.Count -gt 0) {
         $close = $dedicated -and ([bool]$AllowAlgoTrading -or $v.ReportsLive)
         Suspend-TxWatch ("telemetry does not match the binding: " + ($v.Mismatches -join '; ')) $close $procs

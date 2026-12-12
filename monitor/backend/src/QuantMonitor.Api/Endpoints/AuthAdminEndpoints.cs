@@ -32,7 +32,7 @@ public static class AuthAdminEndpoints
                 supabaseAuth = auth.RequireSupabaseAuth,
                 apiKeyAuth = auth.RequireApiKey,
                 allowAnonymous = !auth.AnyAuthEnabled && (env.IsDevelopment() || monitor.AllowAnonymous),
-                publicArenaRead = !auth.AnyAuthEnabled || auth.AllowPublicArenaRead
+                publicArenaRead = !monitor.OwnerDesk.Enabled && (!auth.AnyAuthEnabled || auth.AllowPublicArenaRead)
             });
         }).AllowAnonymous();
 

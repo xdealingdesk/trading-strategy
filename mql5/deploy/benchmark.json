@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "note": "Offline MT5 Strategy Tester benchmark. Matching risk and session inputs allow comparison to the active TrendPullback account.",
+  "defaults": {
+    "inputs": {
+      "InpAllocatedCapital": 10000,
+      "InpSizingMode": 1,
+      "InpRiskPct": 0.25,
+      "InpDailyLossPct": 1.5,
+      "InpMaxDrawdownPct": 8,
+      "InpFridayFlat": true,
+      "InpServerGmtWinter": 2
+    }
+  },
+  "instances": [
+    {
+      "ea": "TX_EmaCross_EA",
+      "id": "tx-ema-cross",
+      "symbol": "XAUUSD",
+      "tf": "H1",
+      "magic": 20263010,
+      "inputs": {
+        "InpMaxSpreadPoints": 65,
+        "InpSlippagePoints": 10,
+        "InpNoOvernight": false
+      }
+    }
+  ]
+}

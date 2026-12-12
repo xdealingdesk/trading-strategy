@@ -1,44 +1,11 @@
 <#
 .SYNOPSIS
-  Install one approved EA on its dedicated MT5 account and portable terminal, as bound in deploy\accounts.json.
-  SHADOW by default; LIVE only with explicit human switches.
-
+  Bind a single native EA to its broker execution account.
 .DESCRIPTION
-  One account = one terminal = one EA instance. The binding (login, server, group, terminal, start config,
-  profile, task) comes from accounts.json; the EA's symbol, timeframe, magic and inputs from the instance
-  manifest it names (forward-candidates.json, gold-strategies.json). Steps:
-
-    1. checks: runs as SYSTEM; every deploy manifest valid; approved EX5 hash; the broker start config exists,
-       only SYSTEM and Administrators can read it, and its login and server equal the binding (its password is
-       read by Start-TxHost.ps1 into a restricted launch file, never printed); terminal present; no other
-       terminal reports this magic; a mode change requires a fresh matching EA ledger with both risk locks clear,
-       an empty SHADOW/EA book, and a connected account-wide broker query with zero positions and pending orders;
-    2. stops the terminal with a watchdog hold, copies the EX5 into MQL5\Experts\TradingX-Approved (a plain
-       folder, so a library rebuild through the TradingX junction cannot swap the running binary), writes a
-       one-chart profile and starts the terminal;
-    3. waits for the EA's own heartbeat: login, server, magic, strategy id, symbol, timeframe, run mode, live
-       unlock and algo-trading flags must match the requested mode;
-    4. registers the per-account watchdog task (Watch-TxHost.ps1 with login, server, magic and strategy id) and
-       records the binding in <terminal>\tx_binding.json (no secrets);
-    5. leaves preflight refusals running; on a shutdown-state conflict restores the source profile. Failures
-       after the target installation starts leave the terminal stopped with a hold.
-
-  SHADOW (default): InpRunMode=1, InpAllowLiveTrading=false, InpAllowedAccount=<login>, EA algo trading off,
-  terminal algo trading off: no order can leave the terminal.
-
-  LIVE needs every one of: -Live and -AllowLiveTrading; -ConfirmTestGroup typed equal to the binding's MT5 group
-  (as checked in the Manager), which must be listed in test_groups; -ApprovedBy (who approved it); and a verified
-  SHADOW install of the same build on this binding (tx_binding.json). Then InpRunMode=2, InpAllowLiveTrading=true,
-  InpAllowedAccount=<login>, algo trading on for the EA, the terminal and the watchdog's restarts.
-
-  Every run (requested / verified / failed) is appended to %ProgramData%\TradingX\tx_account_audit.jsonl with
-  who and when, and verified or failed installs go to the Application event log (source TradingX).
-  -WhatIf runs every check it can and prints the plan without touching the terminal, files or tasks.
-
-.EXAMPLE
-  .\Install-TxStrategyAccount.ps1 -Login 500090 -ExpectedHash <sha256> -WhatIf
-.EXAMPLE
-  .\Install-TxStrategyAccount.ps1 -Login 500090 -ExpectedHash <sha256> -Live -AllowLiveTrading -ConfirmTestGroup 'GR\Test\STP_TEST' -ApprovedBy 'name' -Reason 'ticket'
+  Supply an approved EX5 hash, account group, operator and explicit LIVE permissions. The production installer
+  checks the running broker session and account-wide positions and orders. On replacement it validates the
+  old binding, both risk locks, and the EA's flushed ledger before changing the chart. Historical SHADOW state
+  is archived outside the active telemetry folder. LIVE reinstalls retain their risk and execution state.
 #>
 [CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
 param(
@@ -81,7 +48,7 @@ if ($dryRun -and -not (Test-TxIsSystem)) { $problems.Add('not running as SYSTEM'
 foreach ($t in @($ApprovedBy, $Reason, $ConfirmTestGroup)) {
     if ($t -match "[`r`n]" -or $t.Length -gt 200) { throw '-ApprovedBy, -Reason and -ConfirmTestGroup are single lines of at most 200 characters.' }
 }
-if ($AllowLiveTrading -and -not $Live) { throw '-AllowLiveTrading works only together with -Live.' }
+if (-not $Live) { throw 'Production account installation requires -Live and -AllowLiveTrading.' }
 if ($Live -and -not $AllowLiveTrading) { throw 'LIVE needs two explicit switches: -Live and -AllowLiveTrading.' }
 if ($Live -and -not $ConfirmTestGroup.Trim()) { throw "LIVE needs -ConfirmTestGroup: type the account's MT5 group as checked in the Manager." }
 if ($Live -and -not $ApprovedBy.Trim()) { throw 'LIVE needs -ApprovedBy: the person who approved the switch to LIVE.' }
@@ -161,26 +128,19 @@ if (Test-Path -LiteralPath $statePath) { $stateLines = [IO.File]::ReadAllLines($
 $hasInstall = (Test-Path -LiteralPath (Join-Path $terminal "MQL5\Profiles\Charts\$($b.Profile)")) -or
     (Test-Path -LiteralPath $markerPath) -or (Test-Path -LiteralPath $statePath)
 $sourceMode = $null
-try { $sourceMode = Get-TxInstalledMode $marker $current $stateLines $hasInstall } catch { Assert-TxCheck $false $_.Exception.Message }
-$switching = $sourceMode -and $sourceMode -cne $mode
-if ($switching) {
-    try {
+try {
+    $sourceMode = Get-TxInstalledMode $marker $current $stateLines $hasInstall
+    if ($sourceMode) {
         Assert-TxSwitchLedger $b $marker $current $stateLines $sourceMode (Get-Item -LiteralPath $hbPath).LastWriteTimeUtc ([datetime]::UtcNow)
-        Assert-TxBrokerFlat -TerminalDir $terminal -Login $Login -Server $b.Server
-    } catch { Assert-TxCheck $false $_.Exception.Message }
-}
-if ($Live) {
-    $shadowOk = $marker -and ([long]$marker.login -eq $Login) -and ([long]$marker.magic -eq $b.Magic) -and ("$($marker.ea)" -ceq $b.Ea) -and
-        ("$($marker.hash)" -eq $ExpectedHash) -and ($marker.verified -eq $true) -and ("$($marker.mode)" -in @('SHADOW', 'LIVE'))
-    Assert-TxCheck $shadowOk 'LIVE needs a verified SHADOW install of this build on this account first: install without -Live, review the shadow record, then switch.'
-    if ($shadowOk) { Write-Output ("shadow   verified {0} as {1} (build {2}...)" -f $marker.verified_utc, $marker.mode, $ExpectedHash.Substring(0, 12)) }
-}
+    }
+    Assert-TxBrokerFlat -TerminalDir $terminal -Login $Login -Server $b.Server
+} catch { Assert-TxCheck $false $_.Exception.Message }
+$archiveOld = $sourceMode -and $sourceMode -cne $mode
 
 #--- 4. plan -----------------------------------------------------------------------------------------------------
-$overrides = @{ InpRunMode = 1; InpAllowLiveTrading = $false; InpAllowedAccount = $Login }
-$expertMode = 0
-if ($Live) { $overrides = @{ InpRunMode = 2; InpAllowLiveTrading = $true; InpAllowedAccount = $Login }; $expertMode = 1 }
-$algo = if ($Live) { 'on' } else { 'off' }
+$overrides = @{ InpRunMode=2; InpAllowLiveTrading=$true; InpAllowedAccount=$Login; InpAllowedServer=$b.Server }
+$expertMode = 1
+$algo = 'on'
 Write-Output ("binding  login {0} on {1}, group {2}" -f $Login, $b.Server, $b.Group)
 Write-Output ("ea       {0} (id {1}) on {2} {3}, magic {4}, from {5}" -f $b.Ea, $b.Id, $symbol, $b.Tf, $b.Magic, $b.InstancesFile)
 Write-Output ("terminal {0}, profile {1}, task {2}" -f $terminal, $b.Profile, $b.Task)
@@ -220,7 +180,7 @@ $stopAt = [datetime]::UtcNow
 $stopLog = @(& powershell.exe @ps $stop -TerminalDir $terminal -Hold)
 $stopCode = $LASTEXITCODE
 $stopLog | ForEach-Object { Write-Output "stop: $_" }
-if ($switching) {
+if ($sourceMode) {
     # Catch a fill or risk trip between preflight and exit, before touching the source chart, binary or task.
     try {
         if ($stopCode -ne 0 -or @($stopLog -match '^PID \d+: graceful ').Count -ne 1 -or @($stopLog -match '^PID ').Count -ne 1) {
@@ -245,6 +205,17 @@ if ($switching) {
 }
 try {
     if ($stopCode -ne 0) { throw 'Could not stop the dedicated terminal.' }
+    if ($archiveOld) {
+        $archive = Join-Path $env:ProgramData ("TradingX\archive\account-{0}-{1}-{2}" -f $Login,$b.Magic,[guid]::NewGuid().ToString('N'))
+        New-TxRestrictedDirectory -Path $archive
+        $beforeMagic = $b.Magic
+        foreach ($name in @("tx_state_$beforeMagic.txt","tx_strategy_$beforeMagic.json","tx_signals_$beforeMagic.csv","tx_trades_$beforeMagic.csv")) {
+            $source = Join-Path $TelemetryDir $name
+            if (Test-Path -LiteralPath $source) { Move-Item -LiteralPath $source -Destination (Join-Path $archive $name) }
+        }
+        Copy-Item -LiteralPath $markerPath -Destination (Join-Path $archive 'previous-binding.json')
+        $audit['source_archive'] = $archive
+    }
     New-Item -ItemType Directory -Force -Path $expertDir | Out-Null
     if ([System.IO.Path]::GetFullPath($Binary) -ine [System.IO.Path]::GetFullPath($dest)) { Copy-Item -LiteralPath $Binary -Destination $dest -Force }
     if ((Get-TxSha256 -Path $dest) -ne $ExpectedHash) { throw 'Installed EX5 hash mismatch.' }

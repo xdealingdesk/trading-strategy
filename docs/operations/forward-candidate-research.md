@@ -1,5 +1,7 @@
 # Golden River 三个 EA 的回测筛选与前向观察
 
+本文为原三份候选策略的历史筛选记录。当前生产与基准策略见[现金策略手册](owner-cash.md)。
+
 ## 研究依据
 
 [高确信] 2017 年 World Cup 期货组冠军 Stefano Serafini 在访谈中介绍了自己同时运行时段偏差、突破、反转和波段策略。公开材料能核对排名与交易思路，未披露足以还原冠军账户的源码、参数和逐笔账本。本项目据此独立实现三个可单独检验的假设。用户提到的「FOMO」无法仅凭这个名称唯一定位。FTMO 的 World of Trading 活动另有自己的比赛规则。[World Cup 历届成绩](https://www.worldcupchampionships.com/world-cup-trading-championship-historical-standings) · [Serafini 访谈](https://ungeracademy.com/blog/trading-hero-stefano-serafini) · [FTMO 活动条款](https://ftmo.com/wp-content/uploads/2024/11/World-of-Trading-Contest-Terms.pdf)

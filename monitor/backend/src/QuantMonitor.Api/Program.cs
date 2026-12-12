@@ -13,6 +13,7 @@ using QuantMonitor.Api.Endpoints;
 using QuantMonitor.Api.Hubs;
 using QuantMonitor.Api.Library;
 using QuantMonitor.Api.Security;
+using QuantMonitor.Api.Operator;
 using QuantMonitor.Api.Services;
 using QuantMonitor.Api.Storage;
 
@@ -35,6 +36,8 @@ builder.Host.UseWindowsService(opts => opts.ServiceName = "QuantMonitorApi");
 
 // Load optional gitignored local override file for production Manager credentials
 builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: true);
+
+builder.Configuration.AddJsonFile("appsettings.Operator.json", optional: true, reloadOnChange: false);
 
 builder.Services.Configure<MonitorOptions>(builder.Configuration.GetSection(MonitorOptions.SectionName));
 builder.Services.Configure<ArenaOptions>(builder.Configuration.GetSection(ArenaOptions.SectionName));
@@ -60,7 +63,7 @@ builder.Services.AddSingleton<Mt5AccountPoolStore>();
 builder.Services.AddSingleton<SupabaseJwtVerifier>();
 builder.Services.AddSingleton<StrategyVisibility>();
 builder.Services.AddStrategyLibrary();   // before AddArenaServices: provides the trench signals and broker contracts
-builder.Services.AddArenaServices();
+builder.Services.AddArenaServices(runPaperEngine: false);
 
 // Strictly read-only data source selected by Monitor:Mode. An unknown mode never falls back to the simulator.
 builder.Services.AddSingleton<RealMt5BridgeDataSource>();
@@ -76,6 +79,10 @@ builder.Services.AddSingleton<IMt5MonitorDataSource>(sp =>
         $"Monitor:Mode '{options.Mode}' is not a known mode. Use one of: Demo, Live, RealMt5.");
 });
 
+builder.Services.AddSingleton<OwnerDeskReader>();
+builder.Services.AddSingleton<OwnerDeskHealthService>();
+builder.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<IOptions<MonitorOptions>>().Value.OwnerDesk.Enabled
+    ? sp.GetRequiredService<OwnerDeskHealthService>() : sp.GetRequiredService<ArenaEngineService>());
 builder.Services.AddHostedService<LiveBroadcastService>();
 builder.Services.AddHostedService<LiveQuoteBridgeService>();
 
@@ -162,12 +169,20 @@ app.UseAuthorization();
 app.UseRateLimiter();
 
 app.MapAuthAndAdminEndpoints();
-app.MapMonitorEndpoints();
-app.MapArenaEndpoints();
-app.MapLibraryEndpoints();
-
-// SignalR hub: same authentication as the REST API (token via ?access_token= for WebSockets).
-app.MapHub<StrategyMonitorHub>("/hub/strategies").RequireAuthorization();
+if (app.Services.GetRequiredService<IOptions<MonitorOptions>>().Value.OwnerDesk.Enabled)
+{
+    app.MapOwnerDeskEndpoints();
+    // Research reports predate production account bindings and carry no account-holder information.
+    app.MapGet("/api/library/backtests", (StrategyLibraryReader reader) => Results.Ok(reader.GetArchive()))
+        .RequireAuthorization(TxAuth.PublicArenaReadPolicy);
+}
+else
+{
+    app.MapMonitorEndpoints();
+    app.MapArenaEndpoints();
+    app.MapLibraryEndpoints();
+    app.MapHub<StrategyMonitorHub>("/hub/strategies").RequireAuthorization();
+}
 
 app.Run();
 

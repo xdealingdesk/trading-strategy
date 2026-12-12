@@ -80,6 +80,22 @@ public static class MonitorStartupValidator
             errors.Add($"Arena:ZeroOvernightCutoff:TimeZone '{arena.ZeroOvernightCutoff.TimeZone}' is not a known time zone.");
         }
 
+        if (monitor.OwnerDesk.Enabled)
+        {
+            var desk = monitor.OwnerDesk;
+            if (!monitor.Auth.RequireApiKey && monitor.AdminUserIds.Count == 0 && monitor.AdminEmails.Count == 0)
+                errors.Add("OwnerDesk needs an explicitly authorized operator identity.");
+            if (!monitor.IsLiveMode || !monitor.Auth.AnyAuthEnabled || string.IsNullOrWhiteSpace(desk.Group) ||
+                string.IsNullOrWhiteSpace(desk.Server) || desk.Currency != "USD" || desk.HistoryFromUtc == default)
+                errors.Add("OwnerDesk requires authenticated Live Manager data, an exact server and group, USD and a history origin.");
+            if (desk.Strategies.Count == 0 || desk.Strategies.Select(b=>b.Login).Distinct().Count() != desk.Strategies.Count ||
+                desk.Strategies.Select(b=>b.Magic).Distinct().Count() != desk.Strategies.Count ||
+                desk.Strategies.Any(b=> b.Login == 0 || b.Magic <= 0 || b.FundingDealTicket == 0 ||
+                    string.IsNullOrWhiteSpace(b.Symbol) || string.IsNullOrWhiteSpace(b.Timeframe) || string.IsNullOrWhiteSpace(b.Name) ||
+                    string.IsNullOrWhiteSpace(b.StrategyId) || b.EffectiveFromUtc <= desk.HistoryFromUtc))
+                errors.Add("OwnerDesk requires unique funded strategy accounts, distinct magics and complete binding identities.");
+        }
+
         return errors;
     }
 

@@ -16,6 +16,7 @@ const user = (uid: string | null | undefined, ...rest: readonly unknown[]) =>
   [USER_SCOPE, uid || ANON, ...rest] as const;
 
 export const qk = {
+  operatorPortfolio: (uid: string) => user(uid, 'operator-portfolio'),
   // ---- public ----
   me: (sessionUserId: string | null | undefined) => ['auth-me', sessionUserId || ANON] as const,
   config: () => ['arena-config'] as const,

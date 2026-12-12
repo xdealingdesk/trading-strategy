@@ -10,7 +10,7 @@ $argsForExport = @{
     SymbolSuffix='.'; TelemetryDir=$root
 }
 $row = [ordered]@{
-    Status='OK'; Magic='20262101'; EA='TX_GoldS1_EA'; Symbol='XAUUSD.'; TF='M30'; Mode='TESTER'
+    Status='OK'; Magic='20263230'; EA='TX_TrendPullback_EA'; Symbol='XAUUSD.'; TF='H1'; Mode='TESTER'
     From='2025.01.01'; To='2026.01.01'; Trades=1; Wins=0; Net=-5; Floating=0; PF=0; MaxDD=0.1
     Halted=0; Model=1; Deposit=10000; InputsSha256=''; ExpertSha256=''; Leverage=''
 }
@@ -27,14 +27,14 @@ try {
     Publish-Row
     $results = (Get-Content -LiteralPath $output -Raw | ConvertFrom-Json).results
     if ($results.Count -ne 3) { throw 'Legacy and versioned backtests must survive without duplicating reruns' }
-    if ($results[-1].strategyId -ne 'gold-s1-supertrend-ema') { throw 'EA identity lost' }
+    if ($results[-1].strategyId -ne 'tx-trend-pullback') { throw 'EA identity lost' }
 
     . (Join-Path $tools 'TxTesterReport.ps1')
     $native = Join-Path $root 'terminal.htm'
     $row.Model = 4
-    $table = '<tr><td>Expert:</td><td>TX_GoldS1_EA</td></tr><tr><td>Symbol:</td><td>XAUUSD.</td></tr>
-        <tr><td>Period:</td><td>M30 (2025.01.01 - 2026.01.01)</td></tr><tr><td>Leverage:</td><td>1:500</td></tr>
-        <tr><td></td><td>InpMagicNumber=20262101</td></tr><tr><td>Currency:</td><td>USD</td></tr>
+    $table = '<tr><td>Expert:</td><td>TX_TrendPullback_EA</td></tr><tr><td>Symbol:</td><td>XAUUSD.</td></tr>
+        <tr><td>Period:</td><td>H1 (2025.01.01 - 2026.01.01)</td></tr><tr><td>Leverage:</td><td>1:500</td></tr>
+        <tr><td></td><td>InpMagicNumber=20263230</td></tr><tr><td>Currency:</td><td>USD</td></tr>
         <tr><td>Initial Deposit:</td><td>10 000.00</td></tr><tr><td>Total Net Profit:</td><td>-5.00</td></tr>
         <tr><td>History Quality:</td><td>QUALITY</td></tr>'
     foreach ($case in @(@('100%', $false, $false), @('0% real ticks', $false, $false),

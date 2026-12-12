@@ -182,6 +182,7 @@ function Get-TxTelemetryVerdict {
         [string]$ExpectedServer = '',
         [string]$ExpectedStrategyId = '',
         [switch]$ForbidLive,
+        [switch]$RequireLive,
         [datetime]$EvidenceSinceUtc = [datetime]::MinValue
     )
     $newestOk = [datetime]::MinValue
@@ -205,6 +206,9 @@ function Get-TxTelemetryVerdict {
         if ($ExpectedLogin -gt 0 -and $login -gt 0 -and $login -ne $ExpectedLogin) { $problems += "login $login" }
         if ($ExpectedServer -and $server -and $server -ne $ExpectedServer.Trim()) { $problems += "server '$server'" }
         if ($ExpectedStrategyId -and "$($j.strategy_id)" -cne $ExpectedStrategyId) { $problems += "strategy '$($j.strategy_id)'" }
+        if ($RequireLive -and ($runMode -cne 'LIVE' -or $j.real_account_unlocked -ne $true -or $j.ea_algo_allowed -ne $true -or $j.terminal_algo_allowed -ne $true)) {
+            $problems += 'broker execution flags do not match the LIVE binding'
+        }
         if ($ForbidLive -and $runMode -eq 'LIVE') { $problems += 'run_mode LIVE on a SHADOW binding' }
         if ($problems.Count -gt 0) {
             if ($fresh) { $mismatches.Add(("tx_strategy_{0}.json reports {1}" -f $m, ($problems -join ', '))) }
@@ -219,6 +223,25 @@ function Get-TxTelemetryVerdict {
         Files = $files; Unknown = $unknown; NewestOkUtc = $newestOk; AgeMinutes = $age
         Mismatches = $mismatches.ToArray(); ReportsLive = $reportsLive
     }
+}
+
+# Validate publisher identity via the specification and liveness via both timer-written files.
+function Get-TxFeedVerdict([string]$TelemetryDir, [long]$Login, [string]$Server, [datetime]$StartedUtc) {
+    $issues = @()
+    $age = [double]::PositiveInfinity
+    $spec = Get-Item -LiteralPath (Join-Path $TelemetryDir 'tx_market_symbols.json') -ErrorAction SilentlyContinue
+    $quote = Get-Item -LiteralPath (Join-Path $TelemetryDir 'tradingx_live_quotes.json') -ErrorAction SilentlyContinue
+    if ($spec -and $quote -and $spec.LastWriteTimeUtc -ge $StartedUtc -and $quote.LastWriteTimeUtc -ge $StartedUtc) {
+        $identity = $null
+        try { $identity = Read-TxJson $spec.FullName } catch {}
+        if ($identity -and [long]$identity.login -gt 0 -and $identity.server) {
+            if ([long]$identity.login -ne $Login -or ($Server -and $identity.server -ine $Server)) { $issues += 'Feed account or broker server disagrees with the binding.' }
+            elseif (@($identity.symbols).Count -gt 0) {
+                $age = ([datetime]::UtcNow - @($spec.LastWriteTimeUtc,$quote.LastWriteTimeUtc | Sort-Object)[0]).TotalMinutes
+            }
+        }
+    }
+    return [pscustomobject]@{ Mismatches=$issues; AgeMinutes=$age; ReportsLive=$false; Files=@($spec,$quote|Where-Object {$_}).Count }
 }
 
 #--- deploy manifests ---------------------------------------------------------------------------------------------

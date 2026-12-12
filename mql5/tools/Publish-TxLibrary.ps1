@@ -98,6 +98,8 @@ if (`$h -ne '$hash') { throw "package hash mismatch: `$h" }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 `$a = [System.IO.Compression.ZipFile]::OpenRead(`$zip)
 try {
+  `$names = @(`$a.Entries | Where-Object { `$_.FullName -match '^mql5/deploy/[^/]+\.json$' } | ForEach-Object Name)
+  if ('accounts.json' -notin `$names -or 'library.json' -notin `$names) { throw 'Incomplete deployment catalog.' }
   foreach (`$e in `$a.Entries) {
     `$dest = Join-Path '$RemoteRoot' (`$e.FullName -replace '/', '\')
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent `$dest) | Out-Null
@@ -106,6 +108,11 @@ try {
     # the "EX5 newer than before" check of Build-TxLibrary.ps1
     [System.IO.File]::SetLastWriteTimeUtc(`$dest, [datetime]::UtcNow)
   }
+  . '$RemoteRoot\mql5\tools\TxReleaseManifest.ps1'
+  `$archive = Join-Path '$RemoteRoot\archive' ([guid]::NewGuid().ToString('N'))
+  Move-TxObsoleteManifests '$RemoteRoot\mql5\deploy' `$names (Join-Path `$archive 'deploy')
+  `$eaNames = @(`$a.Entries | Where-Object { `$_.FullName -match '^mql5/Experts/TradingX/[^/]+\.mq5$' } | ForEach-Object Name)
+  Move-TxObsoleteExperts '$RemoteRoot\mql5\Experts\TradingX' `$eaNames (Join-Path `$archive 'experts')
   "unpacked `$(`$a.Entries.Count) files to $RemoteRoot\mql5 (sha256 ok)"
 } finally { `$a.Dispose() }
 Remove-Item '$RemoteRoot\upload' -Recurse -Force

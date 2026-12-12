@@ -5,6 +5,7 @@ using QuantMonitor.Api.Analytics;
 using QuantMonitor.Api.Arena;
 using QuantMonitor.Api.Configuration;
 using QuantMonitor.Api.Models;
+using QuantMonitor.Api.Operator;
 
 #if MT5_MANAGER_SDK
 using MetaQuotes.MT5CommonAPI;
@@ -55,6 +56,9 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         IReadOnlyList<OpenPositionDto> OpenPositions,
         int Leverage);
 
+    private volatile IReadOnlyDictionary<ulong, BrokerBook> _ownerBooks = new Dictionary<ulong, BrokerBook>();
+    internal IReadOnlyDictionary<ulong, BrokerBook> OwnerBooks =>
+        _connected ? _ownerBooks : System.Collections.Immutable.ImmutableDictionary<ulong, BrokerBook>.Empty;
     private volatile Dictionary<string, CachedStrategyBundle> _bundles = new(StringComparer.OrdinalIgnoreCase);
     private volatile List<string> _brokerSymbols = [];
     private readonly ConcurrentDictionary<string, string> _brokerToArenaSymbol = new(StringComparer.OrdinalIgnoreCase);
@@ -721,13 +725,15 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         try
         {
             MTRetCode uRes;
-            if (cfg.ExplicitLogins.Count > 0)
+            var requested = _options.OwnerDesk.Enabled
+                ? _options.OwnerDesk.Strategies.Select(b => b.Login).ToArray() : cfg.ExplicitLogins.ToArray();
+            if (requested.Length > 0)
             {
-                uRes = _manager.UserGetByLogins(cfg.ExplicitLogins.ToArray(), userArray);
+                uRes = _manager.UserGetByLogins(requested, userArray);
                 if (uRes != MTRetCode.MT_RET_OK || userArray.Total() == 0)
                 {
                     userArray.Clear();
-                    uRes = _manager.UserRequestByLogins(cfg.ExplicitLogins.ToArray(), userArray);
+                    uRes = _manager.UserRequestByLogins(requested, userArray);
                 }
             }
             else
@@ -778,6 +784,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         if (logins.Length == 0)
         {
             _bundles = new Dictionary<string, CachedStrategyBundle>(StringComparer.OrdinalIgnoreCase);
+            _ownerBooks = new Dictionary<ulong, BrokerBook>();
             return;
         }
 
@@ -834,6 +841,8 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
                 ? Math.Max(0, toUnix - historyDays * 86_400L)
                 : Math.Max(0, _lastDealSyncServerUnix - 600L);
 
+            if (needFullDealPull && _options.OwnerDesk.Enabled)
+                fromUnix = Math.Min(fromUnix, _options.OwnerDesk.HistoryFromUtc.ToUnixTimeSeconds() - 86400);
             var dealArray = _manager.DealCreateArray();
             try
             {
@@ -941,6 +950,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
             .GroupBy(p => p.Login)
             .ToDictionary(g => g.Key, g => g.ToList());
 
+        var ownerBooks = new Dictionary<ulong, BrokerBook>();
         var defaultGoldSym = ResolveBrokerSymbol("XAUUSD");
         var nextBundles = new Dictionary<string, CachedStrategyBundle>(StringComparer.OrdinalIgnoreCase);
         var snapshotSeq = Interlocked.Increment(ref _snapshotSeq);
@@ -992,6 +1002,10 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
             }
 
             var snapshotComplete = accountFresh && positionsComplete && _dealHistoryLoaded && !_lastDealPullFailed && anchorStable;
+            if (_options.OwnerDesk.Enabled)
+                ownerBooks[login] = new BrokerBook(login, ResolveServerDisplayName(), userMeta.Group,
+                    LiveSnapshotRules.ResolveCurrency(userMeta.Group,currencyByGroup,_groupCurrency), nowUtc, snapshotComplete,
+                    acc0.Balance, acc0.Equity, loginDeals, loginPositions, accountFresh && positionsComplete);
             var (accountCapital, laterFlows) = TradeReconstructor.ExtractCapital(
                 loginDeals, TradeReconstructor.FallbackCapital(authBalance, realizedFromTrades));
 
@@ -1082,6 +1096,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
             }
         }
 
+        _ownerBooks = ownerBooks;
         _bundles = nextBundles;
         _initialSyncComplete = true;
         _lastBundleRebuildUtc = DateTimeOffset.UtcNow;

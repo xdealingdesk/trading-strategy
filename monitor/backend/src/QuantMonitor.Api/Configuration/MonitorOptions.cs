@@ -60,6 +60,8 @@ public sealed class MonitorOptions
     /// <summary>Pool mutations (POST/DELETE) allowed per administrator per minute.</summary>
     public int PoolMutationsPerMinute { get; set; } = 10;
 
+    public Operator.OwnerDeskOptions OwnerDesk { get; set; } = new();
+
     public AuthOptions Auth { get; set; } = new();
     public CorsOptions Cors { get; set; } = new();
     public Mt5ManagerOptions Mt5Manager { get; set; } = new();

@@ -140,7 +140,7 @@ public sealed class TradingXAuthHandler(
     /// </summary>
     internal static bool IsAdministrator(MonitorOptions monitor, SupabasePrincipal principal)
     {
-        if (string.Equals(principal.AppRole, "admin", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!monitor.OwnerDesk.Enabled && string.Equals(principal.AppRole, "admin", StringComparison.OrdinalIgnoreCase)) return true;
 
         if (monitor.AdminUserIds.Any(id => string.Equals(id?.Trim(), principal.UserId, StringComparison.OrdinalIgnoreCase)))
             return true;

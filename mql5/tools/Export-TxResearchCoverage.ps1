@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'TxBacktestCatalog.ps1')
-if (!$Manifest) { $Manifest = Join-Path (Split-Path $PSScriptRoot) 'deploy\research.json' }
+if (!$Manifest) { $Manifest = Join-Path (Split-Path $PSScriptRoot) 'deploy\benchmark.json' }
 $catalog = @{}
 foreach ($i in Get-TxBacktestInstances -Manifest $Manifest) { $catalog[[string]$i.magic] = $i }
 $seen = @{}
@@ -57,10 +57,21 @@ foreach ($group in ($gaps | Group-Object sourceKey)) {
 New-Item -ItemType Directory -Force -Path $TelemetryDir | Out-Null
 $path = Join-Path $TelemetryDir 'tx_research_coverage.json'
 $tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+$lock = [IO.File]::Open("$path.lock", 'OpenOrCreate', 'ReadWrite', 'None')
 try {
+    if ([IO.File]::Exists($path)) {
+        $previous = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+        if ($previous.schema -ne 1 -or $null -eq $previous.items) { throw 'Invalid existing research coverage archive.' }
+        foreach ($item in @($previous.items)) {
+            if (!$catalog.ContainsKey([string]$item.magic)) { $items.Add($item) }
+        }
+    }
     $json = ConvertTo-Json -InputObject ([ordered]@{schema=1; items=$items.ToArray()}) -Depth 5
     [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
     if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [System.Management.Automation.Language.NullString]::Value) }
     else { [IO.File]::Move($tmp, $path) }
-} finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+} finally {
+    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+    $lock.Dispose()
+}
 Write-Output "$($items.Count) research data gaps -> $path"

@@ -24,6 +24,8 @@ public sealed class TxStrategyFile
     public string? RiskClass { get; set; }
     public string? RunMode { get; set; }
     public long Login { get; set; }
+    public string? Server { get; set; }
+    public bool? RealAccountUnlocked { get; set; }
     /// <summary>MT5 trade mode of the account: "DEMO" | "CONTEST" | "REAL" (not an identifier).</summary>
     public string? AccountMode { get; set; }
     public string? Symbol { get; set; }

@@ -1,20 +1,4 @@
-<#
-.SYNOPSIS
-  Attach one approved candidate to its dedicated forward account (988812497/8/9). Thin wrapper around
-  Install-TxStrategyAccount.ps1, kept so the documented forward commands keep working.
-
-.DESCRIPTION
-  SHADOW by default (it used to unlock live trading unconditionally). The binding (terminal, start config,
-  profile, task, server, symbol suffix) comes from deploy\accounts.json and the EA's inputs from
-  forward-candidates.json. The approved EX5 is the binding's 'binary' (the main library build); -Binary, or
-  -Root for a research tree that holds <Root>\mql5\Experts\TradingX\<ea>.ex5, picks another one. -Server and
-  -SymbolSuffix are checked against the binding. LIVE needs the same explicit human switches as
-  Install-TxStrategyAccount.ps1 (-Live -AllowLiveTrading -ConfirmTestGroup -ApprovedBy, after a verified
-  SHADOW install of the same build). -WhatIf prints the plan only.
-
-.EXAMPLE
-  .\Install-TxForwardAccount.ps1 -Login 988812497 -ExpertName TX_TrendPullback_EA -ExpectedHash <sha256> -WhatIf
-#>
+<# Compatibility entry point for the dedicated broker execution installer. #>
 [CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
 param(
     [Parameter(Mandatory)][ValidateRange(1, 9223372036854775807)][long]$Login,

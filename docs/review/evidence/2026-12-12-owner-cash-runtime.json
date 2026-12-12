@@ -1,0 +1,59 @@
+{
+  "cash_binding": {
+    "login": 988812497,
+    "server": "GoldenRiverHolding-Trade",
+    "magic": 20263230,
+    "chart": "XAUUSD.",
+    "timeframe": "H1",
+    "core": "1.5.0",
+    "mode": "LIVE",
+    "terminalAlgo": true,
+    "eaAlgo": true,
+    "unlocked": true,
+    "sha256": "0E2010BDD40B3AB25ABE6F95BB55C419066414403D46E53300AFA0A2223F35DF",
+    "activatedUtc": "2026-12-12T03:52:43Z",
+    "sample1": "2026-12-12T03:54:21Z",
+    "sample2": "2026-12-12T03:54:36Z"
+  },
+  "broker": {
+    "balance": 10000.0,
+    "equity": 10000.0,
+    "credit": 0.0,
+    "currency": "USD",
+    "leverage": 500,
+    "tradeMode": 2,
+    "tradeAllowed": true,
+    "expertAllowed": true,
+    "deposits": [
+      6416746
+    ],
+    "marketDeals": 0,
+    "positions": 0,
+    "orders": 0
+  },
+  "tasks": [
+    {
+      "task": "TradingX-EA-Host",
+      "enabled": true,
+      "result": 0,
+      "state": "OK"
+    },
+    {
+      "task": "TradingX-Forward-988812497",
+      "enabled": true,
+      "result": 0,
+      "state": "OK"
+    }
+  ],
+  "retiredWatchdogs": 4,
+  "activeStrategyFiles": 1,
+  "quotePublisher": "MARKET_DATA",
+  "quoteLogin": 500091,
+  "quoteAgeSeconds": 0.7,
+  "quoteSymbols": 42,
+  "terminalPaths": [
+    "C:\\MT5-Quant\\TX-Host\\terminal64.exe",
+    "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812497\\terminal64.exe"
+  ],
+  "archivedShadowPositions": 13
+}

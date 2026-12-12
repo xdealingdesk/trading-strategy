@@ -1,14 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Session } from '@supabase/supabase-js';
-import { arenaApi } from '../lib/arenaApi';
 import { appEnv } from '../lib/env';
-import { ApiError, setAccessTokenProvider } from '../lib/http';
+import { ApiError, requestJson, setAccessTokenProvider } from '../lib/http';
 import { qk, USER_SCOPE } from '../lib/queryKeys';
 import { getAuthClient } from '../lib/supabase';
 import type { AuthMeDto } from '../types/arena';
 
-export type AuthIntent = 'signin' | 'signup';
+export type AuthIntent = 'signin';
 
 export interface AuthUser {
   id: string;
@@ -29,6 +28,9 @@ export interface AuthContextValue {
   /** Server-side role from GET /api/auth/me. Only hides controls; the server enforces authorization. */
   isAdmin: boolean;
   me: AuthMeDto | undefined;
+  verifyingRole: boolean;
+  roleUnavailable: boolean;
+  refreshRole: () => void;
   /** A session exists but the server answered "not authenticated" for it. */
   serverRejectedSession: boolean;
   authModal: { open: boolean; mode: AuthIntent };
@@ -126,7 +128,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const meQuery = useQuery({
     queryKey: qk.me(sessionUserId),
-    queryFn: ({ signal }) => arenaApi.getMe(signal),
+    queryFn: ({ signal }) => requestJson<AuthMeDto>('/api/auth/me', { signal }),
     enabled: ready,
     staleTime: 60_000,
     refetchInterval: 5 * 60_000,
@@ -185,6 +187,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isAuthenticated,
       isAdmin,
       me,
+      verifyingRole: meQuery.isPending,
+      roleUnavailable: meQuery.isError,
+      refreshRole: () => void meQuery.refetch(),
       serverRejectedSession,
       authModal,
       openAuth,
@@ -201,6 +206,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isAuthenticated,
       isAdmin,
       me,
+      meQuery.isPending,
+      meQuery.isError,
+      meQuery.refetch,
       serverRejectedSession,
       authModal,
       openAuth,

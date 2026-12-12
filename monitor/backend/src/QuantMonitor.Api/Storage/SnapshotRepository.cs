@@ -9,7 +9,7 @@ namespace QuantMonitor.Api.Storage;
 /// Lightweight SQLite WAL repository storing historical equity snapshots
 /// so strategy curves persist cleanly across Windows Service restarts.
 /// </summary>
-public sealed class SnapshotRepository
+public sealed partial class SnapshotRepository
 {
     private readonly string _connectionString;
     private readonly int _retentionDays;
@@ -80,6 +80,11 @@ public sealed class SnapshotRepository
 
                 CREATE INDEX IF NOT EXISTS idx_snapshots_time
                     ON strategy_snapshots(captured_unix);
+
+                CREATE TABLE IF NOT EXISTS operator_reviews (
+                    owner TEXT NOT NULL, binding TEXT NOT NULL, note TEXT NOT NULL, next_review TEXT NULL,
+                    version INTEGER NOT NULL, updated_utc TEXT NOT NULL, PRIMARY KEY (owner, binding)
+                );
 
                 CREATE TABLE IF NOT EXISTS strategy_drawdown_marks (
                     strategy_id TEXT PRIMARY KEY,

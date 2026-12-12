@@ -1,47 +1,22 @@
 {
   "schema": 1,
-  "note": "Dedicated MT5 accounts: one account = one portable terminal = one EA instance. Read by Install-TxStrategyAccount.ps1 (S1/S2 and the forward accounts), Install-TxForwardAccount.ps1 and Test-TxDeployManifest.ps1. 'instances' names the instance manifest in this folder that holds the EA's symbol, timeframe, magic and inputs. Paths are on the London server. No credentials here: 'config' is only the path of the broker start config on the server (SYSTEM and Administrators only; -BaseConfig overrides it). Every install starts in SHADOW; LIVE needs the installer's explicit human switches and a group listed in test_groups.",
-  "test_groups": [ "GR\\Test\\STP_TEST" ],
+  "note": "Owner-managed production bindings. Each execution terminal uses one broker account, exact server, verified EX5 and a single native EA. The separate market-feed terminal has trading disabled.",
+  "test_groups": [
+    "GR\\Test\\STP_TEST"
+  ],
   "accounts": [
     {
-      "login": 988812497, "server": "GoldenRiverHolding-Trade", "group": "GR\\Test\\STP_TEST",
-      "instances": "forward-candidates.json", "ea": "TX_TrendPullback_EA", "symbol_suffix": ".",
+      "login": 988812497,
+      "server": "GoldenRiverHolding-Trade",
+      "group": "GR\\Test\\STP_TEST",
+      "instances": "forward-candidates.json",
+      "ea": "TX_TrendPullback_EA",
+      "symbol_suffix": ".",
       "terminal": "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812497",
       "config": "C:\\MT5-Quant\\TradingX-Research-20261212\\broker-secrets\\startup_988812497.ini",
-      "binary": "C:\\MT5-Quant\\TradingX\\mql5\\Experts\\TradingX\\TX_TrendPullback_EA.ex5",
-      "profile": "Forward-988812497", "task": "TradingX-Forward-988812497"
-    },
-    {
-      "login": 988812498, "server": "GoldenRiverHolding-Trade", "group": "GR\\Test\\STP_TEST",
-      "instances": "forward-candidates.json", "ea": "TX_AsiaRangeFade_EA", "symbol_suffix": ".",
-      "terminal": "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812498",
-      "config": "C:\\MT5-Quant\\TradingX-Research-20261212\\broker-secrets\\startup_988812498.ini",
-      "binary": "C:\\MT5-Quant\\TradingX\\mql5\\Experts\\TradingX\\TX_AsiaRangeFade_EA.ex5",
-      "profile": "Forward-988812498", "task": "TradingX-Forward-988812498"
-    },
-    {
-      "login": 988812499, "server": "GoldenRiverHolding-Trade", "group": "GR\\Test\\STP_TEST",
-      "instances": "forward-candidates.json", "ea": "TX_NyOrbRetest_EA", "symbol_suffix": ".",
-      "terminal": "C:\\MT5-Quant\\TradingX-Research-20261212\\terminals\\988812499",
-      "config": "C:\\MT5-Quant\\TradingX-Research-20261212\\broker-secrets\\startup_988812499.ini",
-      "binary": "C:\\MT5-Quant\\TradingX\\mql5\\Experts\\TradingX\\TX_NyOrbRetest_EA.ex5",
-      "profile": "Forward-988812499", "task": "TradingX-Forward-988812499"
-    },
-    {
-      "login": 500090, "server": "GoldenRiverHolding-Trade", "group": "GR\\Test\\STP_TEST",
-      "instances": "gold-strategies.json", "ea": "TX_GoldS1_EA", "symbol_suffix": ".",
-      "terminal": "C:\\MT5-Quant\\S1-Trad",
-      "config": "C:\\MT5-Quant\\TradingX-Secrets\\startup_500090.ini",
-      "binary": "C:\\MT5-Quant\\TradingX\\mql5\\Experts\\TradingX\\TX_GoldS1_EA.ex5",
-      "profile": "Strategy-500090", "task": "TradingX-Strategy-500090"
-    },
-    {
-      "login": 500091, "server": "GoldenRiverHolding-Trade", "group": "GR\\Test\\STP_TEST",
-      "instances": "gold-strategies.json", "ea": "TX_GoldS2_EA", "symbol_suffix": ".",
-      "terminal": "C:\\MT5-Quant\\S2-XHS",
-      "config": "C:\\MT5-Quant\\TradingX-Secrets\\startup_500091.ini",
-      "binary": "C:\\MT5-Quant\\TradingX\\mql5\\Experts\\TradingX\\TX_GoldS2_EA.ex5",
-      "profile": "Strategy-500091", "task": "TradingX-Strategy-500091"
+      "binary": "C:\\MT5-Quant\\TradingX\\approved\\0E2010BDD40B3AB25ABE6F95BB55C419066414403D46E53300AFA0A2223F35DF\\TX_TrendPullback_EA.ex5",
+      "profile": "Forward-988812497",
+      "task": "TradingX-Forward-988812497"
     }
   ]
 }

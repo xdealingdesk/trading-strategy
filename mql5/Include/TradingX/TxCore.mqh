@@ -85,7 +85,7 @@
 #define TX_PENDING_WAIT_SEC 30            // an unconfirmed live order request is looked up again, then forgotten
 #endif
 
-#define TX_CORE_VERSION "1.4.2"
+#define TX_CORE_VERSION "1.5.0"
 
 enum ENUM_TX_RUN_MODE
 {
@@ -138,7 +138,8 @@ input int              InpServerGmtWinter   = 2;                // Tester only: 
 input group "=== TX Safety & Isolation ==="
 input ENUM_TX_RUN_MODE InpRunMode           = TX_RUN_AUTO;      // Run mode
 input bool             InpAllowLiveTrading  = false;            // REAL-account unlock (a human must set this to true)
-input long             InpAllowedAccount    = 0;                // Account lock (0 = any)
+input long             InpAllowedAccount    = 0;                // Required broker login outside the tester
+input string           InpAllowedServer     = "";               // Exact broker server of the bound login
 input ulong            InpMagicNumber       = TX_DEFAULT_MAGIC; // Magic number, unique per strategy instance
 input double           InpShadowCommission  = 7.0;              // Shadow mode round-turn commission per lot
 input bool             InpShowHud           = true;             // Chart HUD
@@ -1940,16 +1941,25 @@ void TxHud()
 //+------------------------------------------------------------------+
 //| Lifecycle hooks called by every strategy EA                      |
 //+------------------------------------------------------------------+
+bool TxProductionAccountMatches()
+{
+   return InpAllowedAccount > 0 && InpAllowedServer != ""
+          && AccountInfoInteger(ACCOUNT_LOGIN) == InpAllowedAccount
+          && AccountInfoString(ACCOUNT_SERVER) == InpAllowedServer;
+}
+
 bool TxInit()
 {
-   ENUM_ACCOUNT_TRADE_MODE am = (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE);
-   bool virtualMoney = (am == ACCOUNT_TRADE_MODE_DEMO || am == ACCOUNT_TRADE_MODE_CONTEST);
    if(TxIsTester())
       g_txLive = (InpRunMode != TX_RUN_SHADOW);
    else
    {
-      bool accountOk = (InpAllowedAccount <= 0 || AccountInfoInteger(ACCOUNT_LOGIN) == InpAllowedAccount);
-      g_txLive = (InpRunMode != TX_RUN_SHADOW) && accountOk && (virtualMoney || InpAllowLiveTrading);
+      if(InpRunMode != TX_RUN_LIVE || !InpAllowLiveTrading || !TxProductionAccountMatches())
+      {
+         PrintFormat("[TX %s] production initialization refused: verify LIVE mode, trading unlock and bound login/server.", TX_STRATEGY_ID);
+         return false;
+      }
+      g_txLive = true;
    }
 
 #ifndef TX_ALLOW_NETTING
@@ -2004,8 +2014,6 @@ bool TxInit()
    PrintFormat("[TX %s] init %s %s magic=%I64u mode=%s account=%s(%I64d) capital=%.2f core=%s",
                TX_STRATEGY_ID, _Symbol, TxTimeframeLabel(), InpMagicNumber, TxRunModeLabel(),
                TxAccountModeLabel(), AccountInfoInteger(ACCOUNT_LOGIN), InpAllocatedCapital, TX_CORE_VERSION);
-   if(!g_txLive && !TxIsTester() && InpRunMode != TX_RUN_SHADOW)
-      PrintFormat("[TX %s] REAL account lock is ON: running in SHADOW mode, no real orders will be sent.", TX_STRATEGY_ID);
    g_txInitDone = true;
    TxWriteTelemetry();
    return true;
@@ -2040,6 +2048,7 @@ void TxDeinit(const int reason)
 //--- Housekeeping at the top of OnTick. Returns false when the strategy must not act on this tick.
 bool TxOnTickBegin()
 {
+   if(!TxIsTester() && !TxProductionAccountMatches()) return false;
    if(g_txInBarPass)
    {
       if(g_txBarMiss && g_txBarActions == 0 && g_txBarRetries < TX_BAR_RETRY_MAX)
@@ -2138,6 +2147,7 @@ void TxOnBarEnd()
 //--- Keeps the session guard and telemetry alive when the market sends no ticks
 void TxOnTimer()
 {
+   if(!TxIsTester() && !TxProductionAccountMatches()) return;
    if(TxIsTester())
       return;
    if(g_txLive && g_txStatsDirty) TxLoadLiveStats();
@@ -2152,6 +2162,7 @@ void TxOnTimer()
 //--- including the ones closed by the server (SL / TP / stop-out) or by hand
 void TxOnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
 {
+   if(!TxIsTester() && !TxProductionAccountMatches()) return;
    if(!g_txLive || trans.type != TRADE_TRANSACTION_DEAL_ADD || trans.deal == 0)
       return;
    if(TxIsTester())

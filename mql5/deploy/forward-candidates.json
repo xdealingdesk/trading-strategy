@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "Dedicated forward-test terminals. Attach only the matching EA to each account. Broker execution requires its exact login and explicit runtime unlock. Point thresholds are for Golden River's dotted STP symbols.",
+  "note": "Dedicated broker-executed accounts. The installer injects the account and server locks after checking the approved executable and operator authorization.",
   "defaults": {
     "inputs": {
       "InpAllocatedCapital": 10000,
@@ -9,17 +9,22 @@
       "InpDailyLossPct": 1.5,
       "InpMaxDrawdownPct": 8,
       "InpFridayFlat": true,
-      "InpServerGmtWinter": 2,
-      "InpRunMode": 1,
-      "InpAllowLiveTrading": false
+      "InpServerGmtWinter": 2
     }
   },
   "instances": [
-    { "ea": "TX_TrendPullback_EA", "id": "tx-trend-pullback", "symbol": "XAUUSD", "tf": "H1", "magic": 20263230, "login": 988812497,
-      "inputs": { "InpMaxSpreadPoints": 65, "InpSlippagePoints": 10, "InpNoOvernight": false } },
-    { "ea": "TX_AsiaRangeFade_EA", "id": "tx-asia-range-fade", "symbol": "EURUSD", "tf": "M15", "magic": 20263240, "login": 988812498,
-      "inputs": { "InpMaxSpreadPoints": 24, "InpSlippagePoints": 3, "InpNoOvernight": true } },
-    { "ea": "TX_NyOrbRetest_EA", "id": "tx-ny-orb-retest", "symbol": "NAS100", "tf": "M15", "magic": 20263250, "login": 988812499,
-      "inputs": { "InpMaxSpreadPoints": 45, "InpSlippagePoints": 8, "InpNoOvernight": true } }
+    {
+      "ea": "TX_TrendPullback_EA",
+      "id": "tx-trend-pullback",
+      "symbol": "XAUUSD",
+      "tf": "H1",
+      "magic": 20263230,
+      "login": 988812497,
+      "inputs": {
+        "InpMaxSpreadPoints": 65,
+        "InpSlippagePoints": 10,
+        "InpNoOvernight": false
+      }
+    }
   ]
 }

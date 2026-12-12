@@ -1,4 +1,6 @@
-# Golden River 独立 EA 测试账号
+# 历史记录：Golden River 三户前向实验
+
+2026-12-12 已切换自营现金模式。当前唯一交易账户为 988812497。本文保留早期绑定与维护记录；执行生产运维请使用[现金策略手册](owner-cash.md)。
 
 London 实例 `i-0ff33f8f70e98c4d0`，区域 `eu-west-2`。MT5 server 为 `GoldenRiverHolding-Trade`，组为 `GR\Test\STP_TEST`。MT5 上报账户类型为 REAL。运营方确认该组使用虚拟测试金、无真实 LP 敞口，并授权测试成交。三户均使用 USD、hedging 和 1:500 杠杆。Manager API 在启动终端前逐户核对了账户名称、组、余额、credit 和入金 deal。
 

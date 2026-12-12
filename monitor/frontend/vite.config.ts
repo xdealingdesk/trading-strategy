@@ -106,15 +106,7 @@ export default defineConfig(({ mode }) => {
       chunkSizeWarningLimit: 1200,
       // Never inline fonts as data: URLs: the CSP allows fonts from 'self' only (font-src 'self').
       assetsInlineLimit: (filePath) => (/\.(woff2?|ttf|otf|eot)$/i.test(filePath) ? false : undefined),
-      rollupOptions: {
-        output: {
-          manualChunks: {
-            echarts: ['echarts'],
-            charts: ['lightweight-charts'],
-            signalr: ['@microsoft/signalr'],
-          },
-        },
-      },
+
     },
   }
 })

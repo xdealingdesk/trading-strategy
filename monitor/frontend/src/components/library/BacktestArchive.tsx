@@ -3,9 +3,9 @@ import { useLibraryArchive } from '../../hooks/useLibraryData';
 import { ErrorNotice, LoadingBlock } from '../ui/QueryState';
 import { BacktestTable } from './LibraryBacktests';
 
-export function BacktestArchive() {
+export function BacktestArchive({ initialSearch = '' }: { initialSearch?: string }) {
   const query = useLibraryArchive();
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch);
   if (query.isPending) return <LoadingBlock label="正在加载回测档案…" />;
   if (!query.data) return <ErrorNotice title="回测档案加载失败" error={query.error} onRetry={() => void query.refetch()} />;
   const terms = search.toLowerCase().trim().split(/\s+/);
@@ -19,8 +19,8 @@ export function BacktestArchive() {
     <section className="space-y-3">
       <header className="tx-panel flex flex-wrap items-center justify-between gap-3 rounded-xl p-4">
         <div>
-          <h2 className="text-lg font-black text-[#F0F5F5]">MT5 回测档案</h2>
-          <p className="text-xs text-[#A3ABAD]">{groups.length} 组策略配置 · {groups.reduce((n, g) => n + g.runs.length, 0)} 份报告</p>
+          <p className="op-overline">MT5 Strategy Tester</p><h1>回测档案</h1>
+          <p className="op-desc">{groups.length} 组策略配置 · {groups.reduce((n, g) => n + g.runs.length, 0)} 份报告</p>
         </div>
         <input aria-label="查找回测报告" placeholder="搜索 EA、品种、周期或 Magic" value={search}
           onChange={(e) => setSearch(e.target.value)} type="search"
