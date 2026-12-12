@@ -11,6 +11,9 @@ const server = await createServer({ root, logLevel: 'error', optimizeDeps: { noD
 after(() => server.close());
 const { PortfolioView, rankStrategies } = await server.ssrLoadModule('/src/components/operator/PortfolioWorkspace.tsx');
 const { ResearchCompare } = await server.ssrLoadModule('/src/components/operator/ResearchCompare.tsx');
+const { GoldEaResearch, filterGoldStudies, validGoldRun } = await server.ssrLoadModule('/src/components/library/GoldEaResearch.tsx');
+const { BacktestArchive } = await server.ssrLoadModule('/src/components/library/BacktestArchive.tsx');
+const goldFile = (await server.ssrLoadModule('/src/data/goldEaResearch.json')).default;
 const { closeTarget, openTarget, createTradeBook, streamUrl, startOperatorStream, parseSnapshot, keepNewerReviews } = await server.ssrLoadModule('/src/lib/operatorStream.ts');
 const { setAccessTokenProvider } = await server.ssrLoadModule('/src/lib/http.ts');
 const ignore = () => {};
@@ -114,6 +117,99 @@ test('sorts broker P&L and drawdown independently, keeping unverified or unavail
   assert.deepEqual(rankStrategies(rows, 'maxPct', false), [b, a, unknown]);
   assert.equal(rankStrategies(rows, 'returnPct', false)[0], b);
   assert.equal(rows[0], unknown);
+});
+
+const goldWindow = {
+  fromUtc: '2024-01-01', toUtc: '2025-01-01', label: '风险版', model: 'Every tick based on real ticks',
+  profitFactor: 1.002, trades: 32, netPnl: 12.34, maxDrawdownPct: 4.67, historyQualityPct: 96,
+  overnightTrades: 0, swapUsd: 0,
+  expertSha256: '2'.repeat(64), inputsSha256: 'a'.repeat(64),
+};
+const goldFixture = { tradesLabel: '平仓笔数', drawdownLabel: '相对净值回撤', studies: [
+  { id: 'S1', title: '研究一', symbol: 'XAUUSD.', ea: 'Gold_Test', timeframe: 'M15', magic: 123, runs: [goldWindow,
+    { ...goldWindow, label: '原仓位对照', inputsSha256: 'b'.repeat(64), profitFactor: 0.923, netPnl: -456.7, halted: true,
+      overnightTrades: 3, swapUsd: -5.78 }] },
+  { id: 'S2', title: '研究二', symbol: 'XAUUSD.', timeframe: 'H1', runs: [
+    { ...goldWindow, trades: 0, profitFactor: null, historyQualityPct: null, netPnl: 0, maxDrawdownPct: 0 }] },
+] };
+
+test('gold research keeps sizing variants, losses and fingerprints separate, without trading controls', () => {
+  const view = renderToStaticMarkup(React.createElement(GoldEaResearch, { data: goldFixture }));
+  assert.match(view, /黄金 EA 研究回测/);
+  assert.match(view, /结果不计入组合业绩/);
+  assert.match(view, /部分区间重叠，请勿合计/);
+  assert.match(view, /跨日 0 笔/);
+  assert.match(view, /class="op-badge is-warn">跨日 3 笔/);
+  assert.match(view, /隔夜费 -\$5\.78/);
+  assert.match(view, /风险版/);
+  assert.match(view, /原仓位对照/);
+  assert.match(view, /2024-01-01 至 2025-01-01/);
+  assert.match(view, /真实逐笔报价/);
+  assert.match(view, /平仓笔数/);
+  assert.match(view, /相对净值回撤/);
+  assert.match(view, /4\.67%/);
+  assert.match(view, /96%/);
+  assert.match(view, /\+\$12\.34/);
+  assert.match(view, /-\$456\.70/);
+  assert.match(view, /1\.002/);
+  assert.match(view, /0\.923/);
+  assert.match(view, /触发熔断/);
+  assert.match(view, /无交易样本/);
+  assert.match(view, /EX5 2{64}/);
+  assert.match(view, /Inputs a{64}/);
+  assert.match(view, /Inputs b{64}/);
+  assert.doesNotMatch(view, /<button|<form|生产账户|实时交易|虚拟资金|NaN|Infinity/);
+  assert.deepEqual(filterGoldStudies(goldFixture, ['黄金', 'm15']), [goldFixture.studies[0]]);
+  assert.deepEqual(filterGoldStudies(goldFixture, ['s2', 'xauusd']), [goldFixture.studies[1]]);
+  assert.deepEqual(filterGoldStudies(goldFixture, ['20263230']), []);
+  assert.equal(renderToStaticMarkup(React.createElement(GoldEaResearch, { data: { studies: [] } })), '');
+});
+
+test('gold research hides invalid intervals, metrics or untraceable builds instead of using zeros', () => {
+  for (const bad of [
+    { toUtc: goldWindow.fromUtc }, { fromUtc: 'invalid' }, { historyQualityPct: 101 }, { model: '' },
+    { overnightTrades: -1 }, { swapUsd: NaN },
+    { maxDrawdownPct: -1 }, { trades: 1.25 }, { profitFactor: -0.1 }, { netPnl: NaN },
+    { inputsSha256: '' }, { expertSha256: 'not-a-hash' }, { htmlSha256: '?' },
+  ]) assert.equal(validGoldRun({ ...goldWindow, ...bad }), false);
+  const study = { ...goldFixture.studies[0], runs: [{ ...goldWindow, expertSha256: '' }] };
+  const view = renderToStaticMarkup(React.createElement(GoldEaResearch, { data: { studies: [study] } }));
+  assert.match(view, /1 份报告未通过/);
+  assert.doesNotMatch(view, /12\.34|1\.002/);
+});
+
+test('published gold runs are traceable and never merged into API archive counts or strategy pages', () => {
+  const client = new QueryClient();
+  const render = initialSearch => renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(BacktestArchive, { initialSearch })));
+  try {
+    assert.deepEqual(goldFile.studies.map(s => s.id).sort(), ['S1', 'S2']);
+    for (const study of goldFile.studies) {
+      assert.match(study.symbol, /^XAUUSD(?:\..*)?$/);
+      assert.equal(study.runs.length, 10);
+      assert.ok(study.runs.every(validGoldRun));
+      assert.equal(new Set(study.runs.map(r => r.expertSha256)).size, 1);
+      assert.equal(new Set(study.runs.map(r => r.inputsSha256)).size, 2);
+      assert.equal(new Set(study.runs.map(r => [r.fromUtc, r.toUtc, r.model, r.inputsSha256].join('|'))).size, 10);
+      const view = render(study.id);
+      assert.match(view, /黄金 EA 研究回测/);
+      assert.doesNotMatch(view, /损益敏感性|虚拟资金|生产账户|核对开仓|确认平仓/);
+      for (const run of study.runs) assert.ok(view.includes(run.htmlSha256));
+      assert.match(view, /正在加载常规回测档案/);
+    }
+    const archive = { groups: [{ magic: 20263230, strategyId: 'existing', ea: 'ExistingEA', symbol: 'XAUUSD', timeframe: 'H1', runs: [] },
+      { magic: 20262101, strategyId: 'gold-s1-supertrend-ema', ea: 'TX_GoldS1_EA', symbol: 'XAUUSD', timeframe: 'M30', runs: [] }],
+      rejectedRows: 0 };
+    client.setQueryData(['library-archive'], archive);
+    const all = render('');
+    assert.match(all, /常规档案 · 2 组策略配置 · 0 份报告/);
+    assert.match(all, /历史归档/);
+    assert.match(all, /黄金 EA 研究回测/);
+    assert.doesNotMatch(render('20263230'), /黄金 EA 研究回测/);
+    assert.doesNotMatch(render('s1'), /没有匹配的研究记录|ExistingEA/);
+    assert.doesNotMatch(renderPortfolio(baseStrategy, 6001), /黄金 EA 研究回测/);
+    assert.deepEqual(client.getQueryData(['library-archive']), archive);
+  } finally { client.clear(); }
 });
 
 test('sampled risk is distinct from EA self-report and stays blank for incomplete portfolios', () => {

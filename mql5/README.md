@@ -9,6 +9,7 @@
 | [TX_DivMondayNas_EA](Experts/TradingX/TX_DivMondayNas_EA.mq5) | NAS100 H1。服务器周一 03:00（纽约周日 20:00）择机做多，纽约周一 15:00 计划清仓。 |
 | [TX_EmaCross_EA](Experts/TradingX/TX_EmaCross_EA.mq5) | 同品种 H1 趋势基准。使用独立 Tester 和记录在案的风险假设。 |
 | [TX_MarketFeed_EA](Experts/TradingX/TX_MarketFeed_EA.mq5) | 输出报价和合约规格。此图表没有委托入口。 |
+| [黄金 S1 / S2](research/gold-s1-s2/) | XAUUSD. M30 趋势翻转与 H1 多因子评分。独立研究构建和原生 Tester 记录，未绑定生产账户。 |
 
 ## 独立回测
 

@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "note": "Isolated XAUUSD strategy research. No account assignment. Use Invoke-TxBacktest with the broker suffix.",
+  "defaults": {
+    "inputs": {
+      "InpAllocatedCapital": 10000,
+      "InpShowHud": false,
+      "InpGoldSessionGuard": true,
+      "InpServerGmtWinter": 2,
+      "InpSizingMode": 1,
+      "InpRiskPct": 0.25,
+      "InpDailyLossPct": 1.5,
+      "InpMaxDrawdownPct": 8,
+      "InpMaxSpreadPoints": 65,
+      "InpSlippagePoints": 10,
+      "InpShadowCommission": 7,
+      "InpNoOvernight": true,
+      "InpFridayFlat": true
+    }
+  },
+  "instances": [
+    {
+      "ea": "TX_GoldS1_EA",
+      "id": "gold-s1-supertrend-ema",
+      "symbol": "XAUUSD",
+      "tf": "M30",
+      "magic": 20262101
+    },
+    {
+      "ea": "TX_GoldS2_EA",
+      "id": "gold-s2-xhs-ai",
+      "symbol": "XAUUSD",
+      "tf": "H1",
+      "magic": 20262102
+    }
+  ]
+}

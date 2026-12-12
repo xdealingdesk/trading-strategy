@@ -8,6 +8,8 @@
 | T 组券商执行 | Dow Morning Drift | US30. H1 | 20263418 |
 | T 组券商执行 | Nasdaq Week Open | NAS100. H1 | 20263423 |
 | 离线比较基准 | EMA Cross | XAUUSD. H1 | 20263010 |
+| 黄金研究 | [S1 SuperTrend + EMA](mql5/research/gold-s1-s2/) | XAUUSD. M30 | 20262101 |
+| 黄金研究 | [S2 XHS 多因子评分](mql5/research/gold-s1-s2/) | XAUUSD. H1 | 20262102 |
 
 ## 日常使用
 

@@ -1,6 +1,6 @@
 # 历史记录：S1/S2 黄金 EA
 
-S1/S2 的策略代码、生产图表和账号绑定已退役，原任务已禁用。下文为历史证据。现行入口见[现金策略手册](owner-cash.md)。
+旧生产图表和账号绑定已退役，原任务已禁用。当前 [S1 / S2 原生 EA 与回测结果](../../mql5/research/gold-s1-s2/) 独立维护，未分配交易账号。下文仅记录旧部署，不能沿用其中的账号、任务或执行方式。现行入口见[现金策略手册](owner-cash.md)。
 
 S1、S2 原来由 Python live runner（Windows 服务 `TradingXStrategyRunner`）下单。2026-12-12 01:20 UTC 两户空仓时，该服务已停止并禁用。现在每户只跑一个原生 MQL5 EA（TxCore），先 SHADOW，只有人工可以切 LIVE。
 

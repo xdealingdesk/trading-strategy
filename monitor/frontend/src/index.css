@@ -210,6 +210,17 @@
 .op-hashes { color: #99a89e; margin-top: 4px; white-space: normal; font-size: 11px; }
 .op-hashes summary { cursor: pointer; }
 .op-hashes p { max-width: 200px; overflow-wrap: anywhere; font-family: var(--font-mono); }
+.op-gold td:last-child, .op-gold td:first-child { white-space: normal; }
+.op-gold .op-hashes p { margin-left: auto; }
+@media (max-width: 860px) {
+  .op-gold, .op-gold tbody { display: block; }
+  .op-gold thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .op-gold tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; border-top: 1px solid #344138; padding: 14px 0; }
+  .op-gold td { padding: 0; border: none; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  .op-gold td:first-child, .op-gold td:last-child { grid-column: 1 / -1; }
+  .op-gold td[data-label]::before { display: block; content: attr(data-label); color: #a3b1a7; font-size: 11px; margin-bottom: 3px; }
+  .op-gold .op-hashes p { max-width: 100%; margin-left: 0; }
+}
 .op-name { text-align: left; font-weight: 650; color: #ebf4ed; }
 .op-name:hover, .op-link:hover, .op-research-link:hover { color: #c3f8d2; text-decoration: underline; }
 .op-link, .op-research-link { color: #aadbb8; font-size: 13px; font-weight: 600; }
