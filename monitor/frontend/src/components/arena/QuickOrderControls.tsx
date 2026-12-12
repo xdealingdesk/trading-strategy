@@ -37,7 +37,7 @@ export const QuickOrderSettingsBar: React.FC<QuickOrderSettingsBarProps> = ({
         quickOptions={settings.quickOptions}
         label={lotsLabel}
         hideHint={compact}
-        className={compact ? '' : 'w-60'}
+        className={compact ? '' : 'w-72'}
       />
 
       <div className={compact ? '' : 'max-w-[260px] pt-0.5'}>

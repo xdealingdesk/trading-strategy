@@ -48,7 +48,7 @@ public sealed class SymbolCatalog
         new("US30", "道琼斯30 Wall St", "INDICES", 5, "5 USD/点 · Lot", 1.0, 1, 1.0, null, "USD",
             0.01, 0.01, 50, -19.0, 3.0, 5, 2, ["US30", "DJ30", "WS30"]),
         new("GER40", "德国DAX40 Frankfurt", "INDICES", 25, "25 欧元/点 · Lot", 0.5, 1, 1.0, null, "EUR",
-            0.01, 0.01, 50, -16.0, 2.8, 6, 3, ["GER40", "DE40", "DAX40"]),
+            0.01, 0.01, 50, -16.0, 2.8, 6, 3, ["GER40", "DE40", "DAX40", "GER30", "DE30", "DAX30", "DAX", "GDAXI", "GER40CASH"]),
         new("EURUSD", "欧元/美元 Euro", "FOREX", 100_000, "100,000 EUR / Lot", 0.00001, 5, 0.0001, "EUR", "USD",
             0.01, 0.01, 50, -9.2, 3.1, 20, 8, ["EURUSD"]),
         new("GBPUSD", "英镑/美元 Cable", "FOREX", 100_000, "100,000 GBP / Lot", 0.00001, 5, 0.0001, "GBP", "USD",

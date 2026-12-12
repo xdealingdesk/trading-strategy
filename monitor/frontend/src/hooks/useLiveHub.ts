@@ -1,7 +1,8 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { HubConnectionBuilder, LogLevel } from '@microsoft/signalr';
+import { HubConnectionBuilder, HubConnectionState, LogLevel, type HubConnection } from '@microsoft/signalr';
 import { useAuth } from '../auth/AuthContext';
+import { useWorkspace } from '../workspace/WorkspaceContext';
 import { feedStore, getLastMarketDataAtMs, markMarketData } from '../lib/feedStore';
 import { apiUrl, getAccessToken } from '../lib/http';
 import { qk } from '../lib/queryKeys';
@@ -20,6 +21,25 @@ function backoffMs(previousAttempts: number): number {
   if (previousAttempts <= 0) return 0;
   const base = Math.min(30_000, 1_000 * 2 ** Math.min(previousAttempts, 5));
   return base + Math.floor(Math.random() * 500);
+}
+
+/**
+ * Brings the server's watch list of this connection (presence / "online viewers") in line with the symbol on
+ * screen: every other watched symbol is released with UnwatchSymbol(symbol), the desired one is watched once.
+ * `watched` mirrors what this connection has told the server; a failed call is forgotten so it is retried.
+ */
+function syncWatchedSymbols(connection: HubConnection, watched: Set<string>, desired: string | null): void {
+  for (const symbol of [...watched]) {
+    if (symbol === desired) continue;
+    watched.delete(symbol);
+    void connection.invoke('UnwatchSymbol', symbol).catch(() => undefined);
+  }
+  if (desired && !watched.has(desired)) {
+    watched.add(desired);
+    void connection.invoke('WatchSymbol', desired).catch(() => {
+      watched.delete(desired);
+    });
+  }
 }
 
 /** Applies a full or partial ticker list onto the cached list (matched by symbol). */
@@ -45,8 +65,16 @@ function mergeMarkets(prev: CfdMarketTickerDto[] | undefined, incoming: CfdMarke
  */
 export function useLiveHub(): void {
   const { isAuthenticated, userId } = useAuth();
+  const { activeTab, activeSymbol } = useWorkspace();
   const queryClient = useQueryClient();
   const { data: config } = useArenaConfig();
+  const connRef = useRef<HubConnection | null>(null);
+  // Symbols this connection currently watches on the server. A new connection (start / reconnect) starts empty:
+  // the server forgets a closed connection's symbols.
+  const watchedRef = useRef<Set<string>>(new Set());
+  const desiredSymbol = activeTab === 'terminal' ? activeSymbol : null;
+  const desiredSymbolRef = useRef<string | null>(desiredSymbol);
+  desiredSymbolRef.current = desiredSymbol;
 
   const configuredStale = config?.quoteStaleSeconds;
   const staleSeconds =
@@ -131,6 +159,9 @@ export function useLiveHub(): void {
       if (typeof tick.surgeToastMessage === 'string' && tick.surgeToastMessage.trim()) {
         feedStore.setSurge(tick.surgeToastMessage.trim());
       }
+      if (tick.latestActivity) {
+        void queryClient.invalidateQueries({ queryKey: qk.terminalRoot(userId) });
+      }
 
       const delay = now - Date.parse(tick.emittedAtUtc);
       feedStore.setLatency(
@@ -145,7 +176,11 @@ export function useLiveHub(): void {
       }
     });
     connection.onreconnected(() => {
-      if (!disposed) feedStore.setHubStatus('live');
+      if (!disposed) {
+        feedStore.setHubStatus('live');
+        watchedRef.current = new Set();
+        syncWatchedSymbols(connection, watchedRef.current, desiredSymbolRef.current);
+      }
     });
 
     const scheduleStart = () => {
@@ -163,8 +198,11 @@ export function useLiveHub(): void {
           void connection.stop().catch(() => undefined);
           return;
         }
+        connRef.current = connection;
         failedStarts = 0;
         feedStore.setHubStatus('live');
+        watchedRef.current = new Set();
+        syncWatchedSymbols(connection, watchedRef.current, desiredSymbolRef.current);
       } catch {
         // A failed FIRST connect is not covered by withAutomaticReconnect: retry it ourselves.
         if (disposed) return;
@@ -176,6 +214,8 @@ export function useLiveHub(): void {
     // Fires when the connection is closed for good (e.g. the server aborted it): start over.
     connection.onclose(() => {
       if (disposed) return;
+      connRef.current = null;
+      watchedRef.current = new Set();
       feedStore.setHubStatus('disconnected');
       feedStore.setLatency(null);
       scheduleStart();
@@ -186,8 +226,18 @@ export function useLiveHub(): void {
 
     return () => {
       disposed = true;
+      connRef.current = null;
+      watchedRef.current = new Set();
       window.clearTimeout(retryTimer);
       void connection.stop().catch(() => undefined);
     };
   }, [isAuthenticated, userId, queryClient]);
+
+  // Keep server-side online viewer counts synchronized with the active terminal symbol. While the hub is not
+  // connected nothing is sent: (re)connecting syncs from desiredSymbolRef.
+  useEffect(() => {
+    const conn = connRef.current;
+    if (!conn || conn.state !== HubConnectionState.Connected) return;
+    syncWatchedSymbols(conn, watchedRef.current, desiredSymbol);
+  }, [desiredSymbol]);
 }

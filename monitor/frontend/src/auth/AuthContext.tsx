@@ -137,9 +137,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // While /api/auth/me is loading or unavailable, the Supabase session decides. Once the server has
   // answered, the server decides (it is the one that accepts or rejects every request).
-  const isAuthenticated = me ? me.authenticated === true : Boolean(user);
-  const serverRejectedSession = Boolean(user) && me?.authenticated === false;
-  const isAdmin = me?.authenticated === true && me.isAdmin === true;
+  // In local Development anonymous mode, the server sets hasAccount=true so paper trading works without external auth.
+  const isAuthenticated = me ? (me.authenticated === true || me.hasAccount === true) : Boolean(user);
+  const serverRejectedSession = Boolean(user) && me?.authenticated === false && me?.hasAccount !== true;
+  const isAdmin = isAuthenticated && me?.isAdmin === true;
   const userId = isAuthenticated ? (sessionUserId ?? me?.userId ?? null) : null;
 
   const openAuth = useCallback((mode: AuthIntent = 'signin') => {

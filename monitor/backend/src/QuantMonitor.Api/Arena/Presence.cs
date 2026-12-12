@@ -7,13 +7,20 @@ namespace QuantMonitor.Api.Arena;
 /// <summary>
 /// Who is looking at a symbol right now: callers that requested its terminal during the last minute plus hub
 /// connections that subscribed with WatchSymbol. This is the only source of "online viewers".
+/// A connection may watch several symbols (several terminal panes); each one is released by UnwatchSymbol(symbol),
+/// and all of them when the connection closes.
 /// </summary>
 public sealed class PresenceTracker(TimeProvider time)
 {
     private static readonly TimeSpan Window = TimeSpan.FromSeconds(60);
 
+    /// <summary>Upper bound of symbols one connection may hold (only listed symbols are accepted anyway).</summary>
+    internal const int MaxSymbolsPerConnection = 32;
+
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, DateTimeOffset>> _recent = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, (string Symbol, string Viewer)> _watching = new(StringComparer.Ordinal);
+
+    // connection id -> (symbol -> viewer key)
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _watching = new(StringComparer.Ordinal);
 
     /// <summary>Key of a signed-out viewer: a hash of the remote address (the address itself is never stored).</summary>
     public static string AnonymousViewerKey(string? remoteAddress) =>
@@ -25,9 +32,23 @@ public sealed class PresenceTracker(TimeProvider time)
         if (viewers.Count < 50_000) viewers[viewerKey] = time.GetUtcNow();
     }
 
-    public void Watch(string connectionId, string symbol, string viewerKey) => _watching[connectionId] = (symbol, viewerKey);
+    /// <summary>The connection watches this symbol too (symbols it already watches stay watched).</summary>
+    public void Watch(string connectionId, string symbol, string viewerKey)
+    {
+        var symbols = _watching.GetOrAdd(connectionId, _ => new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        if (symbols.Count < MaxSymbolsPerConnection || symbols.ContainsKey(symbol)) symbols[symbol] = viewerKey;
+    }
 
-    public void Unwatch(string connectionId) => _watching.TryRemove(connectionId, out _);
+    /// <summary>The connection no longer watches this symbol.</summary>
+    public void Unwatch(string connectionId, string symbol)
+    {
+        if (!_watching.TryGetValue(connectionId, out var symbols)) return;
+        symbols.TryRemove(symbol, out _);
+        if (symbols.IsEmpty) _watching.TryRemove(new KeyValuePair<string, ConcurrentDictionary<string, string>>(connectionId, symbols));
+    }
+
+    /// <summary>The connection watches nothing (it closed, or asked to clear its list).</summary>
+    public void UnwatchAll(string connectionId) => _watching.TryRemove(connectionId, out _);
 
     /// <summary>Distinct viewers of the symbol.</summary>
     public int Viewers(string symbol)
@@ -43,9 +64,9 @@ public sealed class PresenceTracker(TimeProvider time)
             }
         }
 
-        foreach (var (_, watch) in _watching)
+        foreach (var (_, symbols) in _watching)
         {
-            if (string.Equals(watch.Symbol, symbol, StringComparison.OrdinalIgnoreCase)) distinct.Add(watch.Viewer);
+            if (symbols.TryGetValue(symbol, out var viewer)) distinct.Add(viewer);
         }
 
         return distinct.Count;

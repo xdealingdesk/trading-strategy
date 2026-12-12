@@ -55,7 +55,8 @@ public sealed record CfdMarketTickerDto(
     string MarketStatus,     // "OPEN" | "CLOSED" | "STALE"
     double PipSize,          // price move that PipValuePerLotUsd refers to
     string QuoteCurrency,    // currency the price (and raw PnL) is expressed in
-    double QuoteToUsd);      // live conversion rate quote currency -> USD (0 = unavailable)
+    double QuoteToUsd,       // live conversion rate quote currency -> USD (0 = unavailable)
+    double MinStopDistancePoints = 0);
 
 public sealed record TrenchCardDto(
     string CardId,
@@ -137,7 +138,9 @@ public sealed record SmartTraderProfileDto(
     double AvgLongLots,
     double AvgShortLots,
     bool ZeroOvernightCompliant,
-    string AccountKind);     // "LIVE_STRATEGY" | "SHADOW_STRATEGY" | "PAPER_USER"
+    string AccountKind,      // "LIVE_STRATEGY" | "TEST_STRATEGY" | "SHADOW_STRATEGY" | "PAPER_USER" | "UNVERIFIED"
+    bool Copyable = true,
+    string? CopyBlockedReason = null);
 
 /// <summary>GET /api/arena/leaderboard – real ranking of ranked paper accounts by return %.</summary>
 public sealed record LeaderboardEntryDto(
@@ -184,7 +187,9 @@ public sealed record CalloutPostDto(
     int Likes,
     int Views,
     long CreatedUnix,
-    bool VerifiedPosition);
+    bool VerifiedPosition,
+    bool LikedByMe = false,
+    bool CanDelete = false);
 
 public sealed record PaperAccountDto(
     string AccountMode,      // "SANDBOX" | "RANKED_100X" | "PRO_500X"

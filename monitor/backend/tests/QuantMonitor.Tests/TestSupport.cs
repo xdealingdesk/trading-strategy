@@ -28,7 +28,8 @@ internal static class TestApp
         var settings = new Dictionary<string, string?>
         {
             ["Monitor:Mode"] = "Demo",
-            ["Monitor:RealMt5:AutoManagePoller"] = "false",
+            // Never read the developer machine's real MT5 exporter files in tests.
+            ["Monitor:RealMt5:ExportDir"] = Path.Combine(Path.GetTempPath(), "tx-tests-no-exporter"),
             ["Arena:DbPath"] = ":memory:",
             ["Arena:AllowProxyQuotes"] = "false",
             // Never read the developer machine's real MT5 telemetry / quote files in tests.

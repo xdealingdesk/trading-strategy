@@ -42,6 +42,7 @@ public static class AuthAdminEndpoints
             return Results.Ok(new
             {
                 authenticated = caller.PresentedCredentials,
+                hasAccount = caller.HasAccount,
                 userId = caller.UserKey,
                 email = caller.Email,
                 isAdmin = caller.IsAdmin,
@@ -77,7 +78,17 @@ public static class AuthAdminEndpoints
         {
             var monitor = opts.Value;
             var health = await ds.GetHealthAsync(ct);
-            var pool = await poolStore.LoadRawAsync(ct);
+            int? poolAccounts = null;
+            string? poolError = null;
+            try
+            {
+                poolAccounts = (await poolStore.LoadRawAsync(ct)).Count;
+            }
+            catch (Mt5AccountPoolUnavailableException ex)
+            {
+                poolError = ex.Message;
+            }
+
             return Results.Ok(new
             {
                 health,
@@ -95,7 +106,8 @@ public static class AuthAdminEndpoints
                 publishedStrategyIds = monitor.PublishedStrategyIds,
                 pool = new
                 {
-                    accounts = pool.Count,
+                    accounts = poolAccounts,
+                    error = poolError,
                     maxAccounts = monitor.MaxPoolAccounts,
                     allowedServers = poolStore.ResolveAllowedServers()
                 },
@@ -104,6 +116,7 @@ public static class AuthAdminEndpoints
         });
 
         // Read-only investor logins of the real strategy pool. Passwords are never returned.
+        // A pool file that cannot be read or decrypted is reported (503) and never rewritten (review item 12).
         admin.MapGet("/mt5/pool", async (IMt5MonitorDataSource ds, Mt5AccountPoolStore poolStore, CancellationToken ct) =>
         {
             if (ds is LiveMt5ManagerDataSource liveDs)
@@ -111,12 +124,21 @@ public static class AuthAdminEndpoints
                 return Results.Ok(await liveDs.GetPoolAccountsAsync(ct));
             }
 
-            if (ds is RealMt5BridgeDataSource realDs)
+            IReadOnlyList<Mt5AccountPoolStore.StoredMt5Account> raw;
+            try
             {
-                return Results.Ok(await realDs.GetPoolAccountsAsync(ct));
+                if (ds is RealMt5BridgeDataSource realDs)
+                {
+                    return Results.Ok(await realDs.GetPoolAccountsAsync(ct));
+                }
+
+                raw = await poolStore.LoadRawAsync(ct);
+            }
+            catch (Mt5AccountPoolUnavailableException ex)
+            {
+                return PoolUnavailable(ex);
             }
 
-            var raw = await poolStore.LoadRawAsync(ct);
             var publicList = raw.Select(a => new Mt5PoolAccountDto(
                 Login: a.Login,
                 Name: a.Name,
@@ -137,19 +159,36 @@ public static class AuthAdminEndpoints
 
         admin.MapPost("/mt5/pool", async (AddMt5PoolAccountRequest req, Mt5AccountPoolStore poolStore, CancellationToken ct) =>
         {
-            var (ok, err, acct) = await poolStore.UpsertAccountAsync(req, ct);
-            return ok ? Results.Ok(acct) : Results.BadRequest(new { error = err });
+            try
+            {
+                var (ok, err, acct) = await poolStore.UpsertAccountAsync(req, ct);
+                return ok ? Results.Ok(acct) : Results.BadRequest(new { error = err });
+            }
+            catch (Mt5AccountPoolUnavailableException ex)
+            {
+                return PoolUnavailable(ex);
+            }
         }).RequireRateLimiting(RateLimitPolicies.PoolMutations);
 
         admin.MapDelete("/mt5/pool/{login:long}", async (long login, Mt5AccountPoolStore poolStore, CancellationToken ct) =>
         {
             if (login <= 0) return Results.BadRequest(new { error = "Invalid MT5 login." });
-            var removed = await poolStore.RemoveAccountAsync((ulong)login, ct);
-            return removed
-                ? Results.Ok(new { removed = login })
-                : Results.NotFound(new { error = $"MT5 login {login} not found in pool." });
+            try
+            {
+                var removed = await poolStore.RemoveAccountAsync((ulong)login, ct);
+                return removed
+                    ? Results.Ok(new { removed = login })
+                    : Results.NotFound(new { error = $"MT5 login {login} not found in pool." });
+            }
+            catch (Mt5AccountPoolUnavailableException ex)
+            {
+                return PoolUnavailable(ex);
+            }
         }).RequireRateLimiting(RateLimitPolicies.PoolMutations);
     }
+
+    private static IResult PoolUnavailable(Mt5AccountPoolUnavailableException ex) =>
+        Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status503ServiceUnavailable);
 }
 
 /// <summary>Implemented by the arena so the admin diagnostics page can show feed and engine state.</summary>

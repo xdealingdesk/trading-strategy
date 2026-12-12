@@ -7,11 +7,28 @@ import type { OhlcBarDto } from './quant';
 /** GET /api/auth/me */
 export interface AuthMeDto {
   authenticated: boolean;
+  hasAccount?: boolean;
   userId: string | null;
   email: string | null;
   /** Server-side authorization. The UI only hides controls; the server enforces it. */
   isAdmin: boolean;
   authMode: 'supabase' | 'apikey' | 'anonymous' | string;
+}
+
+/** GET/PUT /api/arena/profile */
+export interface ArenaProfileDto {
+  traderId: string;
+  handle: string | null;
+  publicProfile: boolean;
+  zeroOvernightDefault: boolean;
+  arenaPoints: number;
+  activeAccountMode: string;
+}
+
+export interface UpdateArenaProfileRequest {
+  handle?: string | null;
+  publicProfile?: boolean | null;
+  zeroOvernightDefault?: boolean | null;
 }
 
 export interface ArenaAccountModeDto {
@@ -47,7 +64,11 @@ export interface ArenaConfigDto {
   disclaimer: string | null;
 }
 
-export type TraderAccountKind = 'LIVE_STRATEGY' | 'SHADOW_STRATEGY' | 'PAPER_USER';
+/**
+ * LIVE_STRATEGY only for a verified real-money account. UNVERIFIED: not established as real money (shown as
+ * simulated). 'UNKNOWN' is what older servers sent for the same case.
+ */
+export type TraderAccountKind = 'LIVE_STRATEGY' | 'TEST_STRATEGY' | 'SHADOW_STRATEGY' | 'PAPER_USER' | 'UNVERIFIED' | 'UNKNOWN';
 
 /** GET /api/arena/leaderboard?mode=&limit= */
 export interface LeaderboardEntryDto {
@@ -130,6 +151,7 @@ export interface CfdMarketTickerDto {
   marketStatus: MarketStatus | string;
   tickSize: number;
   digits: number;
+  minStopDistancePoints?: number;
   sparkline: number[];
   audit: CfdAuditDto;
   updatedAtUtc: string;
@@ -226,6 +248,8 @@ export interface SmartTraderProfileDto {
   avgLongLots: number;
   avgShortLots: number;
   zeroOvernightCompliant: boolean;
+  copyable?: boolean;
+  copyBlockedReason?: string | null;
 }
 
 export interface CalloutPostDto {
@@ -248,6 +272,8 @@ export interface CalloutPostDto {
   createdUnix: number;
   /** true = the post is bound to an open paper position of its author. */
   verifiedPosition: boolean;
+  likedByMe?: boolean;
+  canDelete?: boolean;
 }
 
 // =====================================================================================================

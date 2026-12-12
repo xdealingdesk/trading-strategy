@@ -21,15 +21,27 @@ export const RiskBadge: React.FC<{ risk: string; explain?: boolean }> = ({ risk,
 };
 
 /**
- * SHADOW instances: real signals, virtual fills. LIVE on a demo / contest account: real orders, play money.
- * Neither is ever labelled as real money; the server sets isSimulated = false only for LIVE on a REAL account.
+ * SHADOW instances: real signals, virtual fills. LIVE on a demo / contest / test account: real orders, play money.
+ * LIVE on an account the server has not verified as real money: UNVERIFIED. None of them is ever labelled as real
+ * money; the server sets isSimulated = false only for LIVE on a verified real-money account.
  */
-export const SimulationBadge: React.FC<{ isSimulated: boolean; runMode: string }> = ({ isSimulated, runMode }) => {
+export const SimulationBadge: React.FC<{ isSimulated: boolean; runMode: string; accountKind?: string }> = ({ isSimulated, runMode, accountKind }) => {
   const live = (runMode ?? '').toUpperCase() === 'LIVE';
+  const kind = (accountKind ?? '').toUpperCase();
+  if (kind === 'UNVERIFIED' || kind === 'UNKNOWN' || (live && !kind)) {
+    return (
+      <span
+        className={`${PILL} tx-pill-yellow`}
+        title="服务端尚未确认这是真实资金账户（未登记为实盘账户或券商信息不全），按非真实资金展示。"
+      >
+        账户性质待核实
+      </span>
+    );
+  }
   if (isSimulated && live) {
     return (
-      <span className={`${PILL} tx-pill-yellow`} title="策略在模拟（Demo）账户上真实下单：成交来自券商，资金不是真实资金">
-        模拟账户 · 实单
+      <span className={`${PILL} tx-pill-yellow`} title="策略向指定测试、Demo 或竞赛账户下单，使用券商成交回报。">
+        测试账户 · 券商委托
       </span>
     );
   }

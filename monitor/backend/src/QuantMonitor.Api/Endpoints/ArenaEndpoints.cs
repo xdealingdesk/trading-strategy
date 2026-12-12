@@ -48,7 +48,7 @@ public static class ArenaEndpoints
 
         pub.MapGet("/callouts", (string? symbol, int? limit, HttpContext http, CalloutService callouts, IOptions<ArenaOptions> o) =>
             o.Value.Features.Callouts
-                ? Results.Ok(callouts.List(symbol, Math.Clamp(limit ?? 50, 1, 100), http.Caller().UserKey, ViewerKey(http)))
+                ? Results.Ok(callouts.List(symbol, Math.Clamp(limit ?? 50, 1, 100), http.Caller().UserKey, ViewerKey(http), http.Caller().IsAdmin))
                 : Results.NotFound());
 
         pub.MapGet("/replay/{symbol}", async (string symbol, string? tf, int? bars, TerminalService terminal, IOptions<ArenaOptions> o, CancellationToken ct) =>
@@ -112,10 +112,12 @@ public static class ArenaEndpoints
                     return ok ? Results.Ok(task) : Results.BadRequest(new { error });
                 })).RequireRateLimiting(RateLimitPolicies.SocialWrites);
 
-        arenaApi.MapPost("/copy-tasks/{taskId}/toggle", (string taskId, bool active, HttpContext http, CopyTradeService copy) =>
-            WithAccount(http, userKey => copy.Toggle(userKey, taskId, active)
-                ? Results.Ok(new { taskId, active })
-                : Results.NotFound(new { error = "Copy task not found." }))).RequireRateLimiting(RateLimitPolicies.SocialWrites);
+        arenaApi.MapPost("/copy-tasks/{taskId}/toggle", (string taskId, bool active, HttpContext http, CopyTradeService copy, IOptions<ArenaOptions> o) =>
+            active && !o.Value.Features.CopyTrade
+                ? Results.NotFound()
+                : WithAccount(http, userKey => copy.Toggle(userKey, taskId, active)
+                    ? Results.Ok(new { taskId, active })
+                    : Results.NotFound(new { error = "Copy task not found." }))).RequireRateLimiting(RateLimitPolicies.SocialWrites);
 
         arenaApi.MapDelete("/copy-tasks/{taskId}", (string taskId, HttpContext http, CopyTradeService copy) =>
             WithAccount(http, userKey => copy.Delete(userKey, taskId)

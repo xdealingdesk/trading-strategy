@@ -83,85 +83,172 @@ public static class TradeReconstructor
         foreach (var group in tradeDeals.GroupBy(d => d.PositionId))
         {
             var ordered = group.OrderBy(d => d.TimeUnix).ThenBy(d => d.Ticket).ToList();
-            var entries = ordered
-                .Where(d => string.Equals(d.EntryType, "IN", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(d.EntryType, "INOUT", StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            var exits = ordered
-                .Where(d => string.Equals(d.EntryType, "OUT", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(d.EntryType, "INOUT", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(d.EntryType, "OUT_BY", StringComparison.OrdinalIgnoreCase))
-                .ToList();
 
-            if (exits.Count == 0)
+            // M2: Walk deals chronologically per PositionId, maintaining signed open quantity,
+            // weighted average entry price, and pro-rata entry commission/fee pools.
+            // Netting INOUT flips split cleanly into close(old) + open(reversed) with exact fee conservation.
+            int openDir = 0; // +1 LONG, -1 SHORT, 0 flat
+            double openLots = 0.0;
+            double avgEntryPrice = 0.0;
+            double entryCommPool = 0.0;
+            double entryFeePool = 0.0;
+            long entryTimeUnix = 0;
+            ulong entryTicket = 0;
+            double entrySl = 0.0;
+            double entryTp = 0.0;
+            ulong entryMagic = 0;
+            string entryComment = string.Empty;
+
+            foreach (var deal in ordered)
             {
-                continue;
-            }
+                if (deal.Lots <= 0) continue;
+                var entryType = (deal.EntryType ?? string.Empty).Trim().ToUpperInvariant();
+                var isBuy = string.Equals(deal.Side, "BUY", StringComparison.OrdinalIgnoreCase);
+                var dealDir = isBuy ? 1 : -1;
 
-            // If entry deal was outside requested history window, synthesize reference from first exit
-            var primaryEntry = entries.FirstOrDefault();
-            var totalEntryLots = entries.Sum(e => e.Lots);
-            var weightedEntryPrice = totalEntryLots > 0
-                ? entries.Sum(e => e.Price * e.Lots) / totalEntryLots
-                : (primaryEntry?.Price ?? exits[0].Price);
-            var totalEntryCommission = entries.Sum(e => e.Commission);
-            var totalEntryFee = entries.Sum(e => e.Fee);
-
-            foreach (var exit in exits)
-            {
-                // For INOUT flip deals, skip if it is the very first deal with zero profit and no prior entry
-                if (primaryEntry is not null && exit.Ticket == primaryEntry.Ticket && entries.Count == 1)
+                if (entryType == "IN")
                 {
+                    if (openLots <= 1e-9)
+                    {
+                        openDir = dealDir;
+                        openLots = deal.Lots;
+                        avgEntryPrice = deal.Price;
+                        entryCommPool = deal.Commission;
+                        entryFeePool = deal.Fee;
+                        entryTimeUnix = deal.TimeUnix;
+                        entryTicket = deal.Ticket;
+                        entrySl = deal.StopLoss;
+                        entryTp = deal.TakeProfit;
+                        entryMagic = deal.MagicNumber;
+                        entryComment = deal.Comment;
+                    }
+                    else
+                    {
+                        avgEntryPrice = (avgEntryPrice * openLots + deal.Price * deal.Lots) / (openLots + deal.Lots);
+                        openLots += deal.Lots;
+                        entryCommPool += deal.Commission;
+                        entryFeePool += deal.Fee;
+                        if (entryMagic == 0 && deal.MagicNumber > 0) entryMagic = deal.MagicNumber;
+                    }
                     continue;
                 }
 
-                var side = primaryEntry is not null
-                    ? (string.Equals(primaryEntry.Side, "BUY", StringComparison.OrdinalIgnoreCase) ? "LONG" : "SHORT")
-                    : (string.Equals(exit.Side, "SELL", StringComparison.OrdinalIgnoreCase) ? "LONG" : "SHORT");
+                var isInOut = entryType == "INOUT";
+                var isOut = entryType is "OUT" or "OUT_BY" || isInOut;
+                if (!isOut) continue;
 
-                var lotRatio = totalEntryLots > 0 ? Math.Clamp(exit.Lots / totalEntryLots, 0.0, 1.0) : 1.0;
-                var allocatedCommission = Math.Round(totalEntryCommission * lotRatio + exit.Commission, 2);
-                var allocatedFee = Math.Round(totalEntryFee * lotRatio + exit.Fee, 2);
-                var grossProfit = Math.Round(exit.Profit, 2);
-                var swap = Math.Round(exit.Swap, 2);
-                var netProfit = Math.Round(grossProfit + allocatedCommission + swap + allocatedFee, 2);
+                double closeLots = 0.0;
+                double allocExitComm = 0.0;
+                double allocExitFee = 0.0;
 
-                var entryTime = primaryEntry?.TimeUnix ?? exit.TimeUnix;
-                var holdMinutes = Math.Max(0.0, Math.Round((exit.TimeUnix - entryTime) / 60.0, 1));
-                var returnPct = Math.Round((netProfit / Math.Max(runningEquity, 1.0)) * 100.0, 4);
-                runningEquity = Math.Max(1.0, runningEquity + netProfit);
+                // Determine how much volume closes the existing position leg.
+                if (openLots > 1e-9)
+                {
+                    closeLots = isInOut ? Math.Min(deal.Lots, openLots) : deal.Lots;
+                }
+                else if (!isInOut || deal.Profit != 0)
+                {
+                    // Exit-only window (opening deal predates history window)
+                    closeLots = deal.Lots;
+                }
 
-                var sl = exit.StopLoss > 0 ? exit.StopLoss : (primaryEntry?.StopLoss ?? 0);
-                var tp = exit.TakeProfit > 0 ? exit.TakeProfit : (primaryEntry?.TakeProfit ?? 0);
-                var magic = primaryEntry?.MagicNumber > 0 ? primaryEntry.MagicNumber : exit.MagicNumber;
-                var comment = !string.IsNullOrWhiteSpace(exit.Comment)
-                    ? exit.Comment
-                    : (primaryEntry?.Comment ?? string.Empty);
+                if (closeLots > 1e-9)
+                {
+                    var costBasisComplete = openLots >= closeLots - 1e-6;
+                    var poolConsumeFrac = openLots > 1e-9 ? Math.Min(1.0, closeLots / openLots) : 0.0;
+                    var dealCloseFrac = Math.Clamp(closeLots / deal.Lots, 0.0, 1.0);
 
-                roundTrips.Add(new MqTradeRoundTripDto(
-                    PositionId: group.Key,
-                    EntryDealTicket: primaryEntry?.Ticket ?? exit.Ticket,
-                    ExitDealTicket: exit.Ticket,
-                    Login: exit.Login,
-                    MagicNumber: magic,
-                    Symbol: exit.Symbol,
-                    Side: side,
-                    Lots: Math.Round(exit.Lots, 4),
-                    EntryTimeUnix: entryTime,
-                    ExitTimeUnix: exit.TimeUnix,
-                    EntryPrice: Math.Round(weightedEntryPrice, 5),
-                    ExitPrice: Math.Round(exit.Price, 5),
-                    StopLoss: Math.Round(sl, 5),
-                    TakeProfit: Math.Round(tp, 5),
-                    GrossProfit: grossProfit,
-                    Commission: allocatedCommission,
-                    Swap: swap,
-                    Fee: allocatedFee,
-                    NetProfit: netProfit,
-                    ReturnOnEquityPct: returnPct,
-                    HoldMinutes: holdMinutes,
-                    ExitReason: exit.Reason,
-                    Comment: comment));
+                    var allocEntryComm = entryCommPool * poolConsumeFrac;
+                    var allocEntryFee = entryFeePool * poolConsumeFrac;
+                    allocExitComm = deal.Commission * dealCloseFrac;
+                    allocExitFee = deal.Fee * dealCloseFrac;
+
+                    var allocatedCommission = Math.Round(allocEntryComm + allocExitComm, 2);
+                    var allocatedFee = Math.Round(allocEntryFee + allocExitFee, 2);
+                    var grossProfit = Math.Round(deal.Profit, 2);
+                    var swap = Math.Round(deal.Swap, 2);
+                    var netProfit = Math.Round(grossProfit + allocatedCommission + swap + allocatedFee, 2);
+
+                    var closedSide = openDir != 0
+                        ? (openDir > 0 ? "LONG" : "SHORT")
+                        : (dealDir < 0 ? "LONG" : "SHORT");
+                    var legEntryPrice = openLots > 1e-9 ? avgEntryPrice : deal.Price;
+                    var legEntryTime = openLots > 1e-9 ? entryTimeUnix : deal.TimeUnix;
+                    var legEntryTicket = openLots > 1e-9 ? entryTicket : deal.Ticket;
+
+                    var holdMinutes = Math.Max(0.0, Math.Round((deal.TimeUnix - legEntryTime) / 60.0, 1));
+                    var returnPct = Math.Round((netProfit / Math.Max(runningEquity, 1.0)) * 100.0, 4);
+                    runningEquity = Math.Max(1.0, runningEquity + netProfit);
+
+                    var sl = deal.StopLoss > 0 ? deal.StopLoss : entrySl;
+                    var tp = deal.TakeProfit > 0 ? deal.TakeProfit : entryTp;
+                    var magic = entryMagic > 0 ? entryMagic : deal.MagicNumber;
+                    var comment = !string.IsNullOrWhiteSpace(deal.Comment) ? deal.Comment : entryComment;
+
+                    roundTrips.Add(new MqTradeRoundTripDto(
+                        PositionId: group.Key,
+                        EntryDealTicket: legEntryTicket,
+                        ExitDealTicket: deal.Ticket,
+                        Login: deal.Login,
+                        MagicNumber: magic,
+                        Symbol: deal.Symbol,
+                        Side: closedSide,
+                        Lots: Math.Round(closeLots, 4),
+                        EntryTimeUnix: legEntryTime,
+                        ExitTimeUnix: deal.TimeUnix,
+                        EntryPrice: Math.Round(legEntryPrice, 5),
+                        ExitPrice: Math.Round(deal.Price, 5),
+                        StopLoss: Math.Round(sl, 5),
+                        TakeProfit: Math.Round(tp, 5),
+                        GrossProfit: grossProfit,
+                        Commission: allocatedCommission,
+                        Swap: swap,
+                        Fee: allocatedFee,
+                        NetProfit: netProfit,
+                        ReturnOnEquityPct: returnPct,
+                        HoldMinutes: holdMinutes,
+                        ExitReason: deal.Reason,
+                        Comment: comment,
+                        CostBasisComplete: costBasisComplete));
+
+                    entryCommPool -= allocEntryComm;
+                    entryFeePool -= allocEntryFee;
+                    openLots = Math.Max(0.0, openLots - closeLots);
+                    if (openLots <= 1e-9)
+                    {
+                        openDir = 0;
+                        openLots = 0.0;
+                        avgEntryPrice = 0.0;
+                        entryCommPool = 0.0;
+                        entryFeePool = 0.0;
+                        entryTimeUnix = 0;
+                        entryTicket = 0;
+                        entrySl = 0.0;
+                        entryTp = 0.0;
+                        entryMagic = 0;
+                        entryComment = string.Empty;
+                    }
+                }
+
+                // For INOUT reversals, open the new reversed leg with the remaining volume and remaining fee share
+                if (isInOut)
+                {
+                    var addedLots = deal.Lots - closeLots;
+                    if (addedLots > 1e-9)
+                    {
+                        openDir = dealDir;
+                        openLots = addedLots;
+                        avgEntryPrice = deal.Price;
+                        entryCommPool = deal.Commission - allocExitComm;
+                        entryFeePool = deal.Fee - allocExitFee;
+                        entryTimeUnix = deal.TimeUnix;
+                        entryTicket = deal.Ticket;
+                        entrySl = deal.StopLoss;
+                        entryTp = deal.TakeProfit;
+                        entryMagic = deal.MagicNumber;
+                        entryComment = deal.Comment;
+                    }
+                }
             }
         }
 

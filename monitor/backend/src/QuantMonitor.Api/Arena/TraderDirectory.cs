@@ -184,7 +184,9 @@ public sealed class TraderDirectory
                 AvgLongLots: view.AvgLongLots,
                 AvgShortLots: view.AvgShortLots,
                 ZeroOvernightCompliant: view.ZeroOvernightCompliant,
-                AccountKind: view.AccountKind));
+                AccountKind: view.AccountKind,
+                Copyable: card.Copyable,
+                CopyBlockedReason: card.CopyBlockedReason));
         }
 
         lock (_store.Gate)
@@ -223,7 +225,9 @@ public sealed class TraderDirectory
                     AvgLongLots: account.LongTrades > 0 ? Math.Round(account.LongLots / account.LongTrades, 2) : 0,
                     AvgShortLots: account.ShortTrades > 0 ? Math.Round(account.ShortLots / account.ShortTrades, 2) : 0,
                     ZeroOvernightCompliant: account.TotalSwap == 0 && account.Positions.All(p => p.Swap == 0),
-                    AccountKind: AccountKinds.PaperUser));
+                    AccountKind: AccountKinds.PaperUser,
+                    Copyable: card.Copyable,
+                    CopyBlockedReason: card.CopyBlockedReason));
             }
 
             result.AddRange(users.OrderByDescending(u => u.Return30dPct));

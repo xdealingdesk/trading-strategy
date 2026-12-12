@@ -6,7 +6,7 @@ import { fmtAgo } from './format';
 
 /** One sentence that goes with every library performance figure (past results, backtests). */
 export const LIBRARY_DISCLAIMER =
-  '影子盘：策略信号真实，按实时买卖价虚拟成交（含手续费与隔夜利息），不下真实订单。历史表现与回测结果不代表未来收益，不构成投资建议。';
+  '影子盘使用实时买卖价模拟成交。测试账户的委托及成交来自券商，资金用于测试。历史表现与回测结果不代表未来收益。';
 
 /** EXTREME risk class, short form for cards. */
 export const EXTREME_RISK_EXPLAIN = '马丁 / 网格类加仓策略：单边行情中可能亏掉分配资金的大部分。';
@@ -115,9 +115,9 @@ export function backtestModelLabel(model: string | null | undefined): string {
 export function backtestEngineLabel(engine: string | null | undefined): string {
   switch ((engine ?? '').toUpperCase()) {
     case 'TESTER':
-      return 'MT5 策略测试器';
+      return '历史回测引擎';
     case 'TESTER_SHADOW':
-      return 'MT5 策略测试器 · 影子模式';
+      return '历史回测引擎 · 影子模式';
     default:
       return engine || '—';
   }

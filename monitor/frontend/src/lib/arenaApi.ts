@@ -1,6 +1,7 @@
 import { requestJson } from './http';
 import type {
   ArenaConfigDto,
+  ArenaProfileDto,
   AuthMeDto,
   BarReplayDatasetDto,
   BattleTerminalResponseDto,
@@ -18,6 +19,7 @@ import type {
   PlaceOrderRequest,
   SmartTraderProfileDto,
   TrenchesBoardDto,
+  UpdateArenaProfileRequest,
 } from '../types/arena';
 
 const enc = encodeURIComponent;
@@ -47,11 +49,27 @@ export const arenaApi = {
 
   getTraders: (signal?: AbortSignal) => requestJson<SmartTraderProfileDto[]>('/api/arena/traders', { signal }),
 
-  getCallouts: (symbol = 'ALL', limit = 60, signal?: AbortSignal) =>
-    requestJson<CalloutPostDto[]>(`/api/arena/callouts?symbol=${enc(symbol)}&limit=${limit}`, { signal }),
+  getProfile: (signal?: AbortSignal) => requestJson<ArenaProfileDto>('/api/arena/profile', { signal }),
+
+  updateProfile: (payload: UpdateArenaProfileRequest) =>
+    requestJson<ArenaProfileDto>('/api/arena/profile', { method: 'PUT', json: payload }),
+
+  getCallouts: (symbol = 'ALL', limit = 60, signal?: AbortSignal) => {
+    const sym = symbol.trim();
+    const qs = !sym || sym.toUpperCase() === 'ALL' ? `limit=${limit}` : `symbol=${enc(sym)}&limit=${limit}`;
+    return requestJson<CalloutPostDto[]>(`/api/arena/callouts?${qs}`, { signal });
+  },
 
   createCallout: (payload: { symbol: string; side: string; content: string; positionId?: string }) =>
     requestJson<CalloutPostDto>('/api/arena/callouts', { method: 'POST', json: payload }),
+
+  toggleCalloutLike: (calloutId: string) =>
+    requestJson<{ calloutId: string; liked: boolean; likes: number }>(`/api/arena/callouts/${enc(calloutId)}/like`, {
+      method: 'POST',
+    }),
+
+  deleteCallout: (calloutId: string) =>
+    requestJson<{ deleted: string }>(`/api/arena/callouts/${enc(calloutId)}`, { method: 'DELETE' }),
 
   getCopyTasks: (signal?: AbortSignal) => requestJson<PaperCopyTaskDto[]>('/api/arena/copy-tasks', { signal }),
 

@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 namespace QuantMonitor.Api.Library;
 
 // Formats: mql5/README.md "Telemetry contract" and mql5/Include/TradingX/TxCore.mqh (read-only for this API).
-// Unknown fields are ignored, missing fields keep their defaults; login / server are never read.
+// Login is used privately to classify designated test accounts and is never included in response DTOs.
 
 public sealed class TxStrategyFile
 {
@@ -16,6 +16,7 @@ public sealed class TxStrategyFile
     public string? Family { get; set; }
     public string? RiskClass { get; set; }
     public string? RunMode { get; set; }
+    public long Login { get; set; }
     /// <summary>MT5 trade mode of the account: "DEMO" | "CONTEST" | "REAL" (not an identifier).</summary>
     public string? AccountMode { get; set; }
     public string? Symbol { get; set; }
@@ -100,7 +101,8 @@ public sealed class TxMarketSymbol
 
 public sealed record TxBacktestResult(
     long Magic, string Label, string From, string To, string Engine,
-    int Trades, int Wins, double NetPnl, double ProfitFactor, double MaxDrawdownPct, bool Halted);
+    int Trades, int Wins, double NetPnl, double ProfitFactor, double MaxDrawdownPct, bool Halted,
+    string Model, double Deposit, double? EndFloatingPnl);
 
 public sealed record TxBacktestsFile(string Model, double Deposit, IReadOnlyList<TxBacktestResult> Results);
 
@@ -156,7 +158,9 @@ public static class TelemetryParser
                 results.Add(new TxBacktestResult(
                     magic, Str(r, "label"), Str(r, "from"), Str(r, "to"), Str(r, "engine"),
                     (int)Num(r, "trades"), (int)Num(r, "wins"), Num(r, "netPnl"), Num(r, "profitFactor"),
-                    Num(r, "maxDrawdownPct"), r.TryGetProperty("halted", out var h) && h.ValueKind == JsonValueKind.True));
+                    Num(r, "maxDrawdownPct"), r.TryGetProperty("halted", out var h) && h.ValueKind == JsonValueKind.True,
+                    r.TryGetProperty("model", out _) ? Str(r, "model") : model,
+                    OptionalNum(r, "deposit") ?? deposit, OptionalNum(r, "endFloatingPnl")));
             }
         }
 
@@ -165,11 +169,13 @@ public static class TelemetryParser
         static string Str(JsonElement e, string name) =>
             e.TryGetProperty(name, out var v) ? v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : v.ToString() : "";
 
-        static double Num(JsonElement e, string name)
+        static double Num(JsonElement e, string name) => OptionalNum(e, name) ?? 0;
+
+        static double? OptionalNum(JsonElement e, string name)
         {
-            if (!e.TryGetProperty(name, out var v)) return 0;
-            if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d)) return d;
-            return v.ValueKind == JsonValueKind.String && double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : 0;
+            if (!e.TryGetProperty(name, out var v)) return null;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) && double.IsFinite(d)) return d;
+            return v.ValueKind == JsonValueKind.String && double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out d) && double.IsFinite(d) ? d : null;
         }
     }
 

@@ -7,8 +7,12 @@
   is created on WinSta0\Default, where chart windows can be built (see TxDesktop.ps1).
 
   The login comes from -BaseConfig, an existing MT5 start config whose [Common] section holds
-  Login / Password / Server. A temporary launch config is written next to it and removed again once
-  the terminal is up.
+  Login / Password / Server. A temporary launch config is written to <terminal>\config (readable only by
+  SYSTEM, Administrators and the caller) and removed again once the terminal is up.
+
+  A terminal with a binding record (<terminal>\tx_binding.json, written by Install-TxStrategyAccount.ps1 and
+  Deploy-TxHost.ps1) is a managed session-0 terminal and starts only as SYSTEM: from another account it would
+  run in the wrong session and write its telemetry where neither the watchdog nor the backend looks.
 
 .EXAMPLE
   .\Start-TxHost.ps1 -TerminalDir C:\MT5-Quant\S2-XHS -BaseConfig C:\MT5-Quant\S2-XHS\config\startup_500091.ini
@@ -26,9 +30,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'TxDesktop.ps1')
+. (Join-Path $PSScriptRoot 'TxSafety.ps1')
 
 $exe = Join-Path $TerminalDir 'terminal64.exe'
 if (-not (Test-Path $exe)) { throw "terminal64.exe not found in $TerminalDir" }
+if ((Test-Path (Join-Path $TerminalDir 'tx_binding.json')) -and -not (Test-TxIsSystem)) {
+    throw "$TerminalDir is a managed session-0 terminal (tx_binding.json): start it as SYSTEM (its scheduled task or AWS SSM), not as '$([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)'."
+}
 Remove-Item (Join-Path $TerminalDir 'tx_host.hold') -Force -ErrorAction SilentlyContinue   # an explicit start lifts a maintenance hold
 
 $running = @(Get-TxTerminalProcess -TerminalDir $TerminalDir)
@@ -47,7 +55,8 @@ $lines = @('[Common]') + (Get-TxCommonSection -ConfigPath $BaseConfig) + @(
     '[Charts]', "ProfileLast=$ProfileName", "MaxBars=$MaxBars",
     '[Experts]', 'Enabled=1', ("AllowLiveTrading={0}" -f $(if ($AllowAlgoTrading) { 1 } else { 0 })), 'AllowDllImport=0', 'Account=0', 'Profile=0')
 $ini = Join-Path $TerminalDir 'config\tx_host_launch.ini'
-[System.IO.File]::WriteAllLines($ini, [string[]]$lines, [System.Text.Encoding]::Unicode)
+# it holds a copy of the password: SYSTEM, Administrators and the caller (the terminal's own account) only
+Write-TxRestrictedText -Path $ini -Lines ([string[]]$lines) -Encoding ([System.Text.Encoding]::Unicode) -IncludeCurrentUser
 
 $logFile = Join-Path $TerminalDir ("logs\{0}.log" -f (Get-Date).ToString('yyyyMMdd'))
 function Read-TxLogLines([string]$path) {
@@ -67,14 +76,16 @@ try {
         $new = @(Read-TxLogLines $logFile | Select-Object -Skip $skip)
         $loaded = @($new | Where-Object { $_ -match 'expert .+ loaded successfully' })
         $failed = @($new | Where-Object { $_ -match "`tExperts`t" -and $_ -match 'fail|cannot|not found|invalid' })
-    } while ($loaded.Count -lt $expected -and (Get-Date) -lt $deadline -and (Get-Process -Id $procId -ErrorAction SilentlyContinue))
+    # LiveUpdate can hand off to a replacement terminal after the first PID exits.
+    # Keep the launch config available until that terminal also has time to read it.
+    } while ($loaded.Count -lt $expected -and (Get-Date) -lt $deadline)
 }
 finally {
     Start-Sleep -Seconds 2
     Remove-Item $ini -Force -ErrorAction SilentlyContinue      # it holds a copy of the login
 }
 
-if (-not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { Write-Output 'host exited right after start'; exit 3 }
+if (-not (Get-TxTerminalProcess -TerminalDir $TerminalDir)) { Write-Output 'no terminal remained in the requested portable directory'; exit 3 }
 Write-Output ("experts loaded: {0}/{1}" -f $loaded.Count, $expected)
 foreach ($l in $failed) { Write-Output ("  problem: " + ($l -replace '^\S+\s+\d+\s+', '')) }
 if ($loaded.Count -lt $expected) { exit 2 }

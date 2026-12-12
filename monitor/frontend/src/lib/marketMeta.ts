@@ -30,7 +30,7 @@ export interface EnumMeta {
 export function quoteSourceMeta(source: string | null | undefined): EnumMeta {
   switch ((source ?? '').toUpperCase()) {
     case 'LONDON_MT5':
-      return { label: '经纪商报价', tone: 'ok', description: '来自经纪商 MT5 行情源的报价' };
+      return { label: '经纪商报价', tone: 'ok', description: '来自经纪商实时行情源的报价' };
     case 'DELAYED_PROXY':
       return { label: '延迟报价', tone: 'warn', description: '第三方代理行情，存在延迟，价格仅供参考' };
     case 'SIMULATED':
@@ -76,6 +76,8 @@ export function accountKindMeta(kind: string | null | undefined): EnumMeta {
   switch ((kind ?? '').toUpperCase()) {
     case 'LIVE_STRATEGY':
       return { label: '实盘策略', tone: 'ok', description: '真实资金的策略账户' };
+    case 'TEST_STRATEGY':
+      return { label: '测试账户 · 券商委托', tone: 'warn', description: '策略向指定测试、Demo 或竞赛账户发送真实委托，成交使用券商回报。' };
     case 'SHADOW_STRATEGY':
       return {
         label: '影子盘策略',
@@ -84,6 +86,13 @@ export function accountKindMeta(kind: string | null | undefined): EnumMeta {
       };
     case 'PAPER_USER':
       return { label: '模拟盘用户', tone: 'neutral', description: '使用虚拟资金的模拟盘用户' };
+    case 'UNVERIFIED':
+    case 'UNKNOWN':
+      return {
+        label: '账户性质待核实',
+        tone: 'warn',
+        description: '服务端尚未确认这是真实资金账户（未登记为实盘账户或券商信息不全），按非真实资金展示。',
+      };
     default:
       return { label: '未分类', tone: 'neutral', description: `服务端未说明的账户类型：${kind || '空'}` };
   }

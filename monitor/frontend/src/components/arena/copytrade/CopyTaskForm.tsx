@@ -47,6 +47,9 @@ function targetProblem(
   if (!selectedId) return '请选择跟单对象';
   if (!trader) return '该交易员已不在可跟单列表中，请重新选择';
   if (isSelfTrader(trader)) return '不能跟单自己的账户';
+  if (trader.copyable === false) {
+    return trader.copyBlockedReason || `${trader.primarySymbol || '该策略'} 暂不支持模拟跟单`;
+  }
   if (tasks.some((t) => t.targetTraderId === trader.traderId)) {
     return `你已在跟单 ${trader.handle}，可在任务列表中暂停或删除`;
   }

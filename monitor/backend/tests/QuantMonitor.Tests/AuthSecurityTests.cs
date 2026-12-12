@@ -352,15 +352,15 @@ public sealed class AuthSecurityTests
     [Fact]
     public async Task Health_IsStatusFlagsOnly_DetailsNeedAdmin()
     {
-        // RealMt5 mode with a missing snapshot: the data source's internal error contains a server file path.
+        // RealMt5 mode with a missing exporter folder: the data source's internal error contains a server file path.
         var marker = $"tx_missing_{Guid.NewGuid():N}";
-        var missing = Path.Combine(Path.GetTempPath(), marker, "real_mt5_snapshot.json");
+        var missing = Path.Combine(Path.GetTempPath(), marker, "Common", "Files");
         using var factory = TestApp.Create(new Dictionary<string, string?>
         {
             ["Monitor:Mode"] = "RealMt5",
             ["Monitor:Auth:RequireApiKey"] = "true",
             ["Monitor:Auth:ApiKey"] = TestApp.ApiKey,
-            ["Monitor:RealMt5:SnapshotPath"] = missing,
+            ["Monitor:RealMt5:ExportDir"] = missing,
             ["Monitor:RealMt5:AccountsPath"] = missing + ".accounts.json"
         }, environment: "Production");
         using var client = factory.CreateClient();

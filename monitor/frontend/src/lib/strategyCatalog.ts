@@ -30,6 +30,30 @@ export const FAMILY_ZH: Readonly<Record<string, string>> = {
 export const RISK_ZH: Readonly<Record<string, string>> = { MEDIUM: '中风险', HIGH: '高风险', EXTREME: '极高风险' };
 
 export const STRATEGY_COPY: Readonly<Record<string, StrategyCopy>> = {
+  'tx-trend-pullback': {
+    nameZh: '黄金趋势回踩',
+    origin: 'Trading X 原创实现，顺势回踩交易。',
+    summary: '黄金 H1 回踩 EMA20，等待下一根收盘价确认趋势恢复。',
+    entry: 'EMA20 位于上行 EMA100 上方，回踩 EMA20 后收盘突破回踩柱高点时做多；做空条件对称。',
+    stop: '止损放在两根信号柱极值外，加 0.15 ATR 缓冲，初始距离至少 1 ATR。',
+    exit: '收盘跌破多头趋势线或升破空头趋势线时离场；浮盈达 1 ATR 后启用 2.5 ATR 跟踪止损。',
+  },
+  'tx-asia-range-fade': {
+    nameZh: '欧元亚洲时段假突破',
+    origin: 'Trading X 原创实现，区间假突破回归。',
+    summary: 'EURUSD M15 单侧扫过亚洲时段区间后收回，目标为区间中点。',
+    entry: '以 UTC 00:00–06:00 定义区间，随后观察至 10:00。扫过单侧边界超过 0.1 ATR 并收回区间，且到中点的盈亏空间符合要求才入场。',
+    stop: '放在扫破柱极值外 0.15 ATR，空头另计点差。',
+    exit: '在区间中点止盈。UTC 12:00 起发出平仓指令。',
+  },
+  'tx-ny-orb-retest': {
+    nameZh: '纳指纽约开盘突破回踩',
+    origin: 'Trading X 原创实现，Opening Range Breakout 回踩确认。',
+    summary: 'NAS100 M15 使用纽约现金市场开盘后首 30 分钟形成的区间，突破后等待单独一根 K 线回踩。',
+    entry: '纽约时间 09:30–10:00 定义区间，收盘突破后等待后续 K 线触及原边界并收在突破方向。',
+    stop: '止损放在回踩柱极值和原边界外，加 0.15 ATR 缓冲，空头另计点差。',
+    exit: '目标为初始风险的 2 倍；纽约时间 12:45 起发出平仓指令。',
+  },
   'tx-ema-cross': {
     nameZh: 'EMA 均线交叉',
     origin: '经典快慢 EMA 交叉',

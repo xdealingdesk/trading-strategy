@@ -63,7 +63,7 @@ public sealed record TrenchSignal(
     DateTimeOffset CreatedAtUtc);
 
 /// <summary>
-/// Seam for the strategy signal feed (added by the strategy-runner work). Until a real implementation is
+/// Seam for the strategy signal feed (the strategy library: TxCore EA telemetry). Until a real implementation is
 /// registered, the "setup" and "breakout" columns are empty – they are never filled with templates.
 /// </summary>
 public interface ITrenchSignalSource
@@ -91,7 +91,8 @@ public sealed record LeaderOpenEvent(
     double StopLoss,
     double TakeProfit,
     double LeaderEquityUsd,
-    double? LeaderValuePerUnitUsd = null);
+    double? LeaderValuePerUnitUsd = null,
+    string LeaderCurrency = "USD");
 
 /// <summary>Contract specs of the broker the strategies trade at (tx_market_symbols.json of the market feed EA).</summary>
 public interface IBrokerContractSource
@@ -107,6 +108,13 @@ public sealed class NullBrokerContractSource : IBrokerContractSource
 {
     public double? ValuePerUnitUsd(string brokerOrCanonicalSymbol) => null;
 }
+
+/// <summary>The leader partially reduced an open position (M3: proportional follower reduction).</summary>
+public sealed record LeaderReduceEvent(
+    string TraderId,
+    string LeaderPositionKey,
+    double CloseFraction,
+    double RemainingLeaderLots);
 
 /// <summary>The leader's position is fully closed.</summary>
 public sealed record LeaderCloseEvent(string TraderId, string LeaderPositionKey);

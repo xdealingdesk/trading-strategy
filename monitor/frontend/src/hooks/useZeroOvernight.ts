@@ -61,12 +61,13 @@ export function useCutoffCountdown(): { secondsLeft: number | null; cutoffUtcMs:
     return () => window.clearInterval(timer);
   }, [timeZone, localTime]);
 
+  const skipWeekends = (config?.environment ?? 'LIVE').toUpperCase() !== 'DEMO';
   return useMemo(() => {
     if (!timeZone || !localTime) return { secondsLeft: null, cutoffUtcMs: null };
-    const cutoffUtcMs = nextOccurrenceUtcMs(timeZone, localTime, nowMs);
+    const cutoffUtcMs = nextOccurrenceUtcMs(timeZone, localTime, nowMs, skipWeekends);
     return {
       cutoffUtcMs,
       secondsLeft: cutoffUtcMs === null ? null : Math.max(0, Math.round((cutoffUtcMs - nowMs) / 1000)),
     };
-  }, [timeZone, localTime, nowMs]);
+  }, [timeZone, localTime, nowMs, skipWeekends]);
 }

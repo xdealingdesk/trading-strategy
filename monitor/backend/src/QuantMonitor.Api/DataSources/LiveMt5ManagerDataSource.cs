@@ -29,7 +29,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         ["XAGUSD"] = ["XAGUSD.", "XAGUSD", "XAGUSD.stp", "SILVER"],
         ["NAS100"] = ["NAS100.", "NAS100", "USTEC", "US100", "NDX100"],
         ["US30"] = ["US30.", "US30", "DJ30", "WS30"],
-        ["GER40"] = ["GER40.", "GER40", "DE40", "DAX40"],
+        ["GER40"] = ["GER40.", "GER40", "DE40", "DAX40", "GER30", "DE30", "DAX30", "DAX", "GDAXI", "GER40cash"],
         ["EURUSD"] = ["EURUSD.", "EURUSD", "EURUSD.stp"],
         ["GBPUSD"] = ["GBPUSD.", "GBPUSD", "GBPUSD.stp"],
         ["USDJPY"] = ["USDJPY.", "USDJPY", "USDJPY.stp"],
@@ -69,7 +69,18 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
     private DateTimeOffset _lastAccountRpcUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastBundleRebuildUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastQuoteFlushUtc = DateTimeOffset.MinValue;
+    private long _snapshotSeq;
     private Dictionary<ulong, (double Balance, double Equity, double Floating)> _cachedAccountsByLogin = [];
+
+    // Snapshot completeness (only complete snapshots move drawdown peaks, the day start, or copy-trade state):
+    // the full deal history was loaded once, the last deal pull did not fail, and per login the implied opening
+    // balance agrees with the previous fresh round (LiveSnapshotRules).
+    private bool _dealHistoryLoaded;
+    private bool _lastDealPullFailed;
+    private readonly Dictionary<ulong, double> _dealAnchorByLogin = [];
+
+    // Last deposit currency seen per group, so a failed GroupGet does not turn a known currency into a guess.
+    private readonly Dictionary<string, string> _groupCurrency = new(StringComparer.OrdinalIgnoreCase);
 
 #if MT5_MANAGER_SDK
     private CIMTManagerAPI? _manager;
@@ -586,6 +597,10 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
         _connected = true;
         _lastError = null;
+        // Deal / position events may have been missed while disconnected: re-read both (the delta pull starts at the
+        // last sync) before the next snapshot.
+        _dealDirtyFlag = true;
+        _positionDirtyFlag = true;
         _manager.SelectedAddAll();
         RefreshSymbolMapUnlocked();
         PollTicksFallbackUnlocked();
@@ -701,6 +716,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
         // 1. RAM-pumped target logins (microseconds!)
         var usersByLogin = new Dictionary<ulong, (string Name, string Group, double Balance, int Leverage)>();
+        var usersOk = false;
         var userArray = _manager.UserCreateArray();
         try
         {
@@ -726,6 +742,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
             if (uRes == MTRetCode.MT_RET_OK || uRes == MTRetCode.MT_RET_OK_NONE)
             {
+                usersOk = true;
                 var total = userArray.Total();
                 for (uint i = 0; i < total; i++)
                 {
@@ -750,6 +767,13 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
             userArray?.Release();
         }
 
+        if (!usersOk)
+        {
+            // A failed user query is not "no accounts": keep the last snapshot instead of emptying the monitor.
+            _logger.LogWarning("MT5 Manager user query failed; keeping the last snapshot.");
+            return;
+        }
+
         var logins = usersByLogin.Keys.OrderBy(x => x).ToArray();
         if (logins.Length == 0)
         {
@@ -763,6 +787,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
                              || _positionDirtyFlag
                              || (nowUtc - _lastAccountRpcUtc) > TimeSpan.FromSeconds(15);
         var accountsByLogin = new Dictionary<ulong, (double Balance, double Equity, double Floating)>(_cachedAccountsByLogin);
+        var freshAccountLogins = new HashSet<ulong>();   // read this round; the rest are cached values
         var accArray = _manager.UserCreateAccountArray();
         try
         {
@@ -785,6 +810,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
                     if (a is not null)
                     {
                         accountsByLogin[a.Login()] = (a.Balance(), a.Equity(), a.Floating());
+                        freshAccountLogins.Add(a.Login());
                     }
                 }
                 if (needAccountRpc) _lastAccountRpcUtc = nowUtc;
@@ -814,26 +840,39 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
                 var dRes = _manager.DealRequestByLogins(logins, fromUnix, toUnix, dealArray);
                 if (dRes == MTRetCode.MT_RET_OK || dRes == MTRetCode.MT_RET_OK_NONE)
                 {
-                    if (needFullDealPull)
-                    {
-                        _dealsByTicket.Clear();
-                        _lastFullDealSyncUtc = nowUtc;
-                    }
-
+                    var pulled = new List<MqDealDto>((int)dealArray.Total());
                     var total = dealArray.Total();
                     for (uint i = 0; i < total; i++)
                     {
                         var d = dealArray.Next(i);
                         if (d is null) continue;
-                        var dto = MapDeal(d);
-                        _dealsByTicket[dto.Ticket] = dto;
+                        pulled.Add(MapDeal(d));
                     }
 
+                    // Item 9: merge, never clear-and-refill. The full pull's window slides forward, and dropping the
+                    // deals that left it changed capital and net profit every 15 minutes (a fake drawdown).
+                    if (needFullDealPull)
+                    {
+                        LiveSnapshotRules.MergeDeals(_dealsByTicket, pulled, logins.ToHashSet(), ToUtc(fromUnix), ToUtc(toUnix));
+                        _lastFullDealSyncUtc = nowUtc;
+                        _dealHistoryLoaded = true;
+                    }
+                    else
+                    {
+                        LiveSnapshotRules.MergeDeals(_dealsByTicket, pulled);
+                    }
+
+                    _lastDealPullFailed = false;
                     _lastDealSyncServerUnix = srvUnix > 0 ? srvUnix : nowUtc.ToUnixTimeSeconds();
                     _dealDirtyFlag = false;
                     _logger.LogInformation(
                         "MT5 Manager synced {Count} deals ({Mode}, logins={Logins}, cachedTotal={Total}).",
                         total, needFullDealPull ? "FULL" : "DELTA", logins.Length, _dealsByTicket.Count);
+                }
+                else
+                {
+                    _lastDealPullFailed = true;
+                    _logger.LogWarning("MT5 Manager deal request ({Mode}) failed: {Code}.", needFullDealPull ? "FULL" : "DELTA", dRes);
                 }
             }
             finally
@@ -844,6 +883,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
         // 4. RAM-pumped Open Positions (microseconds!)
         var allPositions = new List<OpenPositionDto>();
+        var positionsComplete = false;
         var posArray = _manager.PositionCreateArray();
         try
         {
@@ -856,6 +896,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
             if (pRes == MTRetCode.MT_RET_OK || pRes == MTRetCode.MT_RET_OK_NONE)
             {
+                positionsComplete = true;
                 var total = posArray.Total();
                 for (uint i = 0; i < total; i++)
                 {
@@ -902,6 +943,31 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
         var defaultGoldSym = ResolveBrokerSymbol("XAUUSD");
         var nextBundles = new Dictionary<string, CachedStrategyBundle>(StringComparer.OrdinalIgnoreCase);
+        var snapshotSeq = Interlocked.Increment(ref _snapshotSeq);
+
+        // Resolve deposit currency per MT5 group via pumped group config (M4)
+        var currencyByGroup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var groupObj = _manager.GroupCreate();
+        try
+        {
+            if (groupObj is not null)
+            {
+                foreach (var gName in usersByLogin.Values.Select(u => u.Group).Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    if (string.IsNullOrWhiteSpace(gName)) continue;
+                    if (_manager.GroupGet(gName, groupObj) == MTRetCode.MT_RET_OK)
+                    {
+                        var ccy = groupObj.Currency();
+                        if (!string.IsNullOrWhiteSpace(ccy))
+                            currencyByGroup[gName] = ccy.Trim().ToUpperInvariant();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            groupObj?.Release();
+        }
 
         foreach (var login in logins)
         {
@@ -911,6 +977,21 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
             var authBalance = accountsByLogin.TryGetValue(login, out var acc0) ? acc0.Balance : userMeta.Balance;
             var realizedFromTrades = loginDeals.Where(d => d.Side is "BUY" or "SELL").Sum(d => d.NetProfit);
+
+            // Item 9: a snapshot is complete only when this round read the account, the positions query succeeded,
+            // the deal history is loaded and in step with the balance. Anything else (failed login / RPC, failed
+            // position query, missing deals) must not move peaks, the day start or copy-trade state.
+            var accountFresh = freshAccountLogins.Contains(login);
+            var anchorStable = false;
+            if (accountFresh)
+            {
+                var anchor = LiveSnapshotRules.ImpliedOpeningBalance(acc0.Balance, loginDeals);
+                anchorStable = LiveSnapshotRules.AnchorStable(
+                    _dealAnchorByLogin.TryGetValue(login, out var previousAnchor) ? previousAnchor : null, anchor);
+                _dealAnchorByLogin[login] = anchor;
+            }
+
+            var snapshotComplete = accountFresh && positionsComplete && _dealHistoryLoaded && !_lastDealPullFailed && anchorStable;
             var (accountCapital, laterFlows) = TradeReconstructor.ExtractCapital(
                 loginDeals, TradeReconstructor.FallbackCapital(authBalance, realizedFromTrades));
 
@@ -954,10 +1035,18 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
                 var primarySymbol = stratPos.FirstOrDefault()?.Symbol
                     ?? roundTrips.GroupBy(t => t.Symbol).OrderByDescending(g => g.Count()).FirstOrDefault()?.Key
+                    ?? label?.PrimarySymbol
                     ?? defaultGoldSym;
 
                 double? authBal = singleStrategyOnAccount && accountsByLogin.TryGetValue(login, out var acc) ? acc.Balance : null;
                 double? authEq = singleStrategyOnAccount && accountsByLogin.TryGetValue(login, out acc) ? acc.Equity : null;
+                var accountCcy = LiveSnapshotRules.ResolveCurrency(userMeta.Group, currencyByGroup, _groupCurrency);
+                var tradeMode = userMeta.Group.Contains("demo", StringComparison.OrdinalIgnoreCase)
+                    ? "DEMO"
+                    : userMeta.Group.Contains("contest", StringComparison.OrdinalIgnoreCase)
+                        ? "CONTEST"
+                        : "REAL";
+                var dayStartEq = _drawdowns.GetDayStartEquity(strategyId, nowUtc);
 
                 var analysis = QuantMetricsEngine.AnalyzeStrategy(
                     strategyId: strategyId,
@@ -975,10 +1064,16 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
                     nowUtc: nowUtc,
                     authoritativeBalance: authBal,
                     authoritativeEquity: authEq,
-                    capitalFlows: wholeAccount ? laterFlows : null);
+                    capitalFlows: wholeAccount ? laterFlows : null,
+                    dayStartEquity: dayStartEq,
+                    accountTradeMode: tradeMode,
+                    accountCurrency: accountCcy,
+                    positionsComplete: positionsComplete,
+                    snapshotSequence: snapshotSeq,
+                    snapshotComplete: snapshotComplete);
 
                 nextBundles[strategyId] = new CachedStrategyBundle(
-                    Summary: _drawdowns.Apply(analysis.Summary),
+                    Summary: _drawdowns.Apply(analysis.Summary, DrawdownWatermarks.BasisOf(strategyCapital, stratDeals)),
                     Analysis: analysis,
                     Deals: stratDeals,
                     RoundTrips: roundTrips,

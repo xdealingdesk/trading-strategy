@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.Options;
 using QuantMonitor.Api.Analytics;
 using QuantMonitor.Api.Arena;
@@ -15,13 +16,15 @@ using QuantMonitor.Api.Security;
 using QuantMonitor.Api.Services;
 using QuantMonitor.Api.Storage;
 
-// Dedicated isolated Windows Service mode for running live S1/S2 strategies completely decoupled from API
+// Strategies execute as native MQL5 EAs (TxCore) in the MT5 terminals; this service only reads (Manager API, EA
+// telemetry files) and runs the paper arena. It starts no Python process.
+// The retired Python runner service (TradingXStrategyRunner, started with --strategy-runner-service) must not start
+// a second API host against the same databases if it is still registered: refuse to start.
 if (args.Contains("--strategy-runner-service", StringComparer.OrdinalIgnoreCase))
 {
-    var runnerBuilder = Host.CreateApplicationBuilder(args);
-    runnerBuilder.Services.AddWindowsService(opts => opts.ServiceName = "TradingXStrategyRunner");
-    runnerBuilder.Services.AddHostedService<StrategyRunnerServiceHost>();
-    await runnerBuilder.Build().RunAsync();
+    Console.Error.WriteLine(
+        "--strategy-runner-service was removed: strategies run as MQL5 EAs (TxCore). Delete the TradingXStrategyRunner service.");
+    Environment.ExitCode = 2;
     return;
 }
 
@@ -49,6 +52,10 @@ builder.Services.AddSignalR().AddJsonProtocol(o =>
 
 builder.Services.AddSingleton<SnapshotRepository>();
 builder.Services.AddSingleton<DrawdownWatermarks>();
+builder.Services.AddSingleton(sp => new AccountClassifier(
+    sp.GetRequiredService<IOptions<MonitorOptions>>(),
+    sp.GetRequiredService<IOptions<StrategyLibraryOptions>>(),
+    sp.GetRequiredService<IOptions<ArenaOptions>>()));
 builder.Services.AddSingleton<Mt5AccountPoolStore>();
 builder.Services.AddSingleton<SupabaseJwtVerifier>();
 builder.Services.AddSingleton<StrategyVisibility>();
@@ -71,7 +78,6 @@ builder.Services.AddSingleton<IMt5MonitorDataSource>(sp =>
 
 builder.Services.AddHostedService<LiveBroadcastService>();
 builder.Services.AddHostedService<LiveQuoteBridgeService>();
-builder.Services.AddHostedService<RealMt5PollerHostedService>();
 
 // CORS: exact origins only (Monitor:AllowedOrigins). No wildcard hosts, because credentials are allowed.
 builder.Services.AddCors();
@@ -136,12 +142,20 @@ builder.Services.AddRateLimiter(o =>
         sp => sp.GetRequiredService<IOptions<ArenaOptions>>().Value.SocialWritesPerMinute));
 });
 
+builder.Services.Configure<ForwardedHeadersOptions>(o =>
+{
+    o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    // Trust local reverse proxies (e.g. Caddy on loopback); keep strict loopback trust by default
+    o.ForwardLimit = 2;
+});
+
 var app = builder.Build();
 
 // Fail closed: refuse to start on an unknown mode or a half-configured / missing authentication setup.
 MonitorStartupValidator.ThrowIfInvalid(app.Services);
 LogStartupPosture(app);
 
+app.UseForwardedHeaders();
 app.UseCors("QuantMonitorCors");
 app.UseAuthentication();
 app.UseAuthorization();

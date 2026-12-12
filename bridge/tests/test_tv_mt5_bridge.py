@@ -9,15 +9,45 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from tradingview_mcp.bridge.hub import create_bridge_app
-from tradingview_mcp.bridge.models import BridgeConfig, NoOvernightConfig, TradingViewSignal
-from tradingview_mcp.bridge.mt5_executor import ExecutionRouter, MarketSnapshot
-from tradingview_mcp.bridge.risk_kernel import (
+from tradingx_bridge.hub import create_bridge_app
+from tradingx_bridge.models import BridgeConfig, NoOvernightConfig, StrategySpec, TradingViewSignal
+from tradingx_bridge.mt5_executor import ExecutionRouter, MarketSnapshot
+from tradingx_bridge.risk_kernel import (
     compute_safe_lot,
     is_entry_allowed,
     should_force_flatten,
 )
-from tradingview_mcp.bridge.store import BridgeStore
+from tradingx_bridge.store import BridgeStore
+
+# TradingView-only test strategies. Their magics sit outside the EA-reserved ones
+# (20262101/20262102 and 20263000-20263999), which the bridge refuses.
+TREND_MAGIC = 20264001
+VOL_MAGIC = 20264002
+
+
+def _test_strategies() -> dict[str, StrategySpec]:
+    return {
+        "TV_TREND": StrategySpec(
+            strategy_id="TV_TREND",
+            display_name="TV trend (fixed lot)",
+            magic=TREND_MAGIC,
+            timeframe="30m",
+            base_lot=0.05,
+            max_lot=0.10,
+            use_vol_mult=False,
+            allowed_symbols=["XAUUSD"],
+        ),
+        "TV_VOL": StrategySpec(
+            strategy_id="TV_VOL",
+            display_name="TV vol-scaled",
+            magic=VOL_MAGIC,
+            timeframe="1h",
+            base_lot=0.05,
+            max_lot=0.10,
+            use_vol_mult=True,
+            allowed_symbols=["XAUUSD"],
+        ),
+    }
 
 
 class FakeMT5Backend:
@@ -109,10 +139,11 @@ class FakeMT5Backend:
 
 def _make_cfg(tmp_path: Path, mode: str = "shadow", confirm_live: int | None = None) -> BridgeConfig:
     return BridgeConfig(
-        webhook_secret="super_secret_test_token",
+        webhook_secret="super_secret_test_token_0123456789abcd",
         execution_mode=mode,  # type: ignore[arg-type]
         confirm_live_account=confirm_live,
         db_path=str(tmp_path / "bridge.db"),
+        strategies=_test_strategies(),
     )
 
 
@@ -157,8 +188,8 @@ def test_shadow_execution_idempotency_and_eod_flatten(tmp_path: Path) -> None:
     now_ok = datetime(2026, 12, 10, 14, 0, tzinfo=timezone.utc)
     sig_s1 = TradingViewSignal(
         secret=cfg.webhook_secret,
-        event_id="TRAD_ST_EMA|OANDA:XAUUSD|30|1000|ENTER_LONG",
-        strategy_id="TRAD_ST_EMA",
+        event_id="TV_TREND|OANDA:XAUUSD|30|1000|ENTER_LONG",
+        strategy_id="TV_TREND",
         action="ENTER_LONG",
         symbol="OANDA:XAUUSD",
         tf="30",
@@ -169,18 +200,18 @@ def test_shadow_execution_idempotency_and_eod_flatten(tmp_path: Path) -> None:
     res1 = router.process_signal(sig_s1, now_utc=now_ok)
     assert res1.ok is True
     assert res1.status == "SHADOW_EXECUTED"
-    assert res1.magic == 20262101
+    assert res1.magic == TREND_MAGIC
     assert len(backend.open_calls) == 0  # Zero real MT5 orders sent in shadow mode!
 
     # Duplicate webhook retry -> ignored idempotently
     res_dup = router.process_signal(sig_s1, now_utc=now_ok)
     assert res_dup.status == "DUPLICATE_IGNORED"
 
-    # Strategy 2 (XHS) with TimesFM vol_mult=1.4 -> scaled lot = 0.05 * 1.4 = 0.07
+    # Vol-scaled strategy with vol_mult=1.4 -> scaled lot = 0.05 * 1.4 = 0.07
     sig_s2 = TradingViewSignal(
         secret=cfg.webhook_secret,
-        event_id="XHS_AI_4ENGINE|OANDA:XAUUSD|60|1001|ENTER_SHORT",
-        strategy_id="XHS_AI_4ENGINE",
+        event_id="TV_VOL|OANDA:XAUUSD|60|1001|ENTER_SHORT",
+        strategy_id="TV_VOL",
         action="ENTER_SHORT",
         symbol="OANDA:XAUUSD",
         tf="60",
@@ -193,7 +224,7 @@ def test_shadow_execution_idempotency_and_eod_flatten(tmp_path: Path) -> None:
     res2 = router.process_signal(sig_s2, now_utc=now_ok)
     assert res2.ok is True
     assert res2.lot == 0.07
-    assert res2.magic == 20262102
+    assert res2.magic == VOL_MAGIC
 
     # Local Watchdog EOD Flatten closes BOTH shadow positions
     flat = router.flatten_all_managed(reason="WATCHDOG_TEST", now_utc=now_ok)
@@ -212,9 +243,10 @@ def test_demo_and_live_safety_latches_and_risk_guards(tmp_path: Path) -> None:
     router_demo = ExecutionRouter(cfg_demo, store, real_backend)
     sig = TradingViewSignal(
         event_id="E_DEMO_LOCK",
-        strategy_id="TRAD_ST_EMA",
+        strategy_id="TV_TREND",
         action="ENTER_LONG",
         symbol="OANDA:XAUUSD",
+        sl=3750.0,
     )
     res_block = router_demo.process_signal(sig, now_utc=now_ok)
     assert res_block.ok is False
@@ -226,9 +258,10 @@ def test_demo_and_live_safety_latches_and_risk_guards(tmp_path: Path) -> None:
     router_spr = ExecutionRouter(cfg_demo, store, demo_backend)
     sig2 = TradingViewSignal(
         event_id="E_SPREAD",
-        strategy_id="TRAD_ST_EMA",
+        strategy_id="TV_TREND",
         action="ENTER_LONG",
         symbol="OANDA:XAUUSD",
+        sl=3750.0,
     )
     res_spr = router_spr.process_signal(sig2, now_utc=now_ok)
     assert res_spr.status == "REJECTED_SPREAD"
@@ -237,9 +270,10 @@ def test_demo_and_live_safety_latches_and_risk_guards(tmp_path: Path) -> None:
     demo_backend.spread = 25
     sig3 = TradingViewSignal(
         event_id="E_ROLLOVER",
-        strategy_id="TRAD_ST_EMA",
+        strategy_id="TV_TREND",
         action="ENTER_LONG",
         symbol="OANDA:XAUUSD",
+        sl=3750.0,
     )
     res_roll = router_spr.process_signal(sig3, now_utc=datetime(2026, 12, 10, 21, 0, tzinfo=timezone.utc))
     assert res_roll.status == "REJECTED_ROLLOVER"
@@ -247,7 +281,7 @@ def test_demo_and_live_safety_latches_and_risk_guards(tmp_path: Path) -> None:
     # 4. Valid Demo order executes cleanly with Magic isolation
     sig4 = TradingViewSignal(
         event_id="E_VALID_DEMO",
-        strategy_id="TRAD_ST_EMA",
+        strategy_id="TV_TREND",
         action="ENTER_LONG",
         symbol="OANDA:XAUUSD",
         sl=3750.0,
@@ -268,22 +302,26 @@ def test_http_webhook_and_websocket_stream_end_to_end(tmp_path: Path) -> None:
     router = ExecutionRouter(cfg, store, backend)
     app = create_bridge_app(cfg, router, enable_background_tasks=False)
 
+    bearer = {"Authorization": f"Bearer {cfg.webhook_secret}"}
+
     with TestClient(app) as client:
-        # Health check
+        # Liveness check is public; account details need the secret
         h = client.get("/health")
         assert h.status_code == 200
-        assert h.json()["status"] == "ok"
-        assert h.json()["mt5_login"] == 2000001
+        assert h.json() == {"status": "ok"}
+        details = client.get("/health/details", headers=bearer)
+        assert details.status_code == 200
+        assert details.json()["mt5_login"] == 2000001
 
         # Reject invalid secret
         bad = client.post(
             "/webhook/tradingview",
-            json={"secret": "wrong", "event_id": "BAD1", "strategy_id": "TRAD_ST_EMA", "action": "ENTER_LONG", "symbol": "OANDA:XAUUSD"},
+            json={"secret": "wrong", "event_id": "BAD1", "strategy_id": "TV_TREND", "action": "ENTER_LONG", "symbol": "OANDA:XAUUSD"},
         )
         assert bad.status_code == 401
 
         # Connect WebSocket stream, fire webhook, verify real-time push!
-        with client.websocket_connect("/ws/stream") as ws:
+        with client.websocket_connect("/ws/stream", headers=bearer) as ws:
             first = ws.receive_json()
             assert first["type"] == "telemetry"
             ws.send_json({"cmd": "ping"})
@@ -294,7 +332,7 @@ def test_http_webhook_and_websocket_stream_end_to_end(tmp_path: Path) -> None:
                 json={
                     "secret": cfg.webhook_secret,
                     "event_id": "WS_E2E_1",
-                    "strategy_id": "XHS_AI_4ENGINE",
+                    "strategy_id": "TV_VOL",
                     "action": "ENTER_LONG",
                     "symbol": "OANDA:XAUUSD",
                     "tf": "60",
@@ -313,16 +351,17 @@ def test_http_webhook_and_websocket_stream_end_to_end(tmp_path: Path) -> None:
             assert pushed["data"]["event_id"] == "WS_E2E_1"
             assert pushed["data"]["lot"] == 0.06
 
-        # Authenticated WebSocket MT5 Relay
-        with client.websocket_connect(f"/ws/mt5-relay?token={cfg.webhook_secret}") as relay:
+        # Authenticated WebSocket MT5 Relay (secret in a header, never in the URL)
+        with client.websocket_connect("/ws/mt5-relay", headers={"X-Webhook-Secret": cfg.webhook_secret}) as relay:
             hello = relay.receive_json()
             assert hello["type"] == "relay_connected"
+            assert hello["managed_magics"] == [TREND_MAGIC, VOL_MAGIC]
             relay.send_json(
                 {
                     "type": "signal",
                     "payload": {
                         "event_id": "RELAY_CLOSE_1",
-                        "strategy_id": "XHS_AI_4ENGINE",
+                        "strategy_id": "TV_VOL",
                         "action": "FLATTEN_EOD",
                         "symbol": "OANDA:XAUUSD",
                     },
@@ -336,8 +375,7 @@ def test_http_webhook_and_websocket_stream_end_to_end(tmp_path: Path) -> None:
 
 
 def test_lot_rounding_and_cap() -> None:
-    cfg = BridgeConfig(webhook_secret="12345678")
-    spec = cfg.strategies["XHS_AI_4ENGINE"]  # base=0.05, max=0.10, use_vol_mult=True
+    spec = _test_strategies()["TV_VOL"]  # base=0.05, max=0.10, use_vol_mult=True
     assert compute_safe_lot(spec, 1.5, 0.01, 0.01, 100.0) == 0.07
     assert compute_safe_lot(spec, 3.0, 0.01, 0.01, 100.0) == 0.10
     assert compute_safe_lot(spec, 0.1, 0.01, 0.01, 100.0) == 0.01

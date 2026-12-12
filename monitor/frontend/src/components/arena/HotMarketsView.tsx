@@ -23,7 +23,7 @@ function sortValue(m: CfdMarketTickerDto, field: SortField): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : Number.NEGATIVE_INFINITY;
 }
 
-const TH = 'px-2.5 py-2.5 font-semibold';
+const TH = 'px-2 py-2.5 font-semibold';
 
 const SortHeader: React.FC<{
   field: SortField;
@@ -31,11 +31,12 @@ const SortHeader: React.FC<{
   sort: SortState;
   onSort: (field: SortField) => void;
   title?: string;
-}> = ({ field, label, sort, onSort, title }) => {
+  className?: string;
+}> = ({ field, label, sort, onSort, title, className }) => {
   const active = sort.field === field;
   return (
     <th
-      className={`${TH} text-right`}
+      className={`${TH} text-right${className ? ` ${className}` : ''}`}
       aria-sort={active ? (sort.desc ? 'descending' : 'ascending') : 'none'}
       title={title}
     >
@@ -97,16 +98,16 @@ export const HotMarketsView: React.FC = () => {
   } else {
     body = (
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[1320px] border-collapse text-left text-xs">
+        <table className="w-full min-w-[860px] border-collapse text-left text-xs">
           <thead>
             <tr className="border-b border-[#23252C] bg-[#111214] text-[10.5px] text-[#757E80]">
-              <th className="px-3.5 py-2.5 font-semibold">品种 / 报价状态</th>
+              <th className="px-2.5 py-2.5 font-semibold whitespace-nowrap">品种 / 报价状态</th>
               <SortHeader field="spreadPts" label="买价 / 卖价 · 点差" sort={sort} onSort={toggleSort} />
-              <th className={`${TH} text-right`}>每点价值 / 保证金</th>
-              <SortHeader field="change5mPct" label="5 分钟" sort={sort} onSort={toggleSort} />
+              <th className={`${TH} text-right whitespace-nowrap`}>点值 / 保证金</th>
+              <SortHeader field="change5mPct" label="5 分钟" sort={sort} onSort={toggleSort} className="hidden 2xl:table-cell" />
               <SortHeader field="change1hPct" label="1 小时" sort={sort} onSort={toggleSort} />
               <SortHeader field="change24hPct" label="24 小时" sort={sort} onSort={toggleSort} />
-              <th className={`${TH} text-right`}>走势</th>
+              <th className={`${TH} hidden text-right whitespace-nowrap xl:table-cell`}>走势</th>
               <SortHeader
                 field="vol24hUsd"
                 label="24h 成交"
@@ -115,8 +116,8 @@ export const HotMarketsView: React.FC = () => {
                 title={PLATFORM_FLOW_TITLE}
               />
               <SortHeader field="onlineViewers" label="多空 / 在线" sort={sort} onSort={toggleSort} title="按在看人数排序" />
-              <th className={TH}>交易环境</th>
-              <th className="sticky right-0 bg-[#111214] px-3.5 py-2.5 text-right font-semibold">快捷下单</th>
+              <th className={`${TH} hidden whitespace-nowrap 2xl:table-cell`}>交易环境</th>
+              <th className="sticky right-0 z-10 border-l border-[#23252C] bg-[#111214] px-2.5 py-2.5 text-right font-semibold whitespace-nowrap">快捷下单</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#1E2027]">

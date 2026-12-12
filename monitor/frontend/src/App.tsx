@@ -321,9 +321,9 @@ const Shell: React.FC = () => {
       {/* ================= STATUS NOTICES ================= */}
       <FeedStatusBanner />
       <EnvironmentNotice />
-      {!authConfigured && (
+      {!authConfigured && !isAuthenticated && (
         <div role="status" className="border-b border-[#F2C366]/30 bg-[#221C10] px-3 py-1 text-center text-[11px] font-semibold text-[#F2C366]">
-          未配置登录服务（缺少 VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY）：当前仅可浏览，无法登录与交易。
+          登录服务暂未就绪：当前仅可浏览，暂不可登录与交易，请联系管理员处理。
         </div>
       )}
       {serverRejectedSession && (

@@ -82,6 +82,61 @@ public sealed partial class TradingEngine
     }
 
     /// <summary>
+    /// Partially closes a position proportionally on behalf of the system (M3: leader partial reduction).
+    /// The reduction is owed, not best-effort: leader reductions compound on <see cref="PositionState.PendingReduceToLots"/>,
+    /// it waits for a tradable quote like a system close does, and a part smaller than the minimum lot is kept until
+    /// later reductions add up to a tradable size, so a copy never stays above its proportional size. A remainder
+    /// below the minimum lot is closed with it.
+    /// </summary>
+    public void RequestSystemReduce(PositionState position, double closeFraction, string reason)
+    {
+        if (!double.IsFinite(closeFraction) || closeFraction <= 0) return;
+        if (closeFraction >= 1.0 - Epsilon)
+        {
+            RequestSystemClose(position, reason);
+            return;
+        }
+
+        lock (Gate)
+        {
+            if (!ReferenceEquals(_store.FindPosition(position.PositionId), position)) return;
+            // Applies to what the copy holds (the user may have closed part of it by hand).
+            var basis = Math.Min(position.PendingReduceToLots ?? position.Lots, position.Lots);
+            position.PendingReduceToLots = Math.Round(basis * (1.0 - closeFraction), 6);
+            position.PendingReduceReason = reason;
+
+            var account = _store.AccountOf(position);
+            var now = _time.GetUtcNow();
+            if (!TryGetLiveQuote(position, now, out var quote) || !TryExecutePendingReduce(account, position, quote, now))
+            {
+                _store.SavePosition(position);
+            }
+
+            DispatchPending();
+        }
+    }
+
+    /// <summary>Executes the tradable part of a pending reduction. True when a close was executed.</summary>
+    private bool TryExecutePendingReduce(AccountState account, PositionState position, QuoteSnapshot quote, DateTimeOffset now)
+    {
+        if (position.PendingReduceToLots is not { } target) return false;
+        if (position.Lots <= target + Epsilon)
+        {
+            position.PendingReduceToLots = null;     // nothing owed (e.g. the user already closed that much)
+            position.PendingReduceReason = null;
+            return false;
+        }
+
+        var spec = SpecOf(position);
+        var closeLots = Math.Round(Math.Floor((position.Lots - target) / spec.LotStep + 1e-6) * spec.LotStep, 4);
+        if (position.Lots - closeLots < spec.MinLot - Epsilon) closeLots = position.Lots;   // no untradable remainder
+        if (closeLots < spec.MinLot - Epsilon) return false;                                 // wait for more
+
+        ExecuteClose(account, position, closeLots, quote, position.PendingReduceReason ?? ExitReasons.CopyExit, now);
+        return true;
+    }
+
+    /// <summary>
     /// Closes a position on behalf of the system (copy trading: the leader closed). When the quote is not
     /// tradable the close is queued and executed at the next tradable quote.
     /// </summary>
@@ -225,6 +280,12 @@ public sealed partial class TradingEngine
                 continue;
             }
 
+            if (position.PendingReduceToLots is not null && TryExecutePendingReduce(account, position, quote, now)
+                && !account.Positions.Contains(position))
+            {
+                continue;   // the reduction closed what was left
+            }
+
             // A LONG is closed at the bid, a SHORT at the ask – those are the prices that trigger SL / TP.
             var price = position.IsLong ? quote.Bid : quote.Ask;
             if (position.StopLoss > 0 && (position.IsLong ? price <= position.StopLoss : price >= position.StopLoss))
@@ -311,67 +372,108 @@ public sealed partial class TradingEngine
         var closeCommission = Math.Round(_options.CommissionPerLotPerSideUsd * closeLots, 2);
         var net = Math.Round(gross + swapPart - openCommissionPart - closeCommission, 2);
 
-        // The open-side commission left the balance at entry; price PnL, swap and the close side settle now.
-        account.Balance = Math.Round(account.Balance + gross + swapPart - closeCommission, 2);
-        account.TotalCommission += closeCommission;
-        account.TotalSwap += swapPart;
-        account.RealizedNet += net;
-        account.ClosedCount++;
-        if (net > 0)
-        {
-            account.WinCount++;
-            account.GrossProfit += net;
-        }
-        else if (net < 0)
-        {
-            account.GrossLoss += -net;
-        }
+        // Compute new state and apply in-memory mutations inside the SQLite transaction with rollback restoration
+        // so a failed DB commit never leaves in-memory balances or positions drifted from SQLite.
+        var prevBalance = account.Balance;
+        var prevCommission = account.TotalCommission;
+        var prevSwap = account.TotalSwap;
+        var prevRealized = account.RealizedNet;
+        var prevClosed = account.ClosedCount;
+        var prevWins = account.WinCount;
+        var prevGrossProfit = account.GrossProfit;
+        var prevGrossLoss = account.GrossLoss;
+        var prevPeak = account.PeakEquity;
+        var prevMaxDd = account.MaxDrawdownPct;
+        var prevLots = position.Lots;
+        var prevPosSwap = position.Swap;
+        var prevPosComm = position.CommissionPaid;
+        var prevPosMargin = position.MarginUsd;
 
         var stopLoss = position.StopLoss;
         var takeProfit = position.TakeProfit;
         PaperClosedTradeDto trade = null!;
 
-        _db.InTransaction(() =>
+        try
         {
-            trade = new PaperClosedTradeDto(
-                TradeId: _store.NextId("TR"),
-                PositionId: position.PositionId,
-                Symbol: position.Symbol,
-                Side: position.Side,
-                Lots: closeLots,
-                EntryPrice: position.EntryPrice,
-                ExitPrice: exitPrice,
-                StopLoss: stopLoss,
-                TakeProfit: takeProfit,
-                GrossPnl: gross,
-                Commission: -Math.Round(openCommissionPart + closeCommission, 2),
-                Swap: swapPart,
-                NetPnl: net,
-                ReturnPct: marginPart > 0 ? Math.Round(net / marginPart * 100.0, 2) : 0,
-                HoldMinutes: Math.Round(Math.Max(0, nowUnix - position.OpenTimeUnix) / 60.0, 1),
-                ExitReason: reason,
-                SourceTag: position.SourceTag,
-                EntryTimeUnix: position.OpenTimeUnix,
-                ExitTimeUnix: nowUnix);
-
-            if (full)
+            _db.InTransaction(() =>
             {
-                _store.RemovePosition(account, position);
-            }
-            else
-            {
-                position.Lots = Math.Round(position.Lots - closeLots, 4);
-                position.Swap = Math.Round(position.Swap - swapPart, 2);
-                position.CommissionPaid = Math.Round(position.CommissionPaid - openCommissionPart, 2);
-                position.MarginUsd = Math.Round(position.MarginUsd - marginPart, 2);
-                _store.SavePosition(position);
-            }
+                account.Balance = Math.Round(account.Balance + gross + swapPart - closeCommission, 2);
+                account.TotalCommission += closeCommission;
+                account.TotalSwap += swapPart;
+                account.RealizedNet += net;
+                account.ClosedCount++;
+                if (net > 0)
+                {
+                    account.WinCount++;
+                    account.GrossProfit += net;
+                }
+                else if (net < 0)
+                {
+                    account.GrossLoss += -net;
+                }
 
-            _store.InsertClosedTrade(account, trade);
-            AwardPoints(account, position, net, full, reason, nowUnix);
-            TrackDrawdown(account);
-            _store.SaveAccount(account);
-        });
+                trade = new PaperClosedTradeDto(
+                    TradeId: _store.NextId("TR"),
+                    PositionId: position.PositionId,
+                    Symbol: position.Symbol,
+                    Side: position.Side,
+                    Lots: closeLots,
+                    EntryPrice: position.EntryPrice,
+                    ExitPrice: exitPrice,
+                    StopLoss: stopLoss,
+                    TakeProfit: takeProfit,
+                    GrossPnl: gross,
+                    Commission: -Math.Round(openCommissionPart + closeCommission, 2),
+                    Swap: swapPart,
+                    NetPnl: net,
+                    ReturnPct: marginPart > 0 ? Math.Round(net / marginPart * 100.0, 2) : 0,
+                    HoldMinutes: Math.Round(Math.Max(0, nowUnix - position.OpenTimeUnix) / 60.0, 1),
+                    ExitReason: reason,
+                    SourceTag: position.SourceTag,
+                    EntryTimeUnix: position.OpenTimeUnix,
+                    ExitTimeUnix: nowUnix);
+
+                if (full)
+                {
+                    _store.RemovePosition(account, position);
+                }
+                else
+                {
+                    position.Lots = Math.Round(position.Lots - closeLots, 4);
+                    position.Swap = Math.Round(position.Swap - swapPart, 2);
+                    position.CommissionPaid = Math.Round(position.CommissionPaid - openCommissionPart, 2);
+                    position.MarginUsd = Math.Round(position.MarginUsd - marginPart, 2);
+                    _store.SavePosition(position);
+                }
+
+                _store.InsertClosedTrade(account, trade);
+                AwardPoints(account, position, net, full, reason, nowUnix);
+                TrackDrawdown(account);
+                _store.SaveAccount(account);
+            });
+        }
+        catch
+        {
+            account.Balance = prevBalance;
+            account.TotalCommission = prevCommission;
+            account.TotalSwap = prevSwap;
+            account.RealizedNet = prevRealized;
+            account.ClosedCount = prevClosed;
+            account.WinCount = prevWins;
+            account.GrossProfit = prevGrossProfit;
+            account.GrossLoss = prevGrossLoss;
+            account.PeakEquity = prevPeak;
+            account.MaxDrawdownPct = prevMaxDd;
+            position.Lots = prevLots;
+            position.Swap = prevPosSwap;
+            position.CommissionPaid = prevPosComm;
+            position.MarginUsd = prevPosMargin;
+            if (full && !account.Positions.Contains(position))
+            {
+                account.Positions.Add(position);
+            }
+            throw;
+        }
 
         _dirtyAccounts.Remove(account);
         _rankingAt = DateTimeOffset.MinValue;

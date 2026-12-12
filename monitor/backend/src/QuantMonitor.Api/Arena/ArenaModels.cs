@@ -83,6 +83,16 @@ public sealed class PositionState
     /// </summary>
     public string? PendingCloseReason { get; set; }
 
+    /// <summary>
+    /// Lots this position is owed down to after the leader's partial closes (copy trading). Leader reductions compound
+    /// on it; the tradable part is executed at the next tradable quote, and a part smaller than the minimum lot waits
+    /// until later reductions add up to a tradable size. Null = no reduction owed.
+    /// </summary>
+    public double? PendingReduceToLots { get; set; }
+
+    /// <summary>Exit reason recorded for the trades that execute <see cref="PendingReduceToLots"/>.</summary>
+    public string? PendingReduceReason { get; set; }
+
     public string Preset { get; set; } = "P1";
     public string SourceTag { get; set; } = "MANUAL";
     public string Comment { get; set; } = string.Empty;

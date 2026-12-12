@@ -5,6 +5,7 @@ import { useLibrarySignals } from '../../hooks/useLibraryData';
 import { fmtPrice } from '../../lib/format';
 import { fmtIsoAgo, fmtIsoLocal, signalActionMeta } from '../../lib/libraryMeta';
 import { strategyDisplayName } from '../../lib/strategyCatalog';
+import { accountKindMeta } from '../../lib/marketMeta';
 import { ErrorNotice, LoadingBlock } from '../ui/QueryState';
 
 const TAPE_LIMIT = 30;
@@ -27,7 +28,6 @@ export const LibrarySignalTape: React.FC<LibrarySignalTapeProps> = ({ nowMs, onO
           <Radio className="h-3.5 w-3.5 text-[#86D99F]" aria-hidden />
           最新成交
         </h3>
-        <span className="rounded bg-[#F2C366]/15 px-1.5 py-0.5 text-[9.5px] font-extrabold text-[#F2C366]">影子盘 · 虚拟成交</span>
       </header>
 
       {query.isPending ? (
@@ -61,6 +61,7 @@ export const LibrarySignalTape: React.FC<LibrarySignalTapeProps> = ({ nowMs, onO
                     <span className="font-bold text-[#C4CCCC]">{sig.symbol}</span>
                     <span className="text-[#C4CCCC]">{fmtPrice(sig.price, digitsOf(sig.symbol))}</span>
                     <span className="text-[#757E80]">{sig.lots.toFixed(2)} 手</span>
+                    <span className="font-sans text-[#A3ABAD]">{accountKindMeta(sig.accountKind).label}</span>
                   </div>
                   {sig.reason && (
                     <div className="truncate text-[9.5px] text-[#5D6466]" lang="en">

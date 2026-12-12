@@ -73,14 +73,24 @@ export function parseLocalTime(localTime: string): { hour: number; minute: numbe
   return { hour, minute };
 }
 
-/** UTC ms of the next occurrence of `localTime` (HH:mm) in `timeZone` strictly after `nowMs`, or null. */
-export function nextOccurrenceUtcMs(timeZone: string, localTime: string, nowMs: number = Date.now()): number | null {
+/** UTC ms of the next occurrence of `localTime` (HH:mm) in `timeZone` strictly after `nowMs`, or null.
+ * When `skipWeekends` is true (LIVE market calendar), skips Saturday and Sunday trading closures. */
+export function nextOccurrenceUtcMs(
+  timeZone: string,
+  localTime: string,
+  nowMs: number = Date.now(),
+  skipWeekends = false,
+): number | null {
   const target = parseLocalTime(localTime);
   const now = wallClockAt(nowMs, timeZone);
   if (!target || !now) return null;
-  for (let addDays = 0; addDays <= 2; addDays += 1) {
+  for (let addDays = 0; addDays <= 5; addDays += 1) {
     // Date.UTC normalises day overflow (e.g. the 32nd), which gives the right calendar date.
     const date = new Date(Date.UTC(now.year, now.month - 1, now.day + addDays));
+    if (skipWeekends) {
+      const dow = date.getUTCDay(); // 0 = Sun, 6 = Sat
+      if (dow === 0 || dow === 6) continue;
+    }
     const candidate = zonedToUtcMs(
       {
         year: date.getUTCFullYear(),

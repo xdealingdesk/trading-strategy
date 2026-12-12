@@ -31,7 +31,10 @@ public sealed record PortfolioOverviewDto(
     int TotalClosedTrades,
     double TotalSwapPaid,
     int ZeroSwapViolations,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    // Strategies left out of TodayTotalPnl / TodayRealizedPnl / TodayReturnPct because their today figure is not
+    // available (overnight position without a day-start baseline, or an incomplete snapshot).
+    int TodayPnlUnavailableCount = 0);
 
 public sealed record StrategySummaryDto(
     string StrategyId,
@@ -65,7 +68,21 @@ public sealed record StrategySummaryDto(
     double TotalSwap,
     bool ZeroOvernightCompliant,
     double[] Sparkline,
-    DateTimeOffset LastUpdatedUtc);
+    DateTimeOffset LastUpdatedUtc,
+    double? RealizedProfit = null,
+    string AccountTradeMode = "UNKNOWN",
+    string AccountCurrency = "USD",
+    double NormalizedEquity = 100.0,
+    bool PositionsComplete = true,
+    long SnapshotSequence = 0,
+    bool TodayPnlAvailable = true,
+    // Every input of this summary (account, positions, deal history) was read successfully this round. Only complete
+    // snapshots may move drawdown peaks or the day-start baseline, or initialise / close copy-trade state.
+    bool SnapshotComplete = true,
+    // Net P&L of the round trips closed since 00:00 UTC (part of TodayPnl).
+    double TodayRealizedPnl = 0.0,
+    // Equity the today return is measured against (start-of-day equity plus today's deposits); 0 when unknown.
+    double TodayBaseEquity = 0.0);
 
 public sealed record StrategyDetailDto(
     StrategySummaryDto Summary,
@@ -147,7 +164,8 @@ public sealed record MqTradeRoundTripDto(
     double ReturnOnEquityPct,
     double HoldMinutes,
     string ExitReason,
-    string Comment);
+    string Comment,
+    bool CostBasisComplete = true);
 
 public sealed record OpenPositionDto(
     ulong PositionId,

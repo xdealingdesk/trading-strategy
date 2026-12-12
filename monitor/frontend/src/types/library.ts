@@ -33,7 +33,11 @@ export interface LibraryBacktestDto {
   winRatePct: number;
   netPnl: number;
   /** netPnl / deposit * 100 */
-  returnPct: number;
+  returnPct: number | null;
+  endFloatingPnl?: number | null;
+  equityChangePnl?: number | null;
+  equityReturnPct?: number | null;
+  deposit?: number | null;
   profitFactor: number;
   maxDrawdownPct: number;
   /** The kill switch fired during the test. */
@@ -67,6 +71,7 @@ export interface LibraryStrategyDto {
   runMode: 'SHADOW' | 'LIVE' | string;
   /** false only when the EA sends real orders (LIVE) on a REAL account; SHADOW and LIVE-on-demo are simulated. */
   isSimulated: boolean;
+  accountKind?: string;
   /** Canonical arena symbol (broker suffix stripped). */
   symbol: string;
   timeframe: string;
@@ -100,6 +105,8 @@ export interface LibraryStrategyDto {
   traderId: string;
   /** May be empty. */
   backtests: LibraryBacktestDto[];
+  copyable?: boolean;
+  copyBlockedReason?: string | null;
 }
 
 export interface LibraryPositionDto {
@@ -128,6 +135,7 @@ export interface LibrarySignalDto {
   reason: string;
   ticket: number | null;
   isSimulated: boolean;
+  accountKind?: string;
 }
 
 export interface LibraryTradeDto {
@@ -149,6 +157,7 @@ export interface LibraryTradeDto {
   net: number;
   reason: string;
   isSimulated: boolean;
+  accountKind?: string;
 }
 
 /** allocatedCapital + cumulative net of closed trades. */

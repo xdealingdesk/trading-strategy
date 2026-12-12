@@ -60,6 +60,7 @@ public sealed class CopyTradeService
         _logger = logger;
 
         strategies.LeaderOpened += OnLeaderOpen;
+        strategies.LeaderReduced += OnLeaderReduce;
         strategies.LeaderClosed += OnLeaderClose;
         strategies.SetFollowedKeys(FollowedKeysOf);
         engine.Filled += OnPaperFill;
@@ -166,6 +167,8 @@ public sealed class CopyTradeService
             {
                 position.MirrorLeaderExit = false;
                 if (position.PendingCloseReason == ExitReasons.CopyExit) position.PendingCloseReason = null;
+                position.PendingReduceToLots = null;
+                position.PendingReduceReason = null;
                 _store.SavePosition(position);
             }
 
@@ -225,6 +228,19 @@ public sealed class CopyTradeService
         }
     }
 
+    /// <summary>Entry point: the leader partially reduced an open position. Mirror proportionally (M3).</summary>
+    public void OnLeaderReduce(LeaderReduceEvent e)
+    {
+        if (e.CloseFraction <= 0) return;
+        lock (_engine.Gate)
+        {
+            var copies = _store.OpenPositions
+                .Where(p => p.MirrorLeaderExit && p.LeaderTraderId == e.TraderId && p.LeaderPositionKey == e.LeaderPositionKey)
+                .ToList();
+            foreach (var position in copies) _engine.RequestSystemReduce(position, e.CloseFraction, ExitReasons.CopyExit);
+        }
+    }
+
     /// <summary>Entry point: the leader's position is fully closed. Mirrored copies are closed at the market.</summary>
     public void OnLeaderClose(LeaderCloseEvent e)
     {
@@ -280,6 +296,15 @@ public sealed class CopyTradeService
         else if (e.FullyClosed)
         {
             OnLeaderClose(new LeaderCloseEvent(traderId, position.PositionId));
+        }
+        else if (e.IsClose && e.Lots > 0)
+        {
+            var priorLots = position.Lots + e.Lots;
+            if (priorLots > 1e-9)
+            {
+                var fraction = Math.Clamp(e.Lots / priorLots, 0.0, 1.0);
+                OnLeaderReduce(new LeaderReduceEvent(traderId, position.PositionId, fraction, position.Lots));
+            }
         }
     }
 
@@ -337,7 +362,12 @@ public sealed class CopyTradeService
                 var leaderEquity = e.LeaderEquityUsd > 0 ? e.LeaderEquityUsd : _directory.LeaderEquity(e.TraderId) ?? 0;
                 if (leaderEquity <= 0)
                 {
-                    Skip(task, "The leader's equity is unknown: PROPORTIONAL sizing is not possible.");
+                    var cur = e.LeaderCurrency?.Trim() ?? string.Empty;
+                    Skip(task, cur.Length == 0
+                        ? "The leader's deposit currency is unknown: PROPORTIONAL sizing blocked."
+                        : !string.Equals(cur, "USD", StringComparison.OrdinalIgnoreCase)
+                            ? $"Missing live FX rate to convert leader equity from {cur} to USD: PROPORTIONAL sizing blocked."
+                            : "The leader's equity is unknown: PROPORTIONAL sizing is not possible.");
                     return;
                 }
 

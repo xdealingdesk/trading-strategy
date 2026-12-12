@@ -17,6 +17,7 @@ import {
   signalActionMeta,
 } from '../../lib/libraryMeta';
 import { exitReasonLabel } from '../../lib/orderRules';
+import { accountKindMeta } from '../../lib/marketMeta';
 import { strategyCopyOf, strategyDisplayName } from '../../lib/strategyCatalog';
 import type {
   LibraryPositionDto,
@@ -111,6 +112,7 @@ const SignalsTable: React.FC<{ signals: LibrarySignalDto[]; digits: number | und
           <tr className="border-b border-[#22242A] text-left text-[10.5px] text-[#757E80]">
             <th className={TH}>时间</th>
             <th className={TH}>动作</th>
+            <th className={TH}>成交来源</th>
             <th className={`${TH} text-right`}>价格</th>
             <th className={`${TH} text-right`}>手数</th>
             <th className={`${TH} text-right`}>止损</th>
@@ -126,6 +128,7 @@ const SignalsTable: React.FC<{ signals: LibrarySignalDto[]; digits: number | und
               <tr key={sig.seq} className="border-b border-[#1C1E23] last:border-0">
                 <td className={TD}>{fmtIsoLocal(sig.utc, true)}</td>
                 <td className={`${TD} font-sans font-bold ${action.text}`}>{action.label}</td>
+                <td className={`${TD} font-sans`}>{accountKindMeta(sig.accountKind).label}</td>
                 <td className={`${TD} text-right`}>{fmtPrice(sig.price, digits)}</td>
                 <td className={`${TD} text-right`}>{sig.lots.toFixed(2)}</td>
                 <td className={`${TD} text-right`}>{sig.sl ? fmtPrice(sig.sl, digits) : '—'}</td>
@@ -158,6 +161,7 @@ const TradesTable: React.FC<{ trades: LibraryTradeDto[]; digits: number | undefi
           <tr className="border-b border-[#22242A] text-left text-[10.5px] text-[#757E80]">
             <th className={TH}>平仓时间</th>
             <th className={TH}>方向</th>
+            <th className={TH}>成交来源</th>
             <th className={`${TH} text-right`}>手数</th>
             <th className={`${TH} text-right`}>开仓价</th>
             <th className={`${TH} text-right`}>平仓价</th>
@@ -176,6 +180,7 @@ const TradesTable: React.FC<{ trades: LibraryTradeDto[]; digits: number | undefi
                 {fmtIsoLocal(t.exitUtc)}
               </td>
               <td className={`${TD} font-sans`}>{sideText(t.side)}</td>
+              <td className={`${TD} font-sans`}>{accountKindMeta(t.accountKind).label}</td>
               <td className={`${TD} text-right`}>{t.lots.toFixed(2)}</td>
               <td className={`${TD} text-right`}>{fmtPrice(t.entryPrice, digits)}</td>
               <td className={`${TD} text-right`}>{fmtPrice(t.exitPrice, digits)}</td>
@@ -268,12 +273,14 @@ const DetailBody: React.FC<{ detail: LibraryStrategyDetailDto; nowMs: number; re
   const side = positionSideLabel(s.position?.side);
   const action = s.lastSignal ? signalActionMeta(s.lastSignal.action) : null;
 
-  const canCopy = features.copyTrade && Boolean(s.traderId);
+  const canCopy = features.copyTrade && Boolean(s.traderId) && s.copyable !== false;
   const copyHint = !features.copyTrade
     ? '模拟跟单功能当前未开启'
     : !s.traderId
       ? '服务端未提供该策略的跟单编号'
-      : '用您的模拟账户（虚拟资金）跟随该策略之后的开平仓';
+      : s.copyable === false
+        ? s.copyBlockedReason || `${s.symbol} 暂未纳入模拟盘可交易品种列表`
+        : '用您的模拟账户（虚拟资金）跟随该策略之后的开平仓';
   const startCopy = () => {
     if (!canCopy) return;
     openCopyTrade(s.traderId);
@@ -306,7 +313,7 @@ const DetailBody: React.FC<{ detail: LibraryStrategyDetailDto; nowMs: number; re
             <div className="flex flex-wrap items-center gap-1">
               <FamilyBadge family={s.family} />
               <RiskBadge risk={s.riskClass} explain />
-              <SimulationBadge isSimulated={s.isSimulated} runMode={s.runMode} />
+              <SimulationBadge isSimulated={s.isSimulated} runMode={s.runMode} accountKind={s.accountKind} />
               <OnlineBadge online={s.online} updatedUtc={s.updatedUtc} nowMs={nowMs} />
             </div>
           </div>
@@ -395,7 +402,7 @@ const DetailBody: React.FC<{ detail: LibraryStrategyDetailDto; nowMs: number; re
 
       {/* ---------- performance ---------- */}
       <section className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-        <Stat label="模拟净值" value={fmtUsd(s.equity)} sub={`分配资金 ${fmtUsd(s.allocatedCapital)}`} />
+        <Stat label="策略净值" value={fmtUsd(s.equity)} sub={`分配资金 ${fmtUsd(s.allocatedCapital)}`} />
         <Stat label="累计收益率" value={fmtPct(s.returnPct)} className={pnlClass(s.returnPct)} sub={`已实现 ${fmtUsd(s.realizedPnl, true)}`} />
         <Stat
           label="今日盈亏"
@@ -424,7 +431,7 @@ const DetailBody: React.FC<{ detail: LibraryStrategyDetailDto; nowMs: number; re
 
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-5">
         <div className="space-y-3 xl:col-span-3">
-          <Panel title="模拟净值曲线" extra={<span className="text-[10px] text-[#5D6466]">分配资金 + 已平仓交易的累计净盈亏</span>}>
+          <Panel title="平仓余额曲线" extra={<span className="text-[10px] text-[#5D6466]">分配资金 + 已平仓交易的累计净盈亏</span>}>
             <LibraryEquityChart dataKey={String(s.magic)} points={detail.equityCurve ?? []} allocatedCapital={s.allocatedCapital} />
           </Panel>
           <Panel title={`当前持仓（${(detail.positions ?? []).length}）`}>
@@ -470,7 +477,7 @@ const DetailBody: React.FC<{ detail: LibraryStrategyDetailDto; nowMs: number; re
         </section>
       </div>
 
-      <Panel title={`最近信号（${(detail.signals ?? []).length}）`} extra={<span className="text-[10px] text-[#5D6466]">最新在前 · 影子盘虚拟成交</span>}>
+      <Panel title={`最近信号（${(detail.signals ?? []).length}）`} extra={<span className="text-[10px] text-[#5D6466]">最新在前</span>}>
         <SignalsTable signals={detail.signals ?? []} digits={digits} />
       </Panel>
 

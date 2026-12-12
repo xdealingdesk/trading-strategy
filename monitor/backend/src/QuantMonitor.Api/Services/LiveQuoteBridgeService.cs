@@ -1,16 +1,16 @@
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using QuantMonitor.Api.Arena;
-using QuantMonitor.Api.Configuration;
 using QuantMonitor.Api.Library;
 
 namespace QuantMonitor.Api.Services;
 
 /// <summary>
 /// Broker quote bridge.
-/// 1. tradingx_live_quotes.json written by the MT5 terminal (TX_MarketFeed_EA: bid / ask / t / age / open per symbol)
-///    or by the bridge poller (bid / ask only). Used exactly as written, labelled LONDON_MT5, timed with the tick time
-///    <c>t</c> and the broker's session flag <c>open</c> when present.
+/// 1. tradingx_live_quotes.json written by the native MarketFeed EA (TX_MarketFeed_EA: bid / ask / t / age / open per
+///    symbol). Used exactly as written, labelled LONDON_MT5, timed with the tick time <c>t</c> and the broker's session
+///    flag <c>open</c>. A quote without its tick time is dropped (its age is unknowable), and so is a file without
+///    <c>updatedUtc</c>: neither the file's write time nor the time it was read is ever taken as a tick time.
 /// 2. Only when Arena:AllowProxyQuotes resolves to true (never in Demo mode): delayed Yahoo quotes for symbols without
 ///    a fresh broker quote, labelled DELAYED_PROXY and timed with the provider's market time.
 /// </summary>
@@ -20,7 +20,6 @@ public sealed class LiveQuoteBridgeService(
     SymbolCatalog catalog,
     IOptions<ArenaOptions> arenaOptions,
     IOptions<StrategyLibraryOptions> libraryOptions,
-    IOptions<MonitorOptions> monitorOptions,
     ILogger<LiveQuoteBridgeService> logger) : BackgroundService
 {
     private const string QuoteFileName = "tradingx_live_quotes.json";
@@ -45,10 +44,8 @@ public sealed class LiveQuoteBridgeService(
         if (configured.Count > 0) return configured;
 
         var list = new List<string> { Path.Combine(libraryOptions.Value.ResolveTelemetryDir(), QuoteFileName) };
-        // Legacy location: the London host runs the terminal as Administrator and this API as LocalSystem.
+        // The London host runs the MarketFeed terminal as Administrator and this API as LocalSystem.
         list.Add(@"C:\Users\Administrator\AppData\Roaming\MetaQuotes\Terminal\Common\Files\" + QuoteFileName);
-        var pollerDir = Path.GetDirectoryName(monitorOptions.Value.RealMt5.SnapshotPath);
-        if (!string.IsNullOrWhiteSpace(pollerDir)) list.Add(Path.Combine(pollerDir, QuoteFileName));
         return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
@@ -97,7 +94,10 @@ public sealed class LiveQuoteBridgeService(
         return 0;
     }
 
-    /// <summary>Parses a quote file (terminal EA or bridge poller format). Retries once when the file is being replaced.</summary>
+    /// <summary>
+    /// Parses a MarketFeed EA quote file. Null when it has no <c>updatedUtc</c>; quotes without a tick time <c>t</c> are
+    /// left out. Retries once when the file is being replaced.
+    /// </summary>
     public static (List<IncomingQuote> Quotes, DateTimeOffset WrittenAtUtc)? TryParse(string path)
     {
         for (var attempt = 0; attempt < 2; attempt++)
@@ -105,11 +105,10 @@ public sealed class LiveQuoteBridgeService(
             try
             {
                 if (!File.Exists(path)) return null;
-                var info = new FileInfo(path);
                 using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 using var doc = JsonDocument.Parse(stream);
                 var root = doc.RootElement;
-                var writtenAt = ReadTime(root, "updatedUtc") ?? new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
+                if (ReadTime(root, "updatedUtc") is not { } writtenAt) return null;
                 if (!root.TryGetProperty("quotes", out var quotesEl) || quotesEl.ValueKind != JsonValueKind.Object) return null;
 
                 var result = new List<IncomingQuote>();
@@ -124,12 +123,12 @@ public sealed class LiveQuoteBridgeService(
                         continue;
                     }
 
-                    // EA format: t = last tick (Unix seconds UTC), open = session open now. Poller format: neither.
-                    var tickTime = ReadTime(q, "t");
+                    // t = last tick (Unix seconds UTC), open = session open now. No tick time: no quote.
+                    if (ReadTime(q, "t") is not { } tickTime) continue;
                     bool? open = q.TryGetProperty("open", out var openEl) && openEl.ValueKind is JsonValueKind.True or JsonValueKind.False
                         ? openEl.GetBoolean()
                         : null;
-                    result.Add(new IncomingQuote(prop.Name, bid, ask, tickTime ?? writtenAt, open));
+                    result.Add(new IncomingQuote(prop.Name, bid, ask, tickTime, open));
                 }
 
                 return (result, writtenAt);

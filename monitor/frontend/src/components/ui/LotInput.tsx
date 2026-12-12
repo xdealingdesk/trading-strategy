@@ -56,12 +56,12 @@ export const LotInput: React.FC<LotInputProps> = ({
 
   return (
     <div className={className}>
-      <div className="mb-1 flex items-center justify-between">
-        <label htmlFor={inputId} className="text-[11px] font-semibold text-[#757E80]">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+        <label htmlFor={inputId} className="shrink-0 text-[11px] font-semibold whitespace-nowrap text-[#757E80]">
           {label}
         </label>
         {!hideHint && (
-          <span className="font-mono-num text-[10px] text-[#5D6466]">
+          <span className="font-mono-num text-[10px] whitespace-nowrap text-[#5D6466]">
             最小 {formatLots(spec.minLot, spec)} · 步长 {formatLots(spec.lotStep, spec)} · 最大 {formatLots(spec.maxLot, spec)}
           </span>
         )}
@@ -112,7 +112,7 @@ export const LotInput: React.FC<LotInputProps> = ({
       )}
 
       {quick.length > 0 && (
-        <div className="mt-1.5 flex flex-wrap gap-1">
+        <div className="mt-1.5 flex flex-nowrap items-center gap-1 overflow-x-auto">
           {quick.map((q) => {
             const text = formatLots(q, spec);
             const active = parsed.ok && Math.abs(parsed.lots - q) < 1e-9;
@@ -122,7 +122,7 @@ export const LotInput: React.FC<LotInputProps> = ({
                 type="button"
                 disabled={disabled}
                 onClick={() => onChange(text)}
-                className={`font-mono-num rounded px-2 py-0.5 text-[10.5px] font-bold transition disabled:cursor-not-allowed ${
+                className={`font-mono-num shrink-0 rounded px-2 py-0.5 text-[10.5px] font-bold whitespace-nowrap transition disabled:cursor-not-allowed ${
                   active ? 'bg-[#86D99F] text-[#0C0C0F]' : 'bg-[#1A1B1F] text-[#C4CCCC] hover:bg-[#232529]'
                 }`}
               >

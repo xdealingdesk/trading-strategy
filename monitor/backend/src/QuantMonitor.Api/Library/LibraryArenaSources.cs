@@ -19,6 +19,7 @@ public sealed class LibraryTraderSource : IStrategyTraderSource
     private readonly ILogger<LibraryTraderSource> _logger;
     private readonly object _sync = new();
     private readonly Dictionary<string, DateTimeOffset> _openedAt = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, double> _openLots = new(StringComparer.Ordinal);
     private readonly HashSet<string> _closed = new(StringComparer.Ordinal);
     private volatile IReadOnlyList<StrategyView> _views = [];
 
@@ -36,6 +37,7 @@ public sealed class LibraryTraderSource : IStrategyTraderSource
 
     public IReadOnlyList<StrategyView> Views => _views;
     public event Action<LeaderOpenEvent>? LeaderOpened;
+    public event Action<LeaderReduceEvent>? LeaderReduced;
     public event Action<LeaderCloseEvent>? LeaderClosed;
     public Func<string, IReadOnlyCollection<string>>? FollowedKeys { get; set; }
 
@@ -56,8 +58,13 @@ public sealed class LibraryTraderSource : IStrategyTraderSource
     {
         var s = v.Snapshot;
         var floating = s.Position?.FloatingPnl ?? 0;
-        var since = now.AddDays(-30);
+        var since = now.AddDays(-ArenaReturns.WindowDays);
         var realized30d = v.Trades.Where(t => t.ExitUtc >= since).Sum(t => t.Net);
+        // Same caliber as the monitor feed (ArenaReturns): TxCore equity = allocated + realized + floating, so the
+        // window start is equity minus the P&L made inside the window. Allocated capital is only the fallback.
+        var return30d = s.Equity > 0
+            ? ArenaReturns.TrailingReturnPct(s.Equity, realized30d + floating)
+            : s.AllocatedCapital > 0 ? Math.Round((realized30d + floating) / s.AllocatedCapital * 100.0, 2) : 0;
         var positions = v.ArenaSymbol is null || !v.Online
             ? []
             : (s.Positions ?? []).Where(p => p.Lots > 0).Select(p => new StrategyPositionView(
@@ -75,12 +82,12 @@ public sealed class LibraryTraderSource : IStrategyTraderSource
             TraderId: v.TraderId,
             Name: $"{v.Name} · {v.Symbol} {s.Timeframe}".Trim(),
             Tag: (s.Family ?? string.Empty).ToUpperInvariant(),
-            AccountKind: v.IsSimulated ? AccountKinds.ShadowStrategy : AccountKinds.LiveStrategy,
+            AccountKind: v.AccountKindFor(v.RunMode),
             PrimarySymbol: v.Symbol,
             LinkedStrategyId: null,
             Online: v.Online,
             EquityUsd: s.Equity,
-            Return30dPct: s.AllocatedCapital > 0 ? Math.Round((realized30d + floating) / s.AllocatedCapital * 100.0, 2) : 0,
+            Return30dPct: return30d,
             RealizedPnlUsd: s.RealizedPnl,
             UnrealizedPnlUsd: floating,
             WinRatePct: s.WinRatePct,
@@ -89,7 +96,7 @@ public sealed class LibraryTraderSource : IStrategyTraderSource
             TotalTrades: s.TotalTrades,
             AvgLongLots: AverageLots(v.Trades, "LONG"),
             AvgShortLots: AverageLots(v.Trades, "SHORT"),
-            ZeroOvernightCompliant: v.Trades.All(t => t.Swap == 0),
+            ZeroOvernightCompliant: v.Trades.Count > 0 && v.Trades.All(t => t.Swap == 0),   // no trades proves nothing
             Positions: positions,
             CopyBlockedReason: v.ArenaSymbol is null ? $"{v.Symbol} is not traded in the arena." : null);
     }
@@ -131,13 +138,25 @@ public sealed class LibraryTraderSource : IStrategyTraderSource
         if (row.IsOpen)
         {
             _openedAt[key] = row.Utc;
+            _openLots[key] = row.Lots;
             Raise(() => LeaderOpened?.Invoke(new LeaderOpenEvent(
                 v.TraderId, key, spec.Symbol, row.IsLong, row.Lots, row.Price, row.Sl, row.Tp, v.Snapshot.Equity, v.ValuePerUnitUsd)));
         }
-        else if (_closed.Add(key))
+        else
         {
-            _openedAt.Remove(key);
-            Raise(() => LeaderClosed?.Invoke(new LeaderCloseEvent(v.TraderId, key)));
+            var openMatch = (v.Snapshot.Positions ?? []).FirstOrDefault(p => p.Ticket == ticket && p.Lots > 0);
+            if (openMatch is not null && _openLots.TryGetValue(key, out var prevLots) && openMatch.Lots < prevLots - 1e-6)
+            {
+                var fraction = Math.Clamp((prevLots - openMatch.Lots) / prevLots, 0.0, 1.0);
+                _openLots[key] = openMatch.Lots;
+                Raise(() => LeaderReduced?.Invoke(new LeaderReduceEvent(v.TraderId, key, fraction, openMatch.Lots)));
+            }
+            else if (openMatch is null && _closed.Add(key))
+            {
+                _openedAt.Remove(key);
+                _openLots.Remove(key);
+                Raise(() => LeaderClosed?.Invoke(new LeaderCloseEvent(v.TraderId, key)));
+            }
         }
     }
 
@@ -155,15 +174,32 @@ public sealed class LibraryTraderSource : IStrategyTraderSource
             stillFollowed.UnionWith(followed);
             if (!v.Online || followed.Count == 0) continue;
 
-            var open = (v.Snapshot.Positions ?? []).Select(p => PositionKey(v.Magic, p.Ticket)).ToHashSet(StringComparer.Ordinal);
+            var openMap = (v.Snapshot.Positions ?? [])
+                .Where(p => p.Lots > 0)
+                .ToDictionary(p => PositionKey(v.Magic, p.Ticket), p => p.Lots, StringComparer.Ordinal);
             foreach (var key in followed)
             {
-                if (open.Contains(key) || _closed.Contains(key)) continue;
+                if (openMap.TryGetValue(key, out var curLots))
+                {
+                    if (_openLots.TryGetValue(key, out var prevLots) && prevLots > 0 && curLots < prevLots - 1e-6)
+                    {
+                        var fraction = Math.Clamp((prevLots - curLots) / prevLots, 0.0, 1.0);
+                        _openLots[key] = curLots;
+                        Raise(() => LeaderReduced?.Invoke(new LeaderReduceEvent(v.TraderId, key, fraction, curLots)));
+                    }
+                    else
+                    {
+                        _openLots[key] = curLots;
+                    }
+                    continue;
+                }
+                if (_closed.Contains(key)) continue;
                 var openedAt = _openedAt.TryGetValue(key, out var at) ? at : OpenTimeOf(v, key);
                 if (openedAt is not null && v.UpdatedUtc <= openedAt.Value.AddSeconds(5)) continue;
 
                 _closed.Add(key);
                 _openedAt.Remove(key);
+                _openLots.Remove(key);
                 Raise(() => LeaderClosed?.Invoke(new LeaderCloseEvent(v.TraderId, key)));
             }
         }

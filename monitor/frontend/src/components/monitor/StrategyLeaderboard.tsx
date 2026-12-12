@@ -5,7 +5,7 @@ import { fmtNum, fmtPct, fmtUsd, pnlClass } from '../../lib/format';
 import type { StrategySummaryDto } from '../../types/quant';
 import { EmptyState } from '../ui/QueryState';
 import { SparklineSvg } from '../ui/SparklineSvg';
-import { fmtProfitFactor, fmtRatio, fmtWinRate, MAX_COMPARE, profitFactorClass, strategyStatusMeta } from './monitorFormat';
+import { fmtProfitFactor, fmtRatio, fmtWinRate, isBrokerTestGroup, MAX_COMPARE, profitFactorClass, strategyStatusMeta } from './monitorFormat';
 
 type SortKey =
   | 'todayPnl'
@@ -245,6 +245,7 @@ export const StrategyLeaderboard: React.FC<StrategyLeaderboardProps> = ({
                               </>
                             )}
                             {s.tag && <span className="font-sans">{s.tag}</span>}
+                            {isBrokerTestGroup(s.accountGroup) && <span className="font-sans text-[#F2C366]">券商测试组</span>}
                             <span className="rounded bg-[#23252C] px-1.5 text-[9.5px] text-[#C4CCCC]">净值 {fmtUsd(s.equity)}</span>
                           </div>
                         </div>
@@ -259,9 +260,21 @@ export const StrategyLeaderboard: React.FC<StrategyLeaderboardProps> = ({
                         <SparklineSvg data={s.sparkline} positive={s.returnPct >= 0} />
                       </div>
                     </td>
-                    <td className="font-mono-num px-2.5 py-2 text-right">
-                      <div className={`font-bold ${pnlClass(s.todayPnl)}`}>{fmtUsd(s.todayPnl, true)}</div>
-                      <div className={`text-[10.5px] ${pnlClass(s.todayReturnPct)}`}>{fmtPct(s.todayReturnPct)}</div>
+                    <td
+                      className="font-mono-num px-2.5 py-2 text-right"
+                      title={s.todayPnlAvailable === false ? '存在隔夜持仓且缺少今日日初净值基准，暂不计算今日盈亏' : undefined}
+                    >
+                      {s.todayPnlAvailable === false ? (
+                        <>
+                          <div className="font-bold text-[#757E80]">—</div>
+                          <div className="font-sans text-[10px] text-[#5D6466]">缺日初基准</div>
+                        </>
+                      ) : (
+                        <>
+                          <div className={`font-bold ${pnlClass(s.todayPnl)}`}>{fmtUsd(s.todayPnl, true)}</div>
+                          <div className={`text-[10.5px] ${pnlClass(s.todayReturnPct)}`}>{fmtPct(s.todayReturnPct)}</div>
+                        </>
+                      )}
                     </td>
                     <td className="font-mono-num px-2.5 py-2 text-right">
                       <span

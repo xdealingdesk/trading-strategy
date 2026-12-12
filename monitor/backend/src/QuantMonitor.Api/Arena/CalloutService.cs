@@ -128,14 +128,17 @@ public sealed class CalloutService
     }
 
     /// <summary>Newest first. Every returned callout counts one view per distinct viewer.</summary>
-    public IReadOnlyList<CalloutPostDto> List(string? symbol, int limit, string? viewerUserKey, string viewerKey)
+    public IReadOnlyList<CalloutPostDto> List(string? symbol, int limit, string? viewerUserKey, string viewerKey, bool viewerIsAdmin = false)
     {
         limit = Math.Clamp(limit, 1, 100);
+        var normSymbol = string.IsNullOrWhiteSpace(symbol) || symbol.Trim().Equals("ALL", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : symbol.Trim();
         List<CalloutState> page;
         lock (_sync)
         {
             page = _callouts
-                .Where(c => symbol is null || string.Equals(c.Symbol, symbol, StringComparison.OrdinalIgnoreCase))
+                .Where(c => normSymbol is null || string.Equals(c.Symbol, normSymbol, StringComparison.OrdinalIgnoreCase))
                 .Take(limit)
                 .ToList();
 
@@ -148,7 +151,7 @@ public sealed class CalloutService
             }
         }
 
-        return page.Select(c => ToDto(c, viewerUserKey)).ToList();
+        return page.Select(c => ToDto(c, viewerUserKey, viewerIsAdmin)).ToList();
     }
 
     /// <summary>Toggles the caller's like. Returns null when the callout does not exist.</summary>
@@ -206,7 +209,7 @@ public sealed class CalloutService
     private void Persist(CalloutState callout) =>
         _db.Execute("UPDATE arena_callouts SET data = $d WHERE callout_id = $c", ("$d", AccountStore.ToJson(callout)), ("$c", callout.CalloutId));
 
-    private CalloutPostDto ToDto(CalloutState c, string? viewerUserKey)
+    private CalloutPostDto ToDto(CalloutState c, string? viewerUserKey, bool viewerIsAdmin = false)
     {
         var author = _directory.UserCard(c.UserKey, viewerUserKey);
 
@@ -224,6 +227,13 @@ public sealed class CalloutService
                 }
             }
         }
+
+        var likedByMe = !string.IsNullOrWhiteSpace(viewerUserKey)
+            && _db.Scalar<long>(
+                "SELECT COUNT(*) FROM arena_callout_likes WHERE callout_id = $c AND user_key = $u",
+                ("$c", c.CalloutId), ("$u", viewerUserKey)) > 0;
+        var canDelete = !string.IsNullOrWhiteSpace(viewerUserKey)
+            && (viewerIsAdmin || string.Equals(c.UserKey, viewerUserKey, StringComparison.Ordinal));
 
         return new CalloutPostDto(
             CalloutId: c.CalloutId,
@@ -243,7 +253,9 @@ public sealed class CalloutService
             Likes: c.Likes,
             Views: c.Views,
             CreatedUnix: c.CreatedUnix,
-            VerifiedPosition: c.Verified);
+            VerifiedPosition: c.Verified,
+            LikedByMe: likedByMe,
+            CanDelete: canDelete);
     }
 
     /// <summary>Removes control characters and collapses whitespace; the text itself is not rewritten.</summary>

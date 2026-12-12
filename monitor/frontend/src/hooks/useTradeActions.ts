@@ -22,6 +22,7 @@ import type {
   PaperCopyTaskDto,
   PaperPositionDto,
   PlaceOrderRequest,
+  UpdateArenaProfileRequest,
 } from '../types/arena';
 
 type PositionRef = Pick<PaperPositionDto, 'positionId' | 'symbol' | 'side' | 'lots' | 'floatingPnl'>;
@@ -323,6 +324,71 @@ export function useTradeActions() {
     [queryClient, requireAuth, toast, userId],
   );
 
+  const toggleCalloutLike = useCallback(
+    async (calloutId: string): Promise<{ liked: boolean; likes: number } | null> => {
+      if (!requireAuth()) return null;
+      try {
+        const res = await arenaApi.toggleCalloutLike(calloutId);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: qk.calloutsRoot() }),
+          queryClient.invalidateQueries({ queryKey: qk.terminalRoot(userId) }),
+        ]);
+        return { liked: res.liked, likes: res.likes };
+      } catch (err) {
+        toast.error(`点赞失败：${errorMessage(err)}`);
+        return null;
+      }
+    },
+    [queryClient, requireAuth, toast, userId],
+  );
+
+  const deleteCallout = useCallback(
+    async (calloutId: string): Promise<boolean> => {
+      if (!requireAuth()) return false;
+      const ok = await confirm({
+        title: '确认删除观点',
+        body: '删除后该观点将从观点广场与终端列表中移除，且无法恢复。',
+        confirmLabel: '确认删除',
+        danger: true,
+      });
+      if (!ok) return false;
+      try {
+        await arenaApi.deleteCallout(calloutId);
+        toast.info('观点已删除');
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: qk.calloutsRoot() }),
+          queryClient.invalidateQueries({ queryKey: qk.terminalRoot(userId) }),
+        ]);
+        return true;
+      } catch (err) {
+        toast.error(`删除失败：${errorMessage(err)}`);
+        return false;
+      }
+    },
+    [confirm, queryClient, requireAuth, toast, userId],
+  );
+
+  const updateProfile = useCallback(
+    async (payload: UpdateArenaProfileRequest): Promise<boolean> => {
+      if (!requireAuth()) return false;
+      try {
+        const updated = await arenaApi.updateProfile(payload);
+        queryClient.setQueryData(qk.profile(userId), updated);
+        toast.success('个人资料设置已保存');
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: qk.paperAccount(userId) }),
+          queryClient.invalidateQueries({ queryKey: qk.traders() }),
+          queryClient.invalidateQueries({ queryKey: qk.calloutsRoot() }),
+        ]);
+        return true;
+      } catch (err) {
+        toast.error(`保存失败：${errorMessage(err)}`);
+        return false;
+      }
+    },
+    [queryClient, requireAuth, toast, userId],
+  );
+
   const placeFlashBet = useCallback(
     async (symbol: string, direction: 'UP' | 'DOWN', stakePts: number): Promise<boolean> => {
       if (!requireAuth()) return false;
@@ -354,6 +420,9 @@ export function useTradeActions() {
       toggleCopyTask,
       deleteCopyTask,
       createCallout,
+      toggleCalloutLike,
+      deleteCallout,
+      updateProfile,
       placeFlashBet,
     }),
     [
@@ -366,6 +435,9 @@ export function useTradeActions() {
       toggleCopyTask,
       deleteCopyTask,
       createCallout,
+      toggleCalloutLike,
+      deleteCallout,
+      updateProfile,
       placeFlashBet,
     ],
   );

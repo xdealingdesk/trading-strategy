@@ -54,7 +54,7 @@ public sealed class StrategyMonitorHub(
     public override Task OnDisconnectedAsync(Exception? exception)
     {
         connections.Remove(Context.ConnectionId);
-        presence.Unwatch(Context.ConnectionId);
+        presence.UnwatchAll(Context.ConnectionId);
         return base.OnDisconnectedAsync(exception);
     }
 
@@ -76,7 +76,10 @@ public sealed class StrategyMonitorHub(
         }
     }
 
-    /// <summary>The client shows this arena symbol (counts towards <c>onlineViewers</c>).</summary>
+    /// <summary>
+    /// The client shows this arena symbol (counts towards <c>onlineViewers</c>). A client may watch several
+    /// symbols at once; each stays counted until <see cref="UnwatchSymbol"/> or the connection closes.
+    /// </summary>
     public Task WatchSymbol(string symbol)
     {
         var caller = CallerIdentity.From(Context.User);
@@ -88,9 +91,21 @@ public sealed class StrategyMonitorHub(
         return Task.CompletedTask;
     }
 
-    public Task UnwatchSymbol()
+    /// <summary>
+    /// The client no longer shows this symbol (the web client sends <c>invoke('UnwatchSymbol', symbol)</c>).
+    /// Null or blank clears every symbol of this connection.
+    /// </summary>
+    public Task UnwatchSymbol(string? symbol)
     {
-        presence.Unwatch(Context.ConnectionId);
+        if (string.IsNullOrWhiteSpace(symbol))
+        {
+            presence.UnwatchAll(Context.ConnectionId);
+        }
+        else if (symbol.Length <= 64)
+        {
+            presence.Unwatch(Context.ConnectionId, catalog.TryGetListed(symbol, out var spec) ? spec.Symbol : symbol.Trim());
+        }
+
         return Task.CompletedTask;
     }
 }

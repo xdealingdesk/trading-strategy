@@ -41,6 +41,7 @@ export const qk = {
   paperPositions: (uid: string | null) => user(uid, 'paper-positions'),
   paperTrades: (uid: string | null) => user(uid, 'paper-trades'),
   copyTasks: (uid: string | null) => user(uid, 'copy-tasks'),
+  profile: (uid: string | null) => user(uid, 'arena-profile'),
 
   // ---- strategy monitor (sign-in required) ----
   health: (uid: string | null) => user(uid, 'health'),

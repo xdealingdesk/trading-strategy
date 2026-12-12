@@ -293,9 +293,11 @@ public sealed class CopyTradingTests
     {
         public IReadOnlyList<StrategyView> Views { get; set; } = [];
         public event Action<LeaderOpenEvent>? LeaderOpened;
+        public event Action<LeaderReduceEvent>? LeaderReduced;
         public event Action<LeaderCloseEvent>? LeaderClosed;
         public Func<string, IReadOnlyCollection<string>>? FollowedKeys { get; set; }
         public void Open(LeaderOpenEvent e) => LeaderOpened?.Invoke(e);
+        public void Reduce(LeaderReduceEvent e) => LeaderReduced?.Invoke(e);
         public void Close(LeaderCloseEvent e) => LeaderClosed?.Invoke(e);
     }
 

@@ -82,6 +82,29 @@ function defaultMessageForStatus(status: number): string {
   }
 }
 
+function localizeServerError(raw: string): string {
+  const s = raw.trim();
+  if (!s) return s;
+  if (/^Too many requests/i.test(s)) return '操作过于频繁，请稍后再试';
+  if (/^Trader not found/i.test(s)) return '未找到该交易员或策略';
+  if (/^You cannot copy yourself/i.test(s)) return '不能跟单自己的账户';
+  if (/^This trader cannot be copied/i.test(s)) {
+    const detail = s.replace(/^This trader cannot be copied:\s*/i, '').trim();
+    return detail ? `当前无法跟单该对象（${detail}）` : '该账户未公开或暂不支持跟单';
+  }
+  if (/^You already copy /i.test(s)) return `你已在跟单 ${s.replace(/^You already copy /i, '').replace(/\.$/, '')}`;
+  if (/^Position not found/i.test(s)) return '未找到该持仓（可能已平仓）';
+  if (/^Callout not found/i.test(s)) return '未找到该观点（可能已删除）';
+  if (/^Copy task not found/i.test(s)) return '未找到该跟单任务';
+  if (/^Insufficient free margin/i.test(s)) return `可用保证金不足（${s.replace(/^Insufficient free margin:\s*/i, '')}）`;
+  if (/^Open position limit reached/i.test(s)) return `已达到最大持仓数量限制，请先平仓部分仓位（${s}）`;
+  if (/^The market for .* is closed/i.test(s)) return '该品种当前休市中，暂不接受下单';
+  if (/quote.*stale|expired/i.test(s)) return '当前报价已过期，请等待最新行情恢复后再试';
+  if (/Handle .* already taken/i.test(s)) return '该昵称已被占用，请换一个昵称';
+  if (/Handle must be/i.test(s)) return '昵称需为 3–20 位字母、数字或下划线';
+  return s;
+}
+
 async function readErrorMessage(res: Response): Promise<string> {
   const fallback = defaultMessageForStatus(res.status);
   let text = '';
@@ -96,7 +119,7 @@ async function readErrorMessage(res: Response): Promise<string> {
     const candidate = [parsed.error, parsed.message, parsed.title].find(
       (v): v is string => typeof v === 'string' && v.trim().length > 0,
     );
-    if (candidate) return candidate.trim().slice(0, 400);
+    if (candidate) return localizeServerError(candidate.trim().slice(0, 400));
   } catch {
     // Not JSON (for example an HTML error page of a proxy): never show raw markup to the user.
   }

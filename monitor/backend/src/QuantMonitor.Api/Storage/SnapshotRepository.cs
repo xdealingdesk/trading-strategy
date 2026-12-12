@@ -85,10 +85,40 @@ public sealed class SnapshotRepository
                     strategy_id TEXT PRIMARY KEY,
                     max_drawdown_pct REAL NOT NULL,
                     max_drawdown_usd REAL NOT NULL,
-                    updated_unix INTEGER NOT NULL
+                    peak_norm_equity REAL NOT NULL DEFAULT 100.0,
+                    peak_net_profit REAL NOT NULL DEFAULT 0.0,
+                    day_key TEXT NULL,
+                    day_start_equity REAL NULL,
+                    updated_unix INTEGER NOT NULL,
+                    basis TEXT NULL,
+                    confirmed INTEGER NOT NULL DEFAULT 0
                 );
                 """;
             await cmd.ExecuteNonQueryAsync(ct);
+
+            // Non-destructive column upgrades for existing databases. Rows that predate `confirmed` get 0: they were
+            // written before the snapshot-completeness checks and may hold fake peaks (see LoadDrawdownMarksDetailedAsync).
+            foreach (var alter in new[]
+            {
+                "ALTER TABLE strategy_drawdown_marks ADD COLUMN peak_norm_equity REAL NOT NULL DEFAULT 100.0;",
+                "ALTER TABLE strategy_drawdown_marks ADD COLUMN peak_net_profit REAL NOT NULL DEFAULT 0.0;",
+                "ALTER TABLE strategy_drawdown_marks ADD COLUMN day_key TEXT NULL;",
+                "ALTER TABLE strategy_drawdown_marks ADD COLUMN day_start_equity REAL NULL;",
+                "ALTER TABLE strategy_drawdown_marks ADD COLUMN basis TEXT NULL;",
+                "ALTER TABLE strategy_drawdown_marks ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0;"
+            })
+            {
+                try
+                {
+                    await using var alterCmd = conn.CreateCommand();
+                    alterCmd.CommandText = alter;
+                    await alterCmd.ExecuteNonQueryAsync(ct);
+                }
+                catch (SqliteException)
+                {
+                    // Column already exists
+                }
+            }
             _initialized = true;
         }
         catch (Exception ex)
@@ -134,6 +164,7 @@ public sealed class SnapshotRepository
             var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             foreach (var s in strategies)
             {
+                if (!s.SnapshotComplete || !s.PositionsComplete) continue;   // never store a failed login as history
                 pSid.Value = s.StrategyId;
                 pTs.Value = nowUnix;
                 pBal.Value = s.Balance;
@@ -171,23 +202,56 @@ public sealed class SnapshotRepository
         }
     }
 
-    /// <summary>B6: the worst drawdown seen per strategy (floating P&amp;L included), kept across restarts.</summary>
-    public async Task<IReadOnlyList<(string StrategyId, double Pct, double Usd)>> LoadDrawdownMarksAsync(CancellationToken ct = default)
+    /// <summary>
+    /// B6 / M1: the worst drawdown, high-water mark, and day-start equity per strategy, kept across restarts.
+    /// Repair path: only rows confirmed by complete snapshots load. Rows written before the completeness checks
+    /// (confirmed = 0) may carry a fake peak or a 1.0 day start from a failed login, and stored peaks only ratchet,
+    /// so they are ignored (left in place for inspection) and replaced wholesale by the next save. The trade-history
+    /// drawdown is recomputed from the complete deal history every round, so what is lost is only the floating
+    /// excursions observed before the upgrade.
+    /// </summary>
+    public async Task<IReadOnlyList<Analytics.DrawdownMarkRecord>> LoadDrawdownMarksDetailedAsync(CancellationToken ct = default)
     {
         await InitializeAsync(ct);
-        var result = new List<(string, double, double)>();
+        var result = new List<Analytics.DrawdownMarkRecord>();
         if (!_initialized) return result;
 
         try
         {
             await using var conn = new SqliteConnection(_connectionString);
             await conn.OpenAsync(ct);
+            await using (var count = conn.CreateCommand())
+            {
+                count.CommandText = "SELECT COUNT(*) FROM strategy_drawdown_marks WHERE confirmed = 0;";
+                var unconfirmed = Convert.ToInt64(await count.ExecuteScalarAsync(ct) ?? 0L);
+                if (unconfirmed > 0)
+                {
+                    _logger.LogWarning(
+                        "Ignoring {Count} stored drawdown marks written before snapshot-completeness checks; they are rebuilt from complete snapshots.",
+                        unconfirmed);
+                }
+            }
+
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT strategy_id, max_drawdown_pct, max_drawdown_usd FROM strategy_drawdown_marks;";
+            cmd.CommandText = """
+                SELECT strategy_id, max_drawdown_pct, max_drawdown_usd,
+                       COALESCE(peak_norm_equity, 100.0), COALESCE(peak_net_profit, 0.0),
+                       day_key, day_start_equity, basis
+                FROM strategy_drawdown_marks
+                WHERE confirmed = 1;
+                """;
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
-                result.Add((reader.GetString(0), reader.GetDouble(1), reader.GetDouble(2)));
+                result.Add(new Analytics.DrawdownMarkRecord(
+                    StrategyId: reader.GetString(0),
+                    MaxDrawdownPct: reader.GetDouble(1),
+                    MaxDrawdownUsd: reader.GetDouble(2),
+                    PeakNormalizedEquity: reader.GetDouble(3),
+                    PeakNetProfit: reader.GetDouble(4),
+                    DayKey: reader.IsDBNull(5) ? null : reader.GetString(5),
+                    DayStartEquity: reader.IsDBNull(6) ? null : reader.GetDouble(6),
+                    Basis: reader.IsDBNull(7) ? null : reader.GetString(7)));
             }
         }
         catch (Exception ex)
@@ -198,7 +262,18 @@ public sealed class SnapshotRepository
         return result;
     }
 
+    public async Task<IReadOnlyList<(string StrategyId, double Pct, double Usd)>> LoadDrawdownMarksAsync(CancellationToken ct = default)
+    {
+        var detailed = await LoadDrawdownMarksDetailedAsync(ct);
+        return detailed.Select(m => (m.StrategyId, m.MaxDrawdownPct, m.MaxDrawdownUsd)).ToList();
+    }
+
     public async Task SaveDrawdownMarksAsync(IReadOnlyList<(string StrategyId, double Pct, double Usd)> marks, CancellationToken ct = default)
+    {
+        await SaveDrawdownMarksAsync(marks.Select(m => new Analytics.DrawdownMarkRecord(m.StrategyId, m.Pct, m.Usd)).ToList(), ct);
+    }
+
+    public async Task SaveDrawdownMarksAsync(IReadOnlyList<Analytics.DrawdownMarkRecord> marks, CancellationToken ct = default)
     {
         await InitializeAsync(ct);
         if (!_initialized || marks.Count == 0) return;
@@ -210,23 +285,45 @@ public sealed class SnapshotRepository
             await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
             await using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
+            // In-memory marks only ever come from complete snapshots or confirmed rows, so every write is confirmed.
+            // An unconfirmed row is replaced, never merged; peaks only merge on the same deal-history basis.
             cmd.CommandText = """
-                INSERT INTO strategy_drawdown_marks (strategy_id, max_drawdown_pct, max_drawdown_usd, updated_unix)
-                VALUES ($sid, $pct, $usd, $ts)
+                INSERT INTO strategy_drawdown_marks
+                    (strategy_id, max_drawdown_pct, max_drawdown_usd, peak_norm_equity, peak_net_profit, day_key, day_start_equity,
+                     basis, confirmed, updated_unix)
+                VALUES ($sid, $pct, $usd, $pnorm, $ppnl, $dkey, $deq, $basis, 1, $ts)
                 ON CONFLICT(strategy_id) DO UPDATE SET
-                    max_drawdown_pct = MAX(max_drawdown_pct, excluded.max_drawdown_pct),
-                    max_drawdown_usd = MAX(max_drawdown_usd, excluded.max_drawdown_usd),
+                    max_drawdown_pct = CASE WHEN confirmed = 1 THEN MAX(max_drawdown_pct, excluded.max_drawdown_pct) ELSE excluded.max_drawdown_pct END,
+                    max_drawdown_usd = CASE WHEN confirmed = 1 THEN MAX(max_drawdown_usd, excluded.max_drawdown_usd) ELSE excluded.max_drawdown_usd END,
+                    peak_norm_equity = CASE WHEN confirmed = 1 AND basis IS excluded.basis
+                        THEN MAX(peak_norm_equity, excluded.peak_norm_equity) ELSE excluded.peak_norm_equity END,
+                    peak_net_profit = CASE WHEN confirmed = 1 AND basis IS excluded.basis
+                        THEN MAX(peak_net_profit, excluded.peak_net_profit) ELSE excluded.peak_net_profit END,
+                    day_key = CASE WHEN confirmed = 1 AND excluded.day_key IS NULL THEN day_key ELSE excluded.day_key END,
+                    day_start_equity = CASE WHEN confirmed = 1 AND excluded.day_key IS NULL THEN day_start_equity ELSE excluded.day_start_equity END,
+                    basis = excluded.basis,
+                    confirmed = 1,
                     updated_unix = excluded.updated_unix;
                 """;
             var pSid = cmd.Parameters.Add("$sid", SqliteType.Text);
             var pPct = cmd.Parameters.Add("$pct", SqliteType.Real);
             var pUsd = cmd.Parameters.Add("$usd", SqliteType.Real);
+            var pNorm = cmd.Parameters.Add("$pnorm", SqliteType.Real);
+            var pPnl = cmd.Parameters.Add("$ppnl", SqliteType.Real);
+            var pDkey = cmd.Parameters.Add("$dkey", SqliteType.Text);
+            var pDeq = cmd.Parameters.Add("$deq", SqliteType.Real);
+            var pBasis = cmd.Parameters.Add("$basis", SqliteType.Text);
             cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-            foreach (var (id, pct, usd) in marks)
+            foreach (var m in marks)
             {
-                pSid.Value = id;
-                pPct.Value = pct;
-                pUsd.Value = usd;
+                pSid.Value = m.StrategyId;
+                pPct.Value = m.MaxDrawdownPct;
+                pUsd.Value = m.MaxDrawdownUsd;
+                pNorm.Value = m.PeakNormalizedEquity;
+                pPnl.Value = m.PeakNetProfit;
+                pDkey.Value = (object?)m.DayKey ?? DBNull.Value;
+                pDeq.Value = (object?)m.DayStartEquity ?? DBNull.Value;
+                pBasis.Value = (object?)m.Basis ?? DBNull.Value;
                 await cmd.ExecuteNonQueryAsync(ct);
             }
 

@@ -151,7 +151,7 @@ export const LibraryEquityChart: React.FC<LibraryEquityChartProps> = ({ dataKey,
       <div ref={containerRef} className="absolute inset-0" />
       {data.length === 0 && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center text-[11px] text-[#757E80]">
-          暂无已平仓交易，净值曲线将在第一笔平仓后出现。
+          余额曲线将在第一笔交易平仓后出现。
         </div>
       )}
     </div>

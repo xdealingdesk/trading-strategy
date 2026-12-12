@@ -7,6 +7,11 @@ import type { MonitorHealthDto, MqTradeRoundTripDto, StrategySummaryDto } from '
 export const CANDLE_TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'] as const;
 export const DEFAULT_CANDLE_TF = 'M30';
 
+/** Label the broker's explicit test group, independently of the MT5 server trade mode. */
+export function isBrokerTestGroup(group: string | null | undefined): boolean {
+  return (group ?? '').split(/[\\/]/).some((part) => part.trim().toUpperCase() === 'TEST');
+}
+
 const TF_SECONDS: Record<string, number> = {
   M1: 60,
   M5: 300,
@@ -73,19 +78,19 @@ export function monitorDataMeta(health: MonitorHealthDto | undefined): StatusMet
       };
     case 'live':
       return health.mt5Connected
-        ? { label: 'MT5 已连接', tone: 'ok', description: '数据来自 MT5 管理端接口。' }
+        ? { label: '经纪商已连接', tone: 'ok', description: '数据来自经纪商只读接口实时同步。' }
         : {
-            label: 'MT5 未连接',
+            label: '数据源未连接',
             tone: 'danger',
-            description: `服务端与 MT5 服务器的连接已中断，以下数据可能不是最新。${lastError}`,
+            description: `服务端与经纪商服务器的连接已中断，以下数据可能不是最新。${lastError}`,
           };
     case 'realmt5':
       return health.mt5Connected
-        ? { label: 'MT5 同步正常', tone: 'ok', description: '数据来自以只读（Investor）密码接入的 MT5 账户，由服务端定时同步。' }
+        ? { label: '同步正常', tone: 'ok', description: '数据来自只读观摩权限接入的经纪商账户，由服务端定时同步。' }
         : {
-            label: 'MT5 同步中断',
+            label: '同步中断',
             tone: 'warn',
-            description: `服务端暂未收到最新的 MT5 账户数据，以下数据可能不是最新。${lastError}`,
+            description: `服务端暂未收到最新的账户同步数据，以下数据可能不是最新。${lastError}`,
           };
     default:
       return {
@@ -118,11 +123,11 @@ export function poolTradeModeMeta(tradeMode: string | null | undefined): StatusM
   const key = (tradeMode ?? '').trim().toUpperCase();
   switch (key) {
     case 'DEMO':
-      return { label: '模拟账户', tone: 'warn', description: 'MT5 报告该账户为模拟（Demo）账户' };
+      return { label: '模拟账户', tone: 'warn', description: '经纪商报告该账户为模拟（Demo）账户' };
     case 'REAL':
-      return { label: '真实账户', tone: 'ok', description: 'MT5 报告该账户为真实账户' };
+      return { label: '真实账户', tone: 'ok', description: '经纪商报告该账户为真实账户' };
     case 'CONTEST':
-      return { label: '竞赛账户', tone: 'neutral', description: 'MT5 报告该账户为竞赛账户' };
+      return { label: '竞赛账户', tone: 'neutral', description: '经纪商报告该账户为竞赛账户' };
     case 'SYNCING':
       return { label: '等待同步', tone: 'warn', description: '账户已写入账户池，尚未完成首次同步' };
     case 'INACTIVE':

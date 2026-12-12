@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "note": "S1/S2 gold strategies as native TxCore EAs, each on its own account and terminal (bindings in accounts.json). 'id' must equal the EA's TX_STRATEGY_ID: the installer checks it against the EA's heartbeat. Run mode, live unlock and account lock are set by Install-TxStrategyAccount.ps1, never here. Symbols are canonical; the broker suffix comes from the binding.",
+  "defaults": {
+    "inputs": {
+      "InpAllocatedCapital": 10000,
+      "InpRunMode": 1,
+      "InpAllowLiveTrading": false
+    }
+  },
+  "instances": [
+    { "ea": "TX_GoldS1_EA", "id": "gold-s1-supertrend-ema", "symbol": "XAUUSD", "tf": "M30", "magic": 20262101, "login": 500090 },
+    { "ea": "TX_GoldS2_EA", "id": "gold-s2-xhs-ai", "symbol": "XAUUSD", "tf": "H1", "magic": 20262102, "login": 500091 }
+  ]
+}

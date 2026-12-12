@@ -17,7 +17,7 @@ export const ConfigErrorScreen: React.FC<ConfigErrorScreenProps> = ({ problems }
         <h1 className="text-base font-extrabold">Trading X 配置错误，应用未启动</h1>
       </div>
       <p className="mt-3 text-xs leading-relaxed text-[#C4CCCC]">
-        当前构建缺少必需的环境变量。请在部署平台（Netlify 环境变量）或本地 .env 文件中补全后重新构建：
+        当前构建缺少必需的运行配置，请联系管理员在部署环境或本地配置文件中补全后重新发布：
       </p>
       <ul className="mt-3 list-disc space-y-1.5 pl-5 text-xs text-[#F0F5F5]">
         {problems.map((problem) => (

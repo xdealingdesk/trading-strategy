@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,12 +10,23 @@ using QuantMonitor.Api.Models;
 namespace QuantMonitor.Api.Services;
 
 /// <summary>
-/// Thread-safe storage for the real MT5 strategy account pool (`real_mt5_accounts.json`).
-/// Stores read-only investor logins used by the London EC2 MT5 bridge poller and NEVER exposes
-/// passwords over any REST or SignalR response.
+/// The account pool file exists but could not be read, parsed or decrypted. The store then refuses every read and
+/// write: the file is left exactly as it is until an operator repairs or restores it.
+/// </summary>
+public sealed class Mt5AccountPoolUnavailableException(string message, Exception inner) : Exception(message, inner);
+
+/// <summary>
+/// Thread-safe storage for the real MT5 strategy account pool (`real_mt5_accounts.json`): the read-only investor
+/// logins of the RealMt5 mode's accounts. It NEVER exposes passwords over any REST or SignalR response. On Windows,
+/// investor passwords are protected at rest with Windows DPAPI (CurrentUser scope, prefix `enc:dpapi:`) so the
+/// running service account can decrypt them while casual disk reads cannot recover plaintext credentials.
+/// Fail closed (review item 12): a file that cannot be read or decrypted throws
+/// <see cref="Mt5AccountPoolUnavailableException"/> and is never rewritten, so a transient read failure, a
+/// corrupted file or a DPAPI key change cannot empty the pool or blank its passwords.
 /// </summary>
 public sealed class Mt5AccountPoolStore
 {
+    private const string DpapiPrefix = "enc:dpapi:";
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -48,8 +61,8 @@ public sealed class Mt5AccountPoolStore
     }
 
     /// <summary>
-    /// Trade servers an account may point at. Without this allowlist the pool would let a caller aim the
-    /// poller at any server with any login/password (a credential-stuffing relay).
+    /// Trade servers an account may point at. Without this allowlist the pool could be used to point whatever
+    /// consumes it at any server with any login/password (a credential-stuffing relay).
     /// Monitor:AllowedMt5Servers, or – when that is empty – only the deployment's own Mt5Manager:ServerLabel.
     /// </summary>
     public IReadOnlyList<string> ResolveAllowedServers()
@@ -188,6 +201,10 @@ public sealed class Mt5AccountPoolStore
         }
     }
 
+    /// <summary>
+    /// Reads the pool. Only a file that does not exist is an empty pool; one that cannot be read, parsed or decrypted
+    /// throws <see cref="Mt5AccountPoolUnavailableException"/>, before any caller could write a list built from it.
+    /// </summary>
     private List<StoredMt5Account> ReadUnlocked()
     {
         if (string.IsNullOrWhiteSpace(_accountsPath) || !File.Exists(_accountsPath))
@@ -198,12 +215,25 @@ public sealed class Mt5AccountPoolStore
         try
         {
             var raw = File.ReadAllText(_accountsPath, Encoding.UTF8);
-            var parsed = JsonSerializer.Deserialize<List<StoredMt5Account>>(raw, JsonOpts);
-            return parsed ?? [];
+            var parsed = JsonSerializer.Deserialize<List<StoredMt5Account>>(raw, JsonOpts) ?? [];
+            foreach (var acc in parsed)
+            {
+                if (acc is null) throw new JsonException("null account entry");
+                if (!string.IsNullOrEmpty(acc.Password))
+                {
+                    acc.Password = UnprotectSecret(acc.Password);
+                }
+            }
+            return parsed;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+                                       or NotSupportedException or FormatException or CryptographicException)
         {
-            return [];
+            // The message names the failure, never the file's contents.
+            throw new Mt5AccountPoolUnavailableException(
+                $"MT5 账户池文件 {Path.GetFileName(_accountsPath)} 无法读取或解密（{ex.GetType().Name}）。"
+                + "为防止清空账户池或丢失密码，已停止读写，文件保持原样；请修复或恢复该文件后再操作账户池。",
+                ex);
         }
     }
 
@@ -215,9 +245,134 @@ public sealed class Mt5AccountPoolStore
             Directory.CreateDirectory(dir);
         }
 
-        var json = JsonSerializer.Serialize(list, JsonOpts);
+        List<StoredMt5Account> protectedList;
+        try
+        {
+            protectedList = list.Select(a => new StoredMt5Account
+            {
+                Login = a.Login,
+                Name = a.Name,
+                Group = a.Group,
+                Server = a.Server,
+                Password = ProtectSecret(a.Password),
+                Timeframe = a.Timeframe,
+                Tag = a.Tag
+            }).ToList();
+        }
+        catch (CryptographicException ex)
+        {
+            throw new Mt5AccountPoolUnavailableException("无法加密 MT5 只读观摩密码（DPAPI），账户池文件未写入、保持原样。", ex);
+        }
+
+        var json = JsonSerializer.Serialize(protectedList, JsonOpts);
         var tmp = _accountsPath + ".tmp";
         File.WriteAllText(tmp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         File.Move(tmp, _accountsPath, overwrite: true);
+    }
+
+    internal static string ProtectSecret(string plaintext)
+    {
+        if (string.IsNullOrEmpty(plaintext) || plaintext.StartsWith(DpapiPrefix, StringComparison.Ordinal))
+            return plaintext;
+        if (!OperatingSystem.IsWindows())
+            return plaintext;
+
+        var bytes = Encoding.UTF8.GetBytes(plaintext);
+        // Never fall back to writing the plaintext password when DPAPI fails: the write is abandoned instead.
+        var protectedBytes = WindowsDpapi.Protect(bytes)
+            ?? throw new CryptographicException("DPAPI could not protect the investor password.");
+        return DpapiPrefix + Convert.ToBase64String(protectedBytes);
+    }
+
+    /// <summary>
+    /// Decrypts a stored password. A DPAPI value that cannot be decrypted here (corrupt, another user's or machine's
+    /// key, or a host without DPAPI) throws instead of becoming an empty password that a later write would persist.
+    /// </summary>
+    internal static string UnprotectSecret(string stored)
+    {
+        if (string.IsNullOrEmpty(stored) || !stored.StartsWith(DpapiPrefix, StringComparison.Ordinal))
+            return stored;
+        if (!OperatingSystem.IsWindows())
+            throw new CryptographicException("DPAPI-protected passwords can only be decrypted on Windows.");
+
+        var cipher = Convert.FromBase64String(stored[DpapiPrefix.Length..]);
+        var plain = WindowsDpapi.Unprotect(cipher)
+            ?? throw new CryptographicException("DPAPI could not decrypt an investor password.");
+        return Encoding.UTF8.GetString(plain);
+    }
+
+    private static class WindowsDpapi
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DataBlob
+        {
+            public int CbData;
+            public nint PbData;
+        }
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CryptProtectData(
+            ref DataBlob pDataIn,
+            string? szDataDescr,
+            nint pOptionalEntropy,
+            nint pvReserved,
+            nint pPromptStruct,
+            int dwFlags,
+            out DataBlob pDataOut);
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CryptUnprotectData(
+            ref DataBlob pDataIn,
+            nint ppszDataDescr,
+            nint pOptionalEntropy,
+            nint pvReserved,
+            nint pPromptStruct,
+            int dwFlags,
+            out DataBlob pDataOut);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern nint LocalFree(nint hMem);
+
+        public static byte[]? Protect(byte[] input)
+        {
+            var inBlob = new DataBlob { CbData = input.Length, PbData = Marshal.AllocHGlobal(input.Length) };
+            DataBlob outBlob = default;
+            try
+            {
+                Marshal.Copy(input, 0, inBlob.PbData, input.Length);
+                if (!CryptProtectData(ref inBlob, null, 0, 0, 0, 0, out outBlob))
+                    return null;
+                var result = new byte[outBlob.CbData];
+                Marshal.Copy(outBlob.PbData, result, 0, outBlob.CbData);
+                return result;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(inBlob.PbData);
+                if (outBlob.PbData != 0) LocalFree(outBlob.PbData);
+            }
+        }
+
+        public static byte[]? Unprotect(byte[] input)
+        {
+            var inBlob = new DataBlob { CbData = input.Length, PbData = Marshal.AllocHGlobal(input.Length) };
+            DataBlob outBlob = default;
+            try
+            {
+                Marshal.Copy(input, 0, inBlob.PbData, input.Length);
+                if (!CryptUnprotectData(ref inBlob, 0, 0, 0, 0, 0, out outBlob))
+                    return null;
+                var result = new byte[outBlob.CbData];
+                Marshal.Copy(outBlob.PbData, result, 0, outBlob.CbData);
+                return result;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(inBlob.PbData);
+                if (outBlob.PbData != 0) LocalFree(outBlob.PbData);
+            }
+        }
     }
 }

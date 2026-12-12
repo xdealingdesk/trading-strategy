@@ -93,12 +93,19 @@ const TraderCard: React.FC<{
       <div className="mt-2 flex items-center justify-between gap-2">
         <span
           className="text-[10px] text-[#757E80]"
-          title="根据该账户累计隔夜利息是否为 0 判断（服务端统计）"
+          title="根据该账户已有成交的累计隔夜利息是否为 0 判断（服务端统计）；没有成交时无法判断"
         >
-          {trader.zeroOvernightCompliant ? '未产生隔夜利息' : '产生过隔夜利息'}
+          {!hasTrades ? '暂无成交，未判定隔夜' : trader.zeroOvernightCompliant ? '未产生隔夜利息' : '产生过隔夜利息'}
         </span>
         {self ? (
           <span className="text-[10.5px] font-semibold text-[#757E80]">这是你的账户</span>
+        ) : trader.copyable === false ? (
+          <span
+            title={trader.copyBlockedReason ?? '该策略交易品种暂未纳入模拟盘，暂不支持跟单'}
+            className="rounded bg-[#23252C] px-2 py-0.5 text-[10px] font-semibold text-[#757E80]"
+          >
+            暂不可跟单
+          </span>
         ) : following ? (
           <span className="tx-pill-green inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10.5px] font-bold">
             <Check className="h-3 w-3" /> 已在跟单

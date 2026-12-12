@@ -47,6 +47,47 @@ API endpoints:
    ```
 5. Put **Caddy** or **Cloudflare Tunnel** on port `443` (HTTPS/WSS) in front of `127.0.0.1:5080` so the Netlify HTTPS frontend connects cleanly over TLS/WSS.
 
+### Strategy accounts: execution, labels, data quality
+
+- **Execution.** Every strategy runs as a native MQL5 EA (TxCore). This service only reads: the MT5 Manager API (Live mode), the
+  MQL5 exporter files (RealMt5 mode) and the TxCore telemetry in MT5 `Common\Files` (strategy library). It starts no Python process
+  (the old `--strategy-runner-service` switch and the RealMt5 Python poller are gone).
+- **S1 / S2.** The TxCore EAs keep magic `20262101` on login `500090` and `20262102` on `500091`, so the Live ids
+  `mt5-500090-20262101` / `mt5-500091-20262102` stay valid. Once an EA also writes `tx_strategy_<magic>.json`, the arena lists
+  that strategy once, as `lib-<magic>`; the monitor account leaves the arena and is only tracked to deliver reductions and closes
+  of copies opened under it earlier. `Mt5Manager:StrategyLabels:<login>:LibraryMagic` is only needed when a login's Manager-API
+  magic differs from its telemetry magic, and never hides an account whose telemetry is missing.
+- **Real money vs test money** — one rule for the monitor accounts and the library (`Configuration/AccountClassifier.cs`):
+  1. broker trade mode `DEMO` / `CONTEST` → test money;
+  2. a login in `Monitor:AccountClassification:TestAccountLogins` → test money;
+  3. an account group containing one of `TestGroupKeywords` (default `test`, `demo`, `contest`) → test money. TxCore telemetry and
+     the RealMt5 exporter carry no group: the group last seen for that login through the Manager API is used;
+  4. trade mode `REAL` **and** a login in `RealMoneyAccountLogins` → real money (`LIVE_STRATEGY`);
+  5. anything else → `UNVERIFIED`, shown as simulated ("账户性质待核实"). Brokers host test groups on REAL servers
+     (`GR\Test\STP_TEST`), so `REAL` alone never makes an account real money.
+
+  The legacy keys `StrategyLibrary:TestAccountLogins` and `Arena:ShadowGroupKeywords` are still read and merged in. Example:
+  ```json
+  "AccountClassification": {
+    "TestAccountLogins": [ 988812497, 988812498, 988812499, 500090, 500091 ],
+    "RealMoneyAccountLogins": [],
+    "TestGroupKeywords": [ "test", "demo", "contest" ]
+  }
+  ```
+- **RealMt5 mode** (not used in production) reads only `tradingx_account_<login>.json` written by
+  `mql5/TradingX_RealMt5Exporter.mq5` / `TradingX_RealMt5Service.mq5` (`Monitor:RealMt5:ExportDir`, default: the service
+  account's MT5 `Common\Files`). An account is complete only after two consistent reads of a fresh file; older than
+  `StaleThresholdSeconds` (120) it is `OFFLINE`. Server-time offset: the EA's value first, then the MarketFeed EA's
+  `tx_market_symbols.json`, then `Monitor:RealMt5:ServerUtcOffsetSeconds`. Removed keys: `SnapshotPath`, `AutoManagePoller`,
+  `PythonExePath`, `PollerScriptPath`.
+- **Incomplete snapshots** (failed login, failed position or deal query, a balance that moved without its deal) never move
+  drawdown peaks, the day-start equity, the history table or copy-trade state, and report no "today" figure; the home KPI sums
+  the per-strategy today figures and counts the strategies left out. Drawdown marks stored before this rule are ignored at
+  startup and rebuilt from complete snapshots (`strategy_drawdown_marks.confirmed`); trade-history drawdown is recomputed from the
+  complete deal history every round.
+- **Account pool** (`real_mt5_accounts.json`): a file that cannot be read or decrypted is reported (`503` with the reason, and in
+  `/api/admin/diagnostics`) and never rewritten; fix or restore it by hand.
+
 ---
 
 ## 2. Frontend Quick Start & Netlify Deployment

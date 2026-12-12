@@ -301,10 +301,9 @@ const LibraryOverview: React.FC<{ nowMs: number; onOpen: (magic: number) => void
           <div className="min-w-0">
             <h2 className="flex items-center gap-2 text-sm font-extrabold text-[#F0F5F5]">
               策略库
-              <span className="rounded bg-[#F2C366]/15 px-1.5 py-0.5 text-[10px] font-extrabold text-[#F2C366]">影子盘 · 模拟</span>
             </h2>
             <p className="text-[11px] leading-relaxed text-[#757E80]">
-              在 MT5 上运行的策略程序：信号真实，按实时买卖价虚拟成交，不下真实订单。
+              查看每个策略的运行模式、最近成交、风险指标和历史回测。
             </p>
           </div>
         </div>

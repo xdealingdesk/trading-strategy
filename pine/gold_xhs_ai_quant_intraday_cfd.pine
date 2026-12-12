@@ -19,13 +19,17 @@ strategy(
 )
 
 // ============================================================================
-// STRATEGY 2 (XHS AI QUANT LAB): 4-Engine Synthesis — Executable CFD Intraday
-// Recommended Timeframe: 1H (2Y WR 46.74%, PF 1.311, Sortino 1.93, Zero Swap)
-// Engine 1: TimesFM Vol-Scaled Sizing & Multi-R Ladder (1.5xATR SL / 2.0R TP)
+// STRATEGY 2 (XHS 4-ENGINE): Rule-Weighted Multi-Factor — Executable CFD Intraday
+// Note: Historical stats depend on broker feed, spread, and sizing model.
+// Engine 1: Volatility-Adjusted Sizing Multiplier (medVol/curVol) & 1.5xATR SL / 2.0R TP
 // Engine 2: SMC Structure (BOS/CHoCH), FVG Liquidity Gaps & Non-Repaint HTF
 // Engine 3: QuantKa Combos (ST+ADX+OBV, BB+RSI+KDJ, Nine-Turn 9/4)
-// Engine 4: QuantDinger AI Committee (MA5/10/20 + MACD + Conf>=60% + Veto)
-// Strict No-Overnight Flat before 22:00 UTC / NY 17:00 CFD Swap Rollover
+// Engine 4: Rule-Weighted Direction Score (MA5/10/20 + MACD + Score>=60% + Veto)
+// Timeframe: 1H. Strict no-overnight: flat 16:00 New York (Friday 15:00), before the 17:00 NY swap rollover.
+// Live orders come only from the TxCore EA mql5/Experts/TradingX/TX_GoldS2_EA.mq5 (XAUUSD H1, magic
+// 20262102), which follows this script on the same closed bars, the same session clock and the same
+// same-bar rule. Session inputs map to the EA's InpEntryStartHour, InpFlatUtcHour/Min,
+// InpFridayFlatUtcHour/Min and InpEntryStopMinutes; baseQty 10 = the EA's InpFixedLots 0.10.
 // ============================================================================
 
 grpSmc = "1. Engine 2 · SMC 与大周期确认"
@@ -34,20 +38,23 @@ swingLen   = input.int(5, "SMC 拐点周期 (Pivot Length)", minval = 2, maxval 
 showFvg    = input.bool(true, "显示 FVG 流动性缺口", group = grpSmc)
 showStruct = input.bool(true, "显示 BOS / CHoCH 结构标签", group = grpSmc)
 
-grpAi = "2. Engine 1/3/4 · 量化委员会与风控梯子"
-minConfPct  = input.int(60, "AI 委员会最低置信度 (%)", minval = 50, maxval = 90, step = 5, group = grpAi)
+grpAi = "2. Engine 1/3/4 · 规则加权评分与波动率调仓"
+minConfPct  = input.int(60, "方向规则最低得分 (%)", minval = 50, maxval = 90, step = 5, group = grpAi)
 minAdx      = input.float(18.0, "最低趋势强度 ADX(14)", minval = 10.0, maxval = 35.0, step = 1.0, group = grpAi)
-volLookback = input.int(20, "TimesFM 当前波动窗口", minval = 10, group = grpAi)
-medLookback = input.int(200, "TimesFM 历史中位波动窗口", minval = 50, group = grpAi)
+baseQty     = input.float(10.0, "基础下单数量 (按波动调整倍率缩放)", minval = 0.01, step = 1.0, group = grpAi)
+volLookback = input.int(20, "短期波动率窗口 (Bars)", minval = 10, group = grpAi)
+medLookback = input.int(200, "历史中位波动率窗口 (Bars)", minval = 50, group = grpAi)
 atrStopMult = input.float(1.5, "1R 止损距离 (x ATR14)", minval = 0.5, step = 0.25, group = grpAi)
 tpRMult     = input.float(2.0, "目标止盈倍数 (R)", minval = 1.0, maxval = 4.0, step = 0.25, group = grpAi)
-exitOnRev   = input.bool(true, "委员会反转 (>=60%) 提前平仓", group = grpAi)
+exitOnRev   = input.bool(true, "方向规则反转 (>=最低得分) 提前平仓", group = grpAi)
 
-grpCfd = "3. CFD 不过夜避仓息时间窗 (UTC 严格日内平仓)"
-openUtcHour   = input.int(1, "允许开仓起始小时 (UTC)", minval = 0, maxval = 12, group = grpCfd)
-cutoffUtcHour = input.int(19, "停止新开仓小时 (UTC, 1H推荐19点)", minval = 12, maxval = 21, group = grpCfd)
-flatUtcHour   = input.int(21, "强制全平小时 (UTC, 22:00为CFD过夜滚息)", minval = 18, maxval = 21, group = grpCfd)
-flatUtcMin    = input.int(0, "强制全平分钟 (UTC, 1H用0 / 30m用30)", minval = 0, maxval = 55, step = 5, group = grpCfd)
+grpCfd = "3. CFD 不过夜时间窗 (会话时钟 = 纽约时间 + 5h = 美国冬令时的 UTC, 夏令时自动提前 1 小时; 按K线收盘时刻触发)"
+openUtcHour      = input.int(1, "允许开仓起始小时 (会话时钟, 1 = 纽约前一晚 20:00)", minval = 0, maxval = 12, group = grpCfd)
+flatUtcHour      = input.int(21, "周一至周四强制全平小时 (会话时钟, 21:00 = 纽约 16:00)", minval = 18, maxval = 21, group = grpCfd)
+flatUtcMin       = input.int(0, "周一至周四强制全平分钟 (1H用0 / 30m用30)", minval = 0, maxval = 55, step = 5, group = grpCfd)
+friFlatUtcHour   = input.int(20, "周五提前全平小时 (会话时钟, 20:00 = 纽约 15:00)", minval = 16, maxval = 21, group = grpCfd)
+friFlatUtcMin    = input.int(0, "周五提前全平分钟", minval = 0, maxval = 55, step = 5, group = grpCfd)
+entryStopMin     = input.int(120, "强平前多少分钟停止新开仓 (周一至周五, 120 = 周一至周四 19:00 / 周五 18:00)", minval = 0, maxval = 600, step = 30, group = grpCfd)
 
 grpVis = "4. 显示与 TradingView -> 本地 MT5 Webhook 鉴权"
 showMaStack = input.bool(true, "显示 MA 5 / 10 / 20", group = grpVis)
@@ -163,47 +170,67 @@ bearVeto = dnTurn >= 8 or rsi14 <= 28 or extAtr >= 2.2 or (dnRoomAtr < 0.25 and 
 enterLongCond  = bullPts >= minConfPct and not bullVeto and adx14 >= minAdx
 enterShortCond = bearPts >= minConfPct and not bearVeto and adx14 >= minAdx
 
-// === CFD Intraday Session Gate (UTC) ===
-int utcMins    = hour(time, "UTC") * 60 + minute(time, "UTC")
-bool allowEntry = utcMins >= (openUtcHour * 60) and utcMins < (cutoffUtcHour * 60)
-bool forceFlat  = utcMins >= (flatUtcHour * 60 + flatUtcMin) or utcMins < 30
+// === CFD Intraday Session Gate ===
+// Session clock = New York time + 5 h: UTC in US winter, one hour earlier in UTC during US daylight saving, so the
+// flatten stays 60 min before the 17:00 NY rollover all year. It is the TxCore EA's clock (TxSessionMinutes).
+// Evaluated on the bar's CLOSE time: the order fills at the next bar's open, the moment the EA acts on that bar.
+int  evalTime   = nz(time_close, time)
+int  sessTime   = evalTime + 5 * 3600000
+int  sessDow    = dayofweek(sessTime, "America/New_York")
+bool isFriday   = sessDow == dayofweek.friday
+bool isWeekend  = sessDow == dayofweek.saturday or sessDow == dayofweek.sunday
+int  sessMins   = hour(sessTime, "America/New_York") * 60 + minute(sessTime, "America/New_York")
+int  flatMins   = isFriday ? (friFlatUtcHour * 60 + friFlatUtcMin) : (flatUtcHour * 60 + flatUtcMin)
+int  cutoffMins = flatMins - entryStopMin
+bool allowEntry = not isWeekend and sessMins >= (openUtcHour * 60) and sessMins < cutoffMins
+bool forceFlat  = isWeekend or sessMins >= flatMins or sessMins < 30
 
+// Alerts / webhook payloads below are informational only: S2 orders are sent by the TxCore EA, never by TradingView.
 // Deterministic Idempotent Webhook JSON Builder
 f_msg(string act, float slPx, float tpPx, float confVal, string cmt) =>
     string eid = strategyId + "|" + syminfo.tickerid + "|" + timeframe.period + "|" + str.tostring(time) + "|" + act
     '{"secret":"' + webhookSec + '","event_id":"' + eid + '","strategy_id":"' + strategyId + '","action":"' + act + '","symbol":"' + syminfo.tickerid + '","tf":"' + timeframe.period + '","price":' + str.tostring(close) + ',"sl":' + str.tostring(slPx) + ',"tp":' + str.tostring(tpPx) + ',"vol_mult":' + str.tostring(volMult, "#.##") + ',"confidence":' + str.tostring(confVal, "#") + ',"no_overnight":true,"bar_time_ms":' + str.tostring(time) + ',"comment":"' + cmt + '"}'
 
 // === Execution Engine ===
+// Same-bar rule (identical in the EA): a close fills at the next bar's open, so strategy.position_size is still
+// non-zero on the bar that closes a position and no entry can fire on that bar. Entries need the condition to turn
+// true (cond and not cond[1]) on a bar that starts flat.
 var float activeSl = na
 var float activeTp = na
+float scaledQty = math.max(0.01, math.round(baseQty * volMult * 100.0) / 100.0)
 
 if forceFlat
     if strategy.position_size > 0
         strategy.close("XHS_Long", comment = "EOD_FLAT", alert_message = f_msg("FLATTEN_EOD", 0.0, 0.0, bullPts, "CFD_NoOvernight_Flat"))
     if strategy.position_size < 0
         strategy.close("XHS_Short", comment = "EOD_FLAT", alert_message = f_msg("FLATTEN_EOD", 0.0, 0.0, bearPts, "CFD_NoOvernight_Flat"))
+    activeSl := na
+    activeTp := na
 else
     if strategy.position_size == 0 and allowEntry
         if enterLongCond and not enterLongCond[1]
             float rDist = atrStopMult * atr14
             activeSl := close - rDist
             activeTp := close + tpRMult * rDist
-            strategy.entry("XHS_Long", strategy.long, comment = "XHS_L_" + str.tostring(bullPts), alert_message = f_msg("ENTER_LONG", activeSl, activeTp, bullPts, "XHS_Committee_Long"))
+            strategy.entry("XHS_Long", strategy.long, qty = scaledQty, comment = "XHS_L_" + str.tostring(bullPts), alert_message = f_msg("ENTER_LONG", activeSl, activeTp, bullPts, "XHS_Committee_Long"))
+            // Submit bracket immediately with entry so bar-1 SL/TP is active on the entry fill bar
+            strategy.exit("XL_Bracket", "XHS_Long", stop = activeSl, limit = activeTp, alert_message = f_msg("CLOSE_LONG", 0.0, 0.0, bullPts, "XHS_SL_TP_Exit"))
         else if enterShortCond and not enterShortCond[1]
             float rDist = atrStopMult * atr14
             activeSl := close + rDist
             activeTp := close - tpRMult * rDist
-            strategy.entry("XHS_Short", strategy.short, comment = "XHS_S_" + str.tostring(bearPts), alert_message = f_msg("ENTER_SHORT", activeSl, activeTp, bearPts, "XHS_Committee_Short"))
+            strategy.entry("XHS_Short", strategy.short, qty = scaledQty, comment = "XHS_S_" + str.tostring(bearPts), alert_message = f_msg("ENTER_SHORT", activeSl, activeTp, bearPts, "XHS_Committee_Short"))
+            strategy.exit("XS_Bracket", "XHS_Short", stop = activeSl, limit = activeTp, alert_message = f_msg("CLOSE_SHORT", 0.0, 0.0, bearPts, "XHS_SL_TP_Exit"))
 
     if strategy.position_size > 0
         strategy.exit("XL_Bracket", "XHS_Long", stop = activeSl, limit = activeTp, alert_message = f_msg("CLOSE_LONG", 0.0, 0.0, bullPts, "XHS_SL_TP_Exit"))
         if exitOnRev and bearPts >= minConfPct
-            strategy.close("XHS_Long", comment = "AI_REV_S", alert_message = f_msg("CLOSE_LONG", 0.0, 0.0, bearPts, "XHS_Committee_Reverse"))
+            strategy.close("XHS_Long", comment = "REV_S", alert_message = f_msg("CLOSE_LONG", 0.0, 0.0, bearPts, "XHS_Committee_Reverse"))
 
     if strategy.position_size < 0
         strategy.exit("XS_Bracket", "XHS_Short", stop = activeSl, limit = activeTp, alert_message = f_msg("CLOSE_SHORT", 0.0, 0.0, bearPts, "XHS_SL_TP_Exit"))
         if exitOnRev and bullPts >= minConfPct
-            strategy.close("XHS_Short", comment = "AI_REV_L", alert_message = f_msg("CLOSE_SHORT", 0.0, 0.0, bullPts, "XHS_Committee_Reverse"))
+            strategy.close("XHS_Short", comment = "REV_L", alert_message = f_msg("CLOSE_SHORT", 0.0, 0.0, bullPts, "XHS_Committee_Reverse"))
 
 // === Visual Overlays ===
 plot(showMaStack ? ma5  : na, "MA 5",  color = color.new(#2962FF, 20), linewidth = 1)
@@ -218,12 +245,12 @@ var table dash = table.new(position.top_right, 2, 7, bgcolor = color.new(#131722
 if showDash and barstate.islast
     string biasTxt = bullPts >= minConfPct ? "BULLISH (" + str.tostring(bullPts) + "%)" : bearPts >= minConfPct ? "BEARISH (" + str.tostring(bearPts) + "%)" : "NEUTRAL"
     string sessTxt = forceFlat ? "⛔ 不过夜空仓期" : allowEntry ? "✅ 日内交易窗口" : "⏸ 仅持仓不开新单"
-    table.cell(dash, 0, 0, "XHS AI QUANT CFD", text_color = color.white, bgcolor = color.new(#1E222D, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(dash, 0, 0, "XHS 4-ENGINE CFD", text_color = color.white, bgcolor = color.new(#1E222D, 0), text_size = size.small, text_halign = text.align_left)
     table.cell(dash, 1, 0, biasTxt, text_color = color.white, bgcolor = bullPts >= minConfPct ? color.teal : bearPts >= minConfPct ? color.red : color.gray, text_size = size.small, text_halign = text.align_right)
     table.cell(dash, 0, 1, "日内不过夜风控", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
     table.cell(dash, 1, 1, sessTxt, text_color = forceFlat ? color.orange : color.lime, text_size = size.tiny, text_halign = text.align_right)
-    table.cell(dash, 0, 2, "TimesFM 仓位乘数", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
-    table.cell(dash, 1, 2, "x" + str.tostring(volMult, "#.2") + " · " + volRegimeText, text_color = color.aqua, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(dash, 0, 2, "波动调整倍率", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(dash, 1, 2, "x" + str.tostring(volMult, "#.##") + " · " + volRegimeText, text_color = color.aqua, text_size = size.tiny, text_halign = text.align_right)
     table.cell(dash, 0, 3, "SMC / HTF / ADX", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
     table.cell(dash, 1, 3, lastStructEvent + " | " + (htfBull ? "HTF多" : "HTF空") + " | ADX " + str.tostring(adx14, "#.0"), text_color = color.white, text_size = size.tiny, text_halign = text.align_right)
     table.cell(dash, 0, 4, "当前持仓", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)

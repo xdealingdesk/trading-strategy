@@ -76,17 +76,31 @@ $outDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'build'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $testerDir = Join-Path $TerminalDir 'Tester'
 
-# file -> lines, for every tester journal (UTF-16, may be open by the agent)
-function Get-TxTesterLines {
+# Only read bytes written during this job. The lab shares RAM with forward terminals.
+function Get-TxJournalOffsets {
     $map = @{}
     Get-ChildItem $testerDir -Recurse -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object {
-        try {
-            $fs = [System.IO.File]::Open($_.FullName, 'Open', 'Read', 'ReadWrite')
-            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::Unicode)
-            $map[$_.FullName] = @($sr.ReadToEnd() -split "`r?`n"); $sr.Close(); $fs.Close()
-        } catch { }
+        $map[$_.FullName] = [long]$_.Length
     }
     return $map
+}
+
+function Read-TxJobJournal([hashtable]$Offsets) {
+    foreach ($file in (Get-ChildItem $testerDir -Recurse -Filter *.log -ErrorAction SilentlyContinue)) {
+        $offset = [long]$Offsets[$file.FullName]
+        if ($file.Length -eq $offset) { continue }
+        if ($file.Length -lt $offset) { $offset = 0 }
+        $stream = [System.IO.File]::Open($file.FullName, 'Open', 'Read', 'ReadWrite')
+        try {
+            $null = $stream.Seek($offset, [System.IO.SeekOrigin]::Begin)
+            $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::Unicode)
+            try {
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    if ($line -match 'tester summary|not started|cannot|failed|no history|not synchronized|error') { $line }
+                }
+            } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+    }
 }
 
 $rows = foreach ($job in $Jobs) {
@@ -114,7 +128,7 @@ $rows = foreach ($job in $Jobs) {
     }
     [System.IO.File]::WriteAllLines($ini, [string[]]$lines, [System.Text.Encoding]::Unicode)
 
-    $before = Get-TxTesterLines
+    $before = Get-TxJournalOffsets
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $finished = $true
     try {
@@ -133,26 +147,21 @@ $rows = foreach ($job in $Jobs) {
     }
     $sw.Stop()
 
-    $after = Get-TxTesterLines
-    $fresh = New-Object System.Collections.Generic.List[string]
-    foreach ($f in $after.Keys) {
-        $skip = if ($before.ContainsKey($f)) { $before[$f].Count - 1 } else { 0 }
-        if ($skip -lt 0) { $skip = 0 }
-        foreach ($l in @($after[$f] | Select-Object -Skip $skip)) { $fresh.Add($l) }
-    }
+    $fresh = @(Read-TxJobJournal $before)
     $summary = @($fresh | Where-Object { $_ -match 'tester summary' } | Select-Object -Last 1)
     $problem = @($fresh | Where-Object { $_ -match 'not started|cannot|failed|no history|not synchronized|error' } | Select-Object -Last 1)
     $row = [ordered]@{
-        Magic = $job.magic; From = $From; To = $To; Model = $Model
+        Magic = $job.magic; From = $From; To = $To; Model = $Model; Deposit = $Deposit
         EA = $job.ea; Symbol = $job.symbol; TF = $job.tf; Mode = ''; Trades = $null; Wins = $null; WinPct = $null; Net = $null
-        PF = $null; MaxDD = $null; WorstFloat = $null; Layers = $null; Halted = $null; Sec = [int]$sw.Elapsed.TotalSeconds
-        Status = $(if (-not $finished) { 'TIMEOUT' } elseif ($summary.Count -gt 0) { 'OK' } else { 'NO_SUMMARY' }); Note = ''
+        Floating = $null; PF = $null; MaxDD = $null; WorstFloat = $null; Layers = $null; Halted = $null; Sec = [int]$sw.Elapsed.TotalSeconds
+        Status = $(if (-not $finished) { 'TIMEOUT' } elseif ($summary.Count -gt 0) { 'INVALID_SUMMARY' } else { 'NO_SUMMARY' }); Note = ''
     }
     if ($summary.Count -gt 0 -and $summary[0] -match 'mode=(\S+) trades=(-?\d+) wins=(-?\d+) net=(-?[\d\.]+) floating=(-?[\d\.]+) pf=(-?[\d\.]+) maxdd=(-?[\d\.]+)% worst_floating=(-?[\d\.]+) max_layers=(\d+) halted=(\d)') {
         $row.Mode = $Matches[1]; $row.Trades = [int]$Matches[2]; $row.Wins = [int]$Matches[3]; $row.Net = [double]$Matches[4]
-        $row.PF = [double]$Matches[6]; $row.MaxDD = [double]$Matches[7]; $row.WorstFloat = [double]$Matches[8]
+        $row.Floating = [double]$Matches[5]; $row.PF = [double]$Matches[6]; $row.MaxDD = [double]$Matches[7]; $row.WorstFloat = [double]$Matches[8]
         $row.Layers = [int]$Matches[9]; $row.Halted = [int]$Matches[10]
         if ($row.Trades -gt 0) { $row.WinPct = [math]::Round(100.0 * $row.Wins / $row.Trades, 1) }
+        if ($finished) { $row.Status = 'OK' }
     }
     elseif ($problem.Count -gt 0) { $row.Note = ($problem[0] -replace '^\S+\s+\d+\s+[\d:\.]+\s+', '') }
     $obj = [pscustomobject]$row

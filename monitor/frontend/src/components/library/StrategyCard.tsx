@@ -13,9 +13,9 @@ const Metric: React.FC<{ label: string; value: string; className?: string; title
   className = 'text-[#F0F5F5]',
   title,
 }) => (
-  <div className="min-w-0" title={title}>
+  <div className="min-w-0" title={title ?? value}>
     <div className="truncate text-[10px] text-[#757E80]">{label}</div>
-    <div className={`font-mono-num truncate text-[12px] font-bold ${className}`}>{value}</div>
+    <div className={`font-mono-num text-[11px] font-bold tracking-tight whitespace-nowrap ${className}`}>{value}</div>
   </div>
 );
 
@@ -60,7 +60,7 @@ export const StrategyCard: React.FC<StrategyCardProps> = ({ strategy: s, nowMs, 
       <div className="flex flex-wrap items-center gap-1">
         <FamilyBadge family={s.family} />
         <RiskBadge risk={s.riskClass} />
-        <SimulationBadge isSimulated={s.isSimulated} runMode={s.runMode} />
+        <SimulationBadge isSimulated={s.isSimulated} runMode={s.runMode} accountKind={s.accountKind} />
         <OnlineBadge online={s.online} updatedUtc={s.updatedUtc} nowMs={nowMs} />
       </div>
 
@@ -97,8 +97,8 @@ export const StrategyCard: React.FC<StrategyCardProps> = ({ strategy: s, nowMs, 
         </p>
       )}
 
-      <div className="grid grid-cols-4 gap-x-2 gap-y-1.5 border-t border-[#23252C] pt-2">
-        <Metric label="模拟净值" value={fmtUsd(s.equity)} title={`分配资金 ${fmtUsd(s.allocatedCapital)}`} />
+      <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 border-t border-[#23252C] pt-2 sm:grid-cols-4">
+        <Metric label="策略净值" value={fmtUsd(s.equity)} title={`分配资金 ${fmtUsd(s.allocatedCapital)}`} />
         <Metric label="累计收益率" value={fmtPct(s.returnPct)} className={pnlClass(s.returnPct)} />
         <Metric
           label="今日盈亏"

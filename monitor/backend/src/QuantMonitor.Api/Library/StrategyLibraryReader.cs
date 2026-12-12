@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 using QuantMonitor.Api.Arena;
+using QuantMonitor.Api.Configuration;
 using QuantMonitor.Api.Models;
 
 namespace QuantMonitor.Api.Library;
@@ -12,6 +13,7 @@ public sealed record LibraryInstanceView(
     string TraderId,
     TxStrategyFile Snapshot,
     string RunMode,
+    AccountMoney Money,             // the account rule shared with the monitor accounts (AccountClassifier)
     bool Online,
     DateTimeOffset UpdatedUtc,
     string BrokerSymbol,
@@ -25,13 +27,21 @@ public sealed record LibraryInstanceView(
     public string Name => string.IsNullOrWhiteSpace(Snapshot.StrategyName) ? Snapshot.StrategyId ?? $"Strategy {Magic}" : Snapshot.StrategyName!;
 
     /// <summary>
-    /// Real money only when the EA sends real orders (LIVE) on a REAL account. SHADOW is virtual, and LIVE on a
-    /// demo or contest account trades play money: both are simulated and must be labelled as such.
+    /// Real money only when the EA sends real orders (LIVE) on a verified real-money account. SHADOW is virtual, LIVE
+    /// on a demo / contest / test account trades play money, and LIVE on an unverified account is not established:
+    /// all of them are simulated and must be labelled as such.
     /// </summary>
     public bool IsSimulated => !(RunMode == "LIVE" && RealAccount);
 
-    /// <summary>The EA runs on a REAL account (as opposed to DEMO / CONTEST or an older file without the field).</summary>
-    public bool RealAccount => string.Equals(Snapshot.AccountMode, "REAL", StringComparison.OrdinalIgnoreCase);
+    /// <summary>The account trades verified real money (see <see cref="AccountClassifier"/>).</summary>
+    public bool RealAccount => Money == AccountMoney.Real;
+
+    public string AccountKindFor(string mode) => mode switch
+    {
+        "LIVE" => AccountClassifier.KindOf(Money),
+        "SHADOW" => AccountKinds.ShadowStrategy,
+        _ => AccountKinds.Unverified
+    };
 }
 
 /// <summary>A signal row read in this poll. History = it was already in the file when the reader first saw it.</summary>
@@ -44,7 +54,7 @@ public sealed record LibraryPoll(IReadOnlyList<LibraryInstanceView> Instances, I
 /// a bounded tail of signals and trades per magic, contract specs and backtest summaries. Never exposes the MT5
 /// login, server or the folder. Read-only: it never writes a telemetry file.
 /// </summary>
-public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerContractSource
+public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerContractSource, ILibraryInstanceDirectory
 {
     private const string MarketSymbolsFile = "tx_market_symbols.json";
     private const string BacktestsFile = "tx_backtests.json";
@@ -69,6 +79,7 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
     private readonly SymbolCatalog _catalog;
     private readonly TimeProvider _time;
     private readonly ILogger<StrategyLibraryReader> _logger;
+    private readonly AccountClassifier _classifier;
     private readonly object _sync = new();
     private readonly Dictionary<long, Instance> _instances = [];
     private Dictionary<string, TxMarketSymbol> _symbolsByName = new(StringComparer.OrdinalIgnoreCase);
@@ -81,12 +92,32 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
     private volatile IReadOnlyList<LibraryInstanceView> _views = [];
 
     public StrategyLibraryReader(
-        IOptions<StrategyLibraryOptions> options, SymbolCatalog catalog, TimeProvider time, ILogger<StrategyLibraryReader> logger)
+        IOptions<StrategyLibraryOptions> options, SymbolCatalog catalog, TimeProvider time, ILogger<StrategyLibraryReader> logger,
+        AccountClassifier? classifier = null)
     {
         _options = options.Value;
         _catalog = catalog;
         _time = time;
         _logger = logger;
+        _classifier = classifier ?? new AccountClassifier(new AccountClassificationOptions(), _options.TestAccountLogins);
+    }
+
+    bool ILibraryInstanceDirectory.Publishes(ulong login, ulong magic)
+    {
+        foreach (var v in _views)
+        {
+            var instanceLogin = v.Snapshot.Login;
+            if (magic > 0)
+            {
+                if (v.Magic == (long)magic && (instanceLogin <= 0 || instanceLogin == (long)login)) return true;
+            }
+            else if (instanceLogin > 0 && instanceLogin == (long)login)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Raised after every poll (outside the reader's lock).</summary>
@@ -404,6 +435,7 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
             TraderId: TraderIdOf(i.Magic),
             Snapshot: snap,
             RunMode: string.Equals(snap.RunMode, "LIVE", StringComparison.OrdinalIgnoreCase) ? "LIVE" : (snap.RunMode ?? "SHADOW").ToUpperInvariant(),
+            Money: _classifier.Classify(snap.Login, snap.AccountMode),
             Online: online,
             UpdatedUtc: updated,
             BrokerSymbol: broker,
@@ -499,6 +531,7 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
             RiskClass: (s.RiskClass ?? string.Empty).ToUpperInvariant(),
             RunMode: v.RunMode,
             IsSimulated: v.IsSimulated,
+            AccountKind: v.AccountKindFor(v.RunMode),
             Symbol: v.Symbol,
             Timeframe: s.Timeframe ?? string.Empty,
             Online: v.Online,
@@ -529,23 +562,28 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
             Backtests: _backtests.Results
                 .Where(b => b.Magic == v.Magic)
                 .Select(b => new LibraryBacktestDto(
-                    b.Label, DateOrRaw(b.From), DateOrRaw(b.To), b.Engine, _backtests.Model, b.Trades,
+                    b.Label, DateOrRaw(b.From), DateOrRaw(b.To), b.Engine, b.Model, b.Trades,
                     b.Trades > 0 ? Math.Round(b.Wins * 100.0 / b.Trades, 2) : 0, b.NetPnl,
-                    _backtests.Deposit > 0 ? Math.Round(b.NetPnl / _backtests.Deposit * 100.0, 2) : 0,
-                    b.ProfitFactor, b.MaxDrawdownPct, b.Halted))
-                .ToList());
+                    b.Deposit > 0 ? Math.Round(b.NetPnl / b.Deposit * 100.0, 2) : null,
+                    b.ProfitFactor, b.MaxDrawdownPct, b.Halted, b.EndFloatingPnl,
+                    b.EndFloatingPnl is double floating ? Math.Round(b.NetPnl + floating, 2) : null,
+                    b.Deposit > 0 && b.EndFloatingPnl is double f ? Math.Round((b.NetPnl + f) / b.Deposit * 100.0, 2) : null,
+                    b.Deposit > 0 ? b.Deposit : null))
+                .ToList(),
+            Copyable: v.ArenaSymbol is not null,
+            CopyBlockedReason: v.ArenaSymbol is null ? $"{v.Symbol} 暂未纳入模拟盘可交易品种列表。" : null);
     }
 
     private LibrarySignalDto ToSignalDto(LibraryInstanceView v, TxSignalRow r) =>
         new(TelemetryParser.FormatUtc(r.Utc), r.Seq, v.Magic, string.IsNullOrEmpty(r.StrategyId) ? v.Snapshot.StrategyId ?? string.Empty : r.StrategyId,
             v.Name, DisplaySymbol(r.Symbol, v), r.Action, r.Price, r.Lots, NullIfZero(r.Sl), NullIfZero(r.Tp), r.Reason, r.Ticket,
-            r.Mode != "LIVE" || !v.RealAccount);   // a LIVE fill on a demo account is still play money
+            r.Mode != "LIVE" || !v.RealAccount, v.AccountKindFor(r.Mode));
 
     private LibraryTradeDto ToTradeDto(LibraryInstanceView v, TxTradeRow t) =>
         new(TelemetryParser.FormatUtc(t.ExitUtc), v.Magic, string.IsNullOrEmpty(t.StrategyId) ? v.Snapshot.StrategyId ?? string.Empty : t.StrategyId,
             DisplaySymbol(t.Symbol, v), t.Ticket, t.Side, t.Lots, t.EntryUtc is null ? string.Empty : TelemetryParser.FormatUtc(t.EntryUtc.Value),
             t.EntryPrice, t.ExitPrice, NullIfZero(t.Sl), NullIfZero(t.Tp), t.Gross, t.Commission, t.Swap, t.Net, t.Reason,
-            t.Mode != "LIVE" || !v.RealAccount);
+            t.Mode != "LIVE" || !v.RealAccount, v.AccountKindFor(t.Mode));
 
     private string DisplaySymbol(string brokerSymbol, LibraryInstanceView v)
     {

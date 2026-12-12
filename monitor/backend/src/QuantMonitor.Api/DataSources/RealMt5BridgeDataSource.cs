@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -11,16 +12,27 @@ using QuantMonitor.Api.Services;
 namespace QuantMonitor.Api.DataSources;
 
 /// <summary>
-/// Strictly REAL-DATA MT5 monitor data source (`Monitor:Mode = "RealMt5"`).
-/// Consumes authoritative MT5 account info, deal history, open positions, and broker OHLCV bars
-/// produced by the headless London EC2 MT5 read-only investor bridge (`real_mt5_snapshot.json`).
-/// ZERO simulated/fake strategies are generated in this mode.
+/// `Monitor:Mode = "RealMt5"`: reads what the MQL5 exporter (mql5/TradingX_RealMt5Exporter.mq5 or
+/// TradingX_RealMt5Service.mq5 over TradingX_RealMt5Bridge.mqh) writes into MT5 Common\Files, one file per logged-in
+/// terminal: <c>tradingx_account_&lt;login&gt;.json</c> with the account, its open positions, its last 1,000 deals and
+/// M15 bars of the chart symbol. <c>updatedUtc</c> is TimeGMT (unix seconds); deal, position and bar times are broker
+/// server time. No Python process and no simulated data.
+/// <para>
+/// A file whose <c>updatedUtc</c> is older than Monitor:RealMt5:StaleThresholdSeconds is offline. A summary is
+/// complete (may move drawdown peaks, the day start and copy-trade state) only when its file was read and parsed this
+/// time, is fresh, reports no incomplete part (optional <c>connected</c> / <c>positionsComplete</c> /
+/// <c>dealsComplete</c>), and the balance agrees with the deals already seen (<see cref="LiveSnapshotRules"/>). Deals
+/// are merged across reads because the exporter only writes the newest 1,000.
+/// </para>
 /// </summary>
 public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerClock
 {
+    public const string AccountFilePrefix = "tradingx_account_";
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowReadingFromString
     };
 
     private readonly MonitorOptions _options;
@@ -37,12 +49,22 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
         IReadOnlyList<MqTradeRoundTripDto> RoundTrips,
         IReadOnlyList<OpenPositionDto> OpenPositions);
 
-    private DateTime _lastFileWriteUtc = DateTime.MinValue;
-    private DateTimeOffset _snapshotUpdatedUtc = DateTimeOffset.MinValue;
-    private string _brokerServer = "GoldenRiverHolding-Trade";
+    private sealed class AccountState(ulong login, string path)
+    {
+        public ulong Login { get; } = login;
+        public string Path { get; } = path;
+        public DateTime LastWriteUtc { get; set; } = DateTime.MinValue;   // change detection only, never a data time
+        public ExporterAccountFile? File { get; set; }                    // last file that parsed
+        public DateTimeOffset UpdatedUtc { get; set; } = DateTimeOffset.MinValue;
+        public bool LastReadOk { get; set; }
+        public Dictionary<ulong, MqDealDto> Deals { get; } = [];
+        public double? Anchor { get; set; }
+        public bool AnchorStable { get; set; }
+    }
+
+    private readonly Dictionary<ulong, AccountState> _accounts = [];
+    private volatile Dictionary<string, CachedBundle> _bundles = new(StringComparer.OrdinalIgnoreCase);
     private string? _lastError;
-    private RealMt5SnapshotFile? _latestRaw;
-    private Dictionary<string, CachedBundle> _bundles = new(StringComparer.OrdinalIgnoreCase);
 
     public string Mode => "RealMt5";
 
@@ -61,19 +83,43 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
     }
 
     /// <summary>
-    /// B5: the poller writes MT5 times, which are broker server time. Offset (server − UTC) from configuration, else
-    /// from the snapshot, else from the library's market feed; null = unknown (times stay as written).
+    /// Broker server time minus UTC. EA-provided values take priority: an offset in the exporter's account files
+    /// (serverGmtOffsetSec), else the MarketFeed EA's server_gmt_offset_sec (tx_market_symbols.json, follows DST).
+    /// Monitor:RealMt5:ServerUtcOffsetSeconds is only the fallback; null = unknown.
     /// </summary>
-    public int? ServerUtcOffsetSeconds =>
-        _options.RealMt5.ServerUtcOffsetSeconds ?? _latestRaw?.ServerUtcOffsetSec ?? _broker.ServerUtcOffsetSeconds;
+    public int? ServerUtcOffsetSeconds
+    {
+        get
+        {
+            lock (_accounts)
+            {
+                var fromFiles = _accounts.Values.Select(a => a.File?.ServerOffsetSeconds).FirstOrDefault(o => o.HasValue);
+                return fromFiles ?? _broker.ServerUtcOffsetSeconds ?? _options.RealMt5.ServerUtcOffsetSeconds;
+            }
+        }
+    }
 
-    private bool IsFresh =>
-        _snapshotUpdatedUtc > DateTimeOffset.MinValue
-        && DateTimeOffset.UtcNow - _snapshotUpdatedUtc <= TimeSpan.FromSeconds(Math.Max(15, _options.RealMt5.StaleThresholdSeconds));
+    private int OffsetFor(ExporterAccountFile file) =>
+        file.ServerOffsetSeconds ?? _broker.ServerUtcOffsetSeconds ?? _options.RealMt5.ServerUtcOffsetSeconds ?? 0;
 
-    /// <summary>F2: a stale snapshot means the poller (or its terminal) is gone: nothing is ONLINE then.</summary>
+    private TimeSpan StaleAfter => TimeSpan.FromSeconds(Math.Max(15, _options.RealMt5.StaleThresholdSeconds));
+
+    private bool IsFresh(DateTimeOffset updatedUtc) =>
+        updatedUtc > DateTimeOffset.MinValue && DateTimeOffset.UtcNow - updatedUtc <= StaleAfter;
+
+    private bool IsFresh(ulong login)
+    {
+        lock (_accounts)
+        {
+            return _accounts.TryGetValue(login, out var a) && a.LastReadOk && IsFresh(a.UpdatedUtc);
+        }
+    }
+
+    /// <summary>F2: a stale account file means its exporter or terminal is gone: OFFLINE and not complete.</summary>
     private StrategySummaryDto Current(CachedBundle b) =>
-        IsFresh || b.Summary.Status != "ONLINE" ? b.Summary : b.Summary with { Status = "OFFLINE" };
+        IsFresh(b.Summary.AccountLogin)
+            ? b.Summary
+            : b.Summary with { Status = "OFFLINE", SnapshotComplete = false, TodayPnlAvailable = false };
 
     public IReadOnlyList<EquityPointDto>? GetEquityCurve(string strategyId) =>
         _bundles.TryGetValue(strategyId, out var b) ? b.Analysis.EquityCurve : null;
@@ -82,33 +128,20 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
     {
         await EnsureLoadedAsync(ct);
         var configured = await _poolStore.LoadRawAsync(ct);
-        var liveByLogin = (_latestRaw?.Accounts ?? [])
-            .GroupBy(a => a.Login)
-            .ToDictionary(g => g.Key, g => g.First());
+        Dictionary<ulong, (ExporterAccountFile File, bool Fresh, int Deals)> live;
+        lock (_accounts)
+        {
+            live = _accounts.Values
+                .Where(a => a.File is not null)
+                .ToDictionary(a => a.Login, a => (a.File!, a.LastReadOk && IsFresh(a.UpdatedUtc), a.Deals.Count));
+        }
 
         var result = new List<Mt5PoolAccountDto>();
-        var seen = new HashSet<ulong>();
-
         foreach (var cfg in configured)
         {
-            seen.Add(cfg.Login);
-            if (liveByLogin.TryGetValue(cfg.Login, out var live))
+            if (live.TryGetValue(cfg.Login, out var acc))
             {
-                result.Add(new Mt5PoolAccountDto(
-                    Login: live.Login,
-                    Name: string.IsNullOrWhiteSpace(live.Name) ? cfg.Name : live.Name,
-                    Group: string.IsNullOrWhiteSpace(live.Group) ? cfg.Group : live.Group,
-                    Server: string.IsNullOrWhiteSpace(live.Server) ? cfg.Server : live.Server,
-                    Timeframe: string.IsNullOrWhiteSpace(live.Timeframe) ? cfg.Timeframe : live.Timeframe,
-                    Tag: string.IsNullOrWhiteSpace(live.Tag) ? cfg.Tag : live.Tag,
-                    Connected: live.Connected,
-                    TradeMode: live.TradeMode ?? "UNKNOWN",
-                    Leverage: live.Leverage,
-                    Balance: live.Balance,
-                    Equity: live.Equity,
-                    DealsCount: live.Deals?.Count ?? 0,
-                    OpenPositionsCount: live.Positions?.Count ?? 0,
-                    Error: live.Error));
+                result.Add(PoolRow(acc.File, acc.Fresh, acc.Deals, cfg.Name, cfg.Group, cfg.Server, cfg.Timeframe, cfg.Tag));
             }
             else
             {
@@ -126,33 +159,37 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
                     Equity: 0,
                     DealsCount: 0,
                     OpenPositionsCount: 0,
-                    Error: "等待伦敦 MT5 同步周期 (每 5 秒刷新)"));
+                    Error: $"No exporter file {AccountFilePrefix}{cfg.Login}.json yet (run the MQL5 exporter in this account's terminal)."));
             }
         }
 
-        // Also surface any live snapshot accounts not yet in configured file
-        foreach (var live in liveByLogin.Values)
+        // Accounts the exporter writes that are not in the configured pool.
+        foreach (var (login, acc) in live)
         {
-            if (seen.Contains(live.Login)) continue;
-            result.Add(new Mt5PoolAccountDto(
-                Login: live.Login,
-                Name: live.Name ?? $"MT5 {live.Login}",
-                Group: live.Group ?? string.Empty,
-                Server: live.Server ?? _brokerServer,
-                Timeframe: live.Timeframe ?? "M30",
-                Tag: live.Tag ?? "GR-Test-STP",
-                Connected: live.Connected,
-                TradeMode: live.TradeMode ?? "UNKNOWN",
-                Leverage: live.Leverage,
-                Balance: live.Balance,
-                Equity: live.Equity,
-                DealsCount: live.Deals?.Count ?? 0,
-                OpenPositionsCount: live.Positions?.Count ?? 0,
-                Error: live.Error));
+            if (configured.Any(c => c.Login == login)) continue;
+            result.Add(PoolRow(acc.File, acc.Fresh, acc.Deals, null, null, null, null, null));
         }
 
         return result.OrderBy(a => a.Login).ToList();
     }
+
+    private Mt5PoolAccountDto PoolRow(
+        ExporterAccountFile f, bool fresh, int deals, string? name, string? group, string? server, string? timeframe, string? tag) =>
+        new(
+            Login: f.Login,
+            Name: FirstNonEmpty(name, f.StrategyName, f.AccountName) ?? $"MT5 {f.Login}",
+            Group: group ?? string.Empty,
+            Server: FirstNonEmpty(f.Server, server) ?? string.Empty,
+            Timeframe: FirstNonEmpty(f.Timeframe, timeframe) ?? "M30",
+            Tag: FirstNonEmpty(f.StrategyTag, tag) ?? string.Empty,
+            Connected: fresh,
+            TradeMode: f.TradeMode ?? "UNKNOWN",
+            Leverage: f.Leverage,
+            Balance: f.Balance,
+            Equity: f.Equity,
+            DealsCount: deals,
+            OpenPositionsCount: f.Positions?.Count ?? 0,
+            Error: fresh ? null : "Exporter file is stale: the terminal or its exporter stopped.");
 
     public async Task<MonitorHealthDto> GetHealthAsync(CancellationToken ct = default)
     {
@@ -163,16 +200,24 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
 #endif
         await EnsureLoadedAsync(ct);
 
-        var isFresh = IsFresh;
-        var connectedCount = _latestRaw?.Accounts?.Count(a => a.Connected) ?? 0;
-        var mt5Connected = isFresh && connectedCount > 0;
+        int freshCount, knownCount;
+        DateTimeOffset newest;
+        string? server;
+        lock (_accounts)
+        {
+            freshCount = _accounts.Values.Count(a => a.LastReadOk && IsFresh(a.UpdatedUtc));
+            knownCount = _accounts.Values.Count(a => a.File is not null);
+            newest = _accounts.Values.Select(a => a.UpdatedUtc).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
+            server = _accounts.Values.Select(a => a.File?.Server).FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+        }
 
-        string? err = _lastError;
+        var mt5Connected = freshCount > 0;
+        var err = _lastError;
         if (!mt5Connected && err is null)
         {
-            err = _snapshotUpdatedUtc == DateTimeOffset.MinValue
-                ? $"Waiting for real MT5 snapshot at {_options.RealMt5.SnapshotPath}"
-                : $"Real MT5 snapshot stale (last update {_snapshotUpdatedUtc:O}, connected accounts: {connectedCount})";
+            err = knownCount == 0
+                ? $"Waiting for MT5 exporter files ({AccountFilePrefix}<login>.json) in '{ResolveExportDir()}'."
+                : $"MT5 exporter files are stale (newest update {newest:O}).";
         }
 
         var bundles = _bundles;
@@ -181,7 +226,7 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
             Mode: Mode,
             Mt5SdkCompiled: sdkCompiled,
             Mt5Connected: mt5Connected,
-            Mt5Server: _brokerServer,
+            Mt5Server: server,
             StrategyCount: bundles.Count,
             ActivePositionsCount: bundles.Values.Sum(b => b.OpenPositions.Count),
             DotNetRuntime: RuntimeInformation.FrameworkDescription,
@@ -278,7 +323,7 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
         var tfSeconds = BarAggregator.ParseTimeframeSeconds(normTf);
         var clampedBars = Math.Clamp(bars, 50, 1500);
 
-        var sourceBars = ResolveRealBars(targetSymbol, normTf);
+        var sourceBars = ResolveRealBars(targetSymbol);
         var aggregated = sourceBars.Count > 0
             ? BarAggregator.Aggregate(sourceBars, normTf)
             : Array.Empty<OhlcBarDto>();
@@ -356,69 +401,91 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
         return new LiveSnapshotBroadcastDto(overview, summaries, now);
     }
 
+    private string ResolveExportDir() => _options.RealMt5.ResolveExportDir();
+
+    /// <summary>Re-reads the account files whose write time changed and rebuilds the bundles when any did.</summary>
     private async Task EnsureLoadedAsync(CancellationToken ct)
     {
-        var path = _options.RealMt5.SnapshotPath;
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        var dir = ResolveExportDir();
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
         {
-            _lastError = $"Real MT5 snapshot file not found at '{path}'.";
-            return;
-        }
-
-        var fileWriteUtc = File.GetLastWriteTimeUtc(path);
-        if (fileWriteUtc == _lastFileWriteUtc && _latestRaw is not null)
-        {
+            _lastError = $"MT5 exporter folder '{dir}' not found.";
             return;
         }
 
         await _reloadLock.WaitAsync(ct);
         try
         {
-            fileWriteUtc = File.GetLastWriteTimeUtc(path);
-            if (fileWriteUtc == _lastFileWriteUtc && _latestRaw is not null)
+            var changed = false;
+            var present = new HashSet<ulong>();
+            foreach (var path in Directory.EnumerateFiles(dir, AccountFilePrefix + "*.json"))
             {
-                return;
-            }
-
-            RealMt5SnapshotFile? parsed = null;
-            for (var attempt = 0; attempt < 3; attempt++)
-            {
-                try
+                var name = Path.GetFileNameWithoutExtension(path);
+                if (!ulong.TryParse(name.AsSpan(AccountFilePrefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out var login)
+                    || login == 0)
                 {
-                    using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    using var sr = new StreamReader(fs, Encoding.UTF8);
-                    var rawJson = await sr.ReadToEndAsync(ct);
-                    parsed = JsonSerializer.Deserialize<RealMt5SnapshotFile>(rawJson, JsonOpts);
-                    break;
+                    continue;
                 }
-                catch (IOException) when (attempt < 2)
+
+                present.Add(login);
+                AccountState? state;
+                lock (_accounts)
                 {
-                    await Task.Delay(40, ct);
+                    if (!_accounts.TryGetValue(login, out state))
+                    {
+                        state = new AccountState(login, path);
+                        _accounts[login] = state;
+                    }
+                }
+
+                var writeUtc = File.GetLastWriteTimeUtc(path);
+                if (writeUtc == state.LastWriteUtc && state.File is not null) continue;
+
+                changed = true;
+                state.LastWriteUtc = writeUtc;
+                var parsed = await ReadAccountFileAsync(path, ct);
+                lock (_accounts)
+                {
+                    if (parsed is null || parsed.Login != login)
+                    {
+                        // A torn write (the exporter rewrites in place) or a foreign file: keep the last good read,
+                        // but nothing built from it may count as complete until a good read arrives.
+                        state.LastReadOk = false;
+                        continue;
+                    }
+
+                    var offset = OffsetFor(parsed);
+                    var pulled = (parsed.Deals ?? []).Select(d => ToDeal(d, login, offset)).ToList();
+                    LiveSnapshotRules.MergeDeals(state.Deals, pulled);
+                    var anchor = LiveSnapshotRules.ImpliedOpeningBalance(parsed.Balance, state.Deals.Values);
+                    state.AnchorStable = LiveSnapshotRules.AnchorStable(state.Anchor, anchor);
+                    state.Anchor = anchor;
+                    state.File = parsed;
+                    state.UpdatedUtc = parsed.UpdatedAt() ?? DateTimeOffset.MinValue;
+                    state.LastReadOk = true;
                 }
             }
 
-            if (parsed is null)
+            lock (_accounts)
             {
-                _lastError = "Failed to deserialize real MT5 snapshot JSON.";
-                return;
+                foreach (var gone in _accounts.Keys.Where(k => !present.Contains(k)).ToList())
+                {
+                    _accounts.Remove(gone);
+                    changed = true;
+                }
             }
 
-            RebuildBundles(parsed);
-            _latestRaw = parsed;
-            _lastFileWriteUtc = fileWriteUtc;
-            _snapshotUpdatedUtc = DateTimeOffset.TryParse(parsed.UpdatedAtUtc, out var ts)
-                ? ts
-                : new DateTimeOffset(fileWriteUtc, TimeSpan.Zero);
-            if (!string.IsNullOrWhiteSpace(parsed.Server))
+            if (changed || _bundles.Count == 0)
             {
-                _brokerServer = parsed.Server;
+                RebuildBundles();
             }
+
             _lastError = null;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _lastError = ex.Message;
-            _logger.LogWarning(ex, "Failed to reload real MT5 snapshot from {Path}", path);
+            _logger.LogWarning(ex, "Failed to reload MT5 exporter files from {Dir}", dir);
         }
         finally
         {
@@ -426,76 +493,119 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
         }
     }
 
-    private void RebuildBundles(RealMt5SnapshotFile snapshot)
+    private static async Task<ExporterAccountFile?> ReadAccountFileAsync(string path, CancellationToken ct)
     {
-        var nowUtc = DateTimeOffset.TryParse(snapshot.UpdatedAtUtc, out var ts) ? ts : DateTimeOffset.UtcNow;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var sr = new StreamReader(fs, Encoding.UTF8);
+                var raw = await sr.ReadToEndAsync(ct);
+                return string.IsNullOrWhiteSpace(raw) ? null : JsonSerializer.Deserialize<ExporterAccountFile>(raw, JsonOpts);
+            }
+            catch (IOException) when (attempt < 2)
+            {
+                await Task.Delay(40, ct);
+            }
+            catch (JsonException) when (attempt < 2)
+            {
+                await Task.Delay(40, ct);   // most likely read while the exporter was rewriting it
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    private static MqDealDto ToDeal(ExporterDeal d, ulong login, int offset)
+    {
+        var side = string.IsNullOrWhiteSpace(d.Side) ? "OTHER" : d.Side.Trim().ToUpperInvariant();
+        return new MqDealDto(
+            Ticket: d.Ticket,
+            OrderTicket: d.Order,
+            PositionId: d.PositionId,
+            Login: login,
+            MagicNumber: d.Magic,
+            Symbol: d.Symbol ?? string.Empty,
+            Side: side,
+            EntryType: string.IsNullOrWhiteSpace(d.Entry) ? "IN" : d.Entry.Trim().ToUpperInvariant(),
+            Lots: d.Lots,
+            Price: d.Price,
+            StopLoss: d.Sl,
+            TakeProfit: d.Tp,
+            Profit: d.Profit,
+            Commission: d.Commission,
+            Swap: d.Swap,
+            Fee: d.Fee,
+            NetProfit: Math.Round(d.Profit + d.Commission + d.Swap + d.Fee, 2),
+            TimeUnix: d.Time > 0 ? d.Time - offset : d.Time,
+            Reason: d.Reason ?? "BROKER",
+            Comment: d.Comment ?? string.Empty);
+    }
+
+    private void RebuildBundles()
+    {
         var groupByMagic = _options.RealMt5.GroupByMagic;
         var next = new Dictionary<string, CachedBundle>(StringComparer.OrdinalIgnoreCase);
-        var offset = _options.RealMt5.ServerUtcOffsetSeconds ?? snapshot.ServerUtcOffsetSec ?? _broker.ServerUtcOffsetSeconds ?? 0;
-        long ToUtc(long brokerUnix) => brokerUnix > 0 ? brokerUnix - offset : brokerUnix;
 
-        foreach (var acc in snapshot.Accounts ?? [])
+        List<(AccountState State, ExporterAccountFile File, List<MqDealDto> Deals, bool Complete)> accounts;
+        lock (_accounts)
         {
-            var deals = (acc.Deals ?? [])
-                .Select(d => new MqDealDto(
-                    Ticket: d.Ticket,
-                    OrderTicket: d.OrderTicket,
-                    PositionId: d.PositionId,
-                    Login: d.Login > 0 ? d.Login : acc.Login,
-                    MagicNumber: d.MagicNumber,
-                    Symbol: d.Symbol ?? string.Empty,
-                    Side: d.Side ?? "OTHER",
-                    EntryType: d.EntryType ?? "IN",
-                    Lots: d.Lots,
-                    Price: d.Price,
-                    StopLoss: d.StopLoss,
-                    TakeProfit: d.TakeProfit,
-                    Profit: d.Profit,
-                    Commission: d.Commission,
-                    Swap: d.Swap,
-                    Fee: d.Fee,
-                    NetProfit: d.NetProfit,
-                    TimeUnix: ToUtc(d.TimeUnix),
-                    Reason: d.Reason ?? "BROKER",
-                    Comment: d.Comment ?? string.Empty))
+            accounts = _accounts.Values
+                .Where(a => a.File is not null)
+                .Select(a => (a, a.File!, a.Deals.Values.ToList(),
+                    a.LastReadOk
+                    && IsFresh(a.UpdatedUtc)
+                    && a.AnchorStable
+                    && (a.File!.Connected ?? true)
+                    && (a.File.PositionsComplete ?? true)
+                    && (a.File.DealsComplete ?? true)))
                 .ToList();
+        }
+
+        foreach (var (state, acc, deals, complete) in accounts)
+        {
+            var login = state.Login;
+            var offset = OffsetFor(acc);
+            var fresh = IsFresh(state.UpdatedUtc);
+            var nowUtc = state.UpdatedUtc > DateTimeOffset.MinValue ? state.UpdatedUtc : DateTimeOffset.UtcNow;
 
             var positions = (acc.Positions ?? [])
                 .Select(p => new OpenPositionDto(
                     PositionId: p.PositionId,
-                    Login: p.Login > 0 ? p.Login : acc.Login,
-                    MagicNumber: p.MagicNumber,
+                    Login: login,
+                    MagicNumber: p.Magic,
                     Symbol: p.Symbol ?? string.Empty,
-                    Side: p.Side ?? "LONG",
+                    Side: string.IsNullOrWhiteSpace(p.Side) ? "LONG" : p.Side.Trim().ToUpperInvariant(),
                     Lots: p.Lots,
                     PriceOpen: p.PriceOpen,
                     PriceCurrent: p.PriceCurrent,
                     StopLoss: p.StopLoss,
                     TakeProfit: p.TakeProfit,
-                    FloatingProfit: p.FloatingProfit,
+                    FloatingProfit: p.Profit,
                     Swap: p.Swap,
-                    OpenTimeUnix: ToUtc(p.OpenTimeUnix),
+                    OpenTimeUnix: p.OpenTime > 0 ? p.OpenTime - offset : p.OpenTime,
                     Comment: p.Comment ?? string.Empty))
                 .ToList();
 
-            var realizedFromTrades = deals
-                .Where(d => d.Side is "BUY" or "SELL")
-                .Sum(d => d.NetProfit);
-            var fallbackInitial = acc.Connected ? TradeReconstructor.FallbackCapital(acc.Balance, realizedFromTrades) : 1.0;
-            var (initialCapital, laterFlows) = TradeReconstructor.ExtractCapital(deals, fallbackInitial);
+            var realizedFromTrades = deals.Where(d => d.Side is "BUY" or "SELL").Sum(d => d.NetProfit);
+            var (initialCapital, laterFlows) = TradeReconstructor.ExtractCapital(
+                deals, TradeReconstructor.FallbackCapital(acc.Balance, realizedFromTrades));
 
             var magics = groupByMagic
                 ? deals.Where(d => d.Side is "BUY" or "SELL").Select(d => d.MagicNumber)
                     .Concat(positions.Select(p => p.MagicNumber))
                     .Distinct()
-                    .DefaultIfEmpty(0UL)
+                    .DefaultIfEmpty(acc.Magic)
                     .ToList()
                 : new List<ulong> { 0UL };
 
             var singleStrategyOnAccount = magics.Count == 1;
-            var accountBaseName = string.IsNullOrWhiteSpace(acc.Name)
-                ? (string.IsNullOrWhiteSpace(acc.AccountHolder) ? $"MT5 {acc.Login}" : acc.AccountHolder)
-                : acc.Name;
+            var accountBaseName = FirstNonEmpty(acc.StrategyName, acc.AccountName) ?? $"MT5 {login}";
 
             foreach (var magic in magics)
             {
@@ -509,46 +619,57 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
                 var stratPos = wholeAccount
                     ? positions
                     : positions.Where(p => p.MagicNumber == magic).ToList();
-                _options.Mt5Manager.StrategyLabels.TryGetValue(magic.ToString(), out var label);
+                _options.Mt5Manager.StrategyLabels.TryGetValue(magic.ToString(CultureInfo.InvariantCulture), out var labelByMagic);
+                _options.Mt5Manager.StrategyLabels.TryGetValue(login.ToString(CultureInfo.InvariantCulture), out var labelByLogin);
+                var label = labelByMagic ?? labelByLogin;
                 var strategyCapital = wholeAccount
                     ? initialCapital
-                    : label?.AllocatedCapital is > 0
-                        ? label.AllocatedCapital.Value
+                    : labelByMagic?.AllocatedCapital is > 0
+                        ? labelByMagic.AllocatedCapital.Value
                         : Math.Max(initialCapital + laterFlows.Sum(f => f.Amount), 1.0) / magics.Count;
 
                 var roundTrips = TradeReconstructor.BuildRoundTrips(stratDeals, strategyCapital);
-                var strategyId = magic > 0 ? $"mt5-{acc.Login}-{magic}" : $"mt5-{acc.Login}";
-                var displayName = singleStrategyOnAccount
-                    ? accountBaseName
-                    : $"{accountBaseName} [Magic {magic}]";
+                var strategyId = magic > 0 ? $"mt5-{login}-{magic}" : $"mt5-{login}";
+                var displayName = !string.IsNullOrWhiteSpace(label?.Name)
+                    ? label.Name
+                    : singleStrategyOnAccount ? accountBaseName : $"{accountBaseName} [Magic {magic}]";
 
                 var primarySymbol = stratPos.FirstOrDefault()?.Symbol
                     ?? roundTrips.GroupBy(t => t.Symbol).OrderByDescending(g => g.Count()).FirstOrDefault()?.Key
-                    ?? (!string.IsNullOrWhiteSpace(acc.PrimarySymbol) ? acc.PrimarySymbol : "XAUUSD");
+                    ?? FirstNonEmpty(acc.PrimarySymbol, label?.PrimarySymbol)
+                    ?? "XAUUSD";
 
-                double? authBal = acc.Connected && singleStrategyOnAccount ? acc.Balance : null;
-                double? authEq = acc.Connected && singleStrategyOnAccount ? acc.Equity : null;
+                double? authBal = singleStrategyOnAccount ? acc.Balance : null;
+                double? authEq = singleStrategyOnAccount ? acc.Equity : null;
+                var dayStartEq = _drawdowns.GetDayStartEquity(strategyId, nowUtc);
 
                 var analysis = QuantMetricsEngine.AnalyzeStrategy(
                     strategyId: strategyId,
                     name: displayName,
-                    accountLogin: acc.Login,
-                    accountGroup: string.IsNullOrWhiteSpace(acc.Group) ? @"GR\Test\STP_TEST" : acc.Group,
+                    accountLogin: login,
+                    // The exporter does not write the account group; unknown stays unknown (never a guessed test group).
+                    accountGroup: string.Empty,
                     magicNumber: magic,
                     primarySymbol: primarySymbol,
-                    timeframe: string.IsNullOrWhiteSpace(acc.Timeframe) ? "M30" : acc.Timeframe,
-                    tag: string.IsNullOrWhiteSpace(acc.Tag) ? "GR-Test-STP" : acc.Tag,
-                    status: acc.Connected ? "ONLINE" : "OFFLINE",
+                    timeframe: FirstNonEmpty(label?.Timeframe, acc.Timeframe) ?? "M30",
+                    tag: FirstNonEmpty(label?.Tag, acc.StrategyTag) ?? string.Empty,
+                    status: fresh ? "ONLINE" : "OFFLINE",
                     initialCapital: strategyCapital,
                     roundTrips: roundTrips,
                     openPositions: stratPos,
                     nowUtc: nowUtc,
                     authoritativeBalance: authBal,
                     authoritativeEquity: authEq,
-                    capitalFlows: wholeAccount ? laterFlows : null);
+                    capitalFlows: wholeAccount ? laterFlows : null,
+                    dayStartEquity: dayStartEq,
+                    accountTradeMode: string.IsNullOrWhiteSpace(acc.TradeMode) ? "UNKNOWN" : acc.TradeMode,
+                    accountCurrency: acc.Currency ?? string.Empty,
+                    positionsComplete: complete,
+                    snapshotSequence: nowUtc.ToUnixTimeSeconds(),
+                    snapshotComplete: complete);
 
                 next[strategyId] = new CachedBundle(
-                    Summary: _drawdowns.Apply(analysis.Summary),
+                    Summary: _drawdowns.Apply(analysis.Summary, DrawdownWatermarks.BasisOf(strategyCapital, stratDeals)),
                     Analysis: analysis,
                     Deals: stratDeals,
                     RoundTrips: roundTrips,
@@ -559,58 +680,31 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
         _bundles = next;
     }
 
-    private IReadOnlyList<OhlcBarDto> ResolveRealBars(string symbol, string normTf)
+    /// <summary>The exporter writes M15 bars of each terminal's chart symbol (barsM15, broker server time).</summary>
+    private IReadOnlyList<OhlcBarDto> ResolveRealBars(string symbol)
     {
-        var raw = _latestRaw;
-        if (raw is null) return Array.Empty<OhlcBarDto>();
-
-        var preferredMaps = normTf switch
+        List<(ExporterAccountFile File, int Offset)> files;
+        lock (_accounts)
         {
-            "M1" or "M5" => new[] { raw.BarsM5BySymbol, raw.BarsM15BySymbol, raw.BarsH1BySymbol },
-            "H1" or "H4" or "D1" => new[] { raw.BarsH1BySymbol, raw.BarsM15BySymbol, raw.BarsM5BySymbol },
-            _ => new[] { raw.BarsM15BySymbol, raw.BarsM5BySymbol, raw.BarsH1BySymbol }
-        };
+            files = _accounts.Values.Where(a => a.File is not null).Select(a => (a.File!, OffsetFor(a.File!))).ToList();
+        }
 
-        foreach (var map in preferredMaps)
+        foreach (var exact in new[] { true, false })
         {
-            if (map is null || map.Count == 0) continue;
-
-            if (TryFindBarsInMap(map, symbol, out var list) && list.Count > 0)
+            foreach (var (file, offset) in files)
             {
-                var offset = ServerUtcOffsetSeconds ?? 0;   // B5: bar times are broker server time
-                return list.Select(b => new OhlcBarDto(b.Time - offset, b.Open, b.High, b.Low, b.Close, b.Volume)).ToList();
+                var sym = file.PrimarySymbol ?? string.Empty;
+                var match = exact ? string.Equals(sym, symbol, StringComparison.OrdinalIgnoreCase) : SymbolsMatch(sym, symbol);
+                if (!match || file.BarsM15 is not { Count: > 0 } bars) continue;
+                return bars.Select(b => new OhlcBarDto(b.T - offset, b.O, b.H, b.L, b.C, b.V)).ToList();
             }
         }
 
         return Array.Empty<OhlcBarDto>();
     }
 
-    private static bool TryFindBarsInMap(
-        Dictionary<string, List<RawOhlcBar>> map,
-        string symbol,
-        out List<RawOhlcBar> bars)
-    {
-        foreach (var (key, value) in map)
-        {
-            if (string.Equals(key, symbol, StringComparison.OrdinalIgnoreCase))
-            {
-                bars = value;
-                return true;
-            }
-        }
-
-        foreach (var (key, value) in map)
-        {
-            if (SymbolsMatch(key, symbol))
-            {
-                bars = value;
-                return true;
-            }
-        }
-
-        bars = [];
-        return false;
-    }
+    private static string? FirstNonEmpty(params string?[] values) =>
+        values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
 
     private static bool SymbolsMatch(string a, string b)
     {
@@ -629,72 +723,58 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
         return (dot > 0 ? s[..dot] : s).Trim();
     }
 
-    // ================= JSON SCHEMA MODELS =================
-    private sealed class RealMt5SnapshotFile
-    {
-        public string? UpdatedAtUtc { get; set; }
-        public string? Server { get; set; }
-        public int? ServerUtcOffsetSec { get; set; }
-        public List<RealMt5AccountPayload>? Accounts { get; set; }
-        public Dictionary<string, List<RawOhlcBar>>? BarsM5BySymbol { get; set; }
-        public Dictionary<string, List<RawOhlcBar>>? BarsM15BySymbol { get; set; }
-        public Dictionary<string, List<RawOhlcBar>>? BarsH1BySymbol { get; set; }
-    }
+    // ================= Exporter file contract (TradingX_RealMt5Bridge.mqh) =================
 
-    private sealed class RealMt5AccountPayload
+    internal sealed class ExporterAccountFile
     {
+        public JsonElement UpdatedUtc { get; set; }
         public ulong Login { get; set; }
-        public string? Name { get; set; }
-        public string? AccountHolder { get; set; }
+        public string? AccountName { get; set; }
+        public string? Company { get; set; }
         public string? Server { get; set; }
-        public string? Group { get; set; }
         public string? Currency { get; set; }
         public string? TradeMode { get; set; }
         public int Leverage { get; set; }
+        public string? StrategyName { get; set; }
+        public string? StrategyTag { get; set; }
         public string? Timeframe { get; set; }
-        public string? Tag { get; set; }
+        public ulong Magic { get; set; }
         public string? PrimarySymbol { get; set; }
-        public bool Connected { get; set; }
         public double Balance { get; set; }
         public double Equity { get; set; }
         public double FloatingPnl { get; set; }
         public double Margin { get; set; }
         public double MarginFree { get; set; }
         public double MarginLevel { get; set; }
-        public string? Error { get; set; }
-        public List<RawDeal>? Deals { get; set; }
-        public List<RawPosition>? Positions { get; set; }
+
+        // Optional, not written by the current exporter: honoured when a newer exporter adds them.
+        public int? ServerGmtOffsetSec { get; set; }
+        public int? ServerUtcOffsetSec { get; set; }
+        public bool? Connected { get; set; }
+        public bool? PositionsComplete { get; set; }
+        public bool? DealsComplete { get; set; }
+
+        public List<ExporterPosition>? Positions { get; set; }
+        public List<ExporterDeal>? Deals { get; set; }
+        public List<ExporterBar>? BarsM15 { get; set; }
+
+        public int? ServerOffsetSeconds => ServerGmtOffsetSec ?? ServerUtcOffsetSec;
+
+        /// <summary>updatedUtc as unix seconds (current exporter) or an ISO-8601 string.</summary>
+        public DateTimeOffset? UpdatedAt() =>
+            UpdatedUtc.ValueKind switch
+            {
+                JsonValueKind.Number when UpdatedUtc.TryGetInt64(out var unix) && unix > 0 => DateTimeOffset.FromUnixTimeSeconds(unix),
+                JsonValueKind.String when DateTimeOffset.TryParse(UpdatedUtc.GetString(), CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal, out var ts) => ts,
+                _ => null
+            };
     }
 
-    private sealed class RawDeal
-    {
-        public ulong Ticket { get; set; }
-        public ulong OrderTicket { get; set; }
-        public ulong PositionId { get; set; }
-        public ulong Login { get; set; }
-        public ulong MagicNumber { get; set; }
-        public string? Symbol { get; set; }
-        public string? Side { get; set; }
-        public string? EntryType { get; set; }
-        public double Lots { get; set; }
-        public double Price { get; set; }
-        public double StopLoss { get; set; }
-        public double TakeProfit { get; set; }
-        public double Profit { get; set; }
-        public double Commission { get; set; }
-        public double Swap { get; set; }
-        public double Fee { get; set; }
-        public double NetProfit { get; set; }
-        public long TimeUnix { get; set; }
-        public string? Reason { get; set; }
-        public string? Comment { get; set; }
-    }
-
-    private sealed class RawPosition
+    internal sealed class ExporterPosition
     {
         public ulong PositionId { get; set; }
-        public ulong Login { get; set; }
-        public ulong MagicNumber { get; set; }
+        public ulong Magic { get; set; }
         public string? Symbol { get; set; }
         public string? Side { get; set; }
         public double Lots { get; set; }
@@ -702,19 +782,41 @@ public sealed class RealMt5BridgeDataSource : IMt5MonitorDataSource, IBrokerCloc
         public double PriceCurrent { get; set; }
         public double StopLoss { get; set; }
         public double TakeProfit { get; set; }
-        public double FloatingProfit { get; set; }
+        public double Profit { get; set; }
         public double Swap { get; set; }
-        public long OpenTimeUnix { get; set; }
+        public long OpenTime { get; set; }
         public string? Comment { get; set; }
     }
 
-    private sealed class RawOhlcBar
+    internal sealed class ExporterDeal
     {
+        public ulong Ticket { get; set; }
+        public ulong Order { get; set; }
+        public ulong PositionId { get; set; }
+        public ulong Magic { get; set; }
+        public string? Symbol { get; set; }
+        public string? Side { get; set; }
+        public string? Entry { get; set; }
+        public double Lots { get; set; }
+        public double Price { get; set; }
+        public double Sl { get; set; }
+        public double Tp { get; set; }
+        public double Profit { get; set; }
+        public double Commission { get; set; }
+        public double Swap { get; set; }
+        public double Fee { get; set; }
         public long Time { get; set; }
-        public double Open { get; set; }
-        public double High { get; set; }
-        public double Low { get; set; }
-        public double Close { get; set; }
-        public double Volume { get; set; }
+        public string? Reason { get; set; }
+        public string? Comment { get; set; }
+    }
+
+    internal sealed class ExporterBar
+    {
+        public long T { get; set; }
+        public double O { get; set; }
+        public double H { get; set; }
+        public double L { get; set; }
+        public double C { get; set; }
+        public double V { get; set; }
     }
 }

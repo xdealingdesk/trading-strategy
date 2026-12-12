@@ -60,6 +60,43 @@ export function fillMarker({ fill, barTime, group }: PlacedFill): SeriesMarker<T
   return { id: fill.markerId, time, position: 'aboveBar', shape: 'circle', color, text };
 }
 
+/**
+ * Aggregates multiple fills snapped to the same bar and visual slot (belowBar / aboveBar) into a single
+ * non-overlapping marker (e.g. "2× 多" / "3 笔") so labels never collide on busy candles.
+ * Clicking the bar still lists every individual fill in the detail tray.
+ */
+export function groupFillMarkers(placed: readonly PlacedFill[]): SeriesMarker<Time>[] {
+  const buckets = new Map<string, PlacedFill[]>();
+  for (const item of placed) {
+    const side = (item.fill.side ?? '').toUpperCase();
+    const slot = side === 'BUY' ? 'below' : 'above';
+    const key = `${item.barTime}|${slot}`;
+    const list = buckets.get(key);
+    if (list) list.push(item);
+    else buckets.set(key, [item]);
+  }
+
+  const markers: SeriesMarker<Time>[] = [];
+  for (const group of buckets.values()) {
+    if (group.length === 1) {
+      markers.push(fillMarker(group[0]));
+      continue;
+    }
+    const base = fillMarker(group[0]);
+    const hasSelf = group.some((p) => p.group === 'self');
+    const allBuy = group.every((p) => (p.fill.side ?? '').toUpperCase() === 'BUY');
+    const allSell = group.every((p) => (p.fill.side ?? '').toUpperCase() === 'SELL');
+    const label = allBuy ? `${group.length}×多` : allSell ? `${group.length}×空` : `${group.length}笔`;
+    markers.push({
+      ...base,
+      id: `${group[0].barTime}-${base.position}-x${group.length}`,
+      color: hasSelf ? SELF_COLOR : base.color,
+      text: label,
+    });
+  }
+  return markers.sort((a, b) => Number(a.time) - Number(b.time));
+}
+
 export interface PriceLineSpec {
   price: number;
   color: string;

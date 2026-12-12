@@ -178,6 +178,16 @@ export function usePaperAccount() {
   });
 }
 
+export function useArenaProfile() {
+  const { userId, isAuthenticated } = useAuth();
+  return useQuery({
+    queryKey: qk.profile(userId),
+    queryFn: ({ signal }) => arenaApi.getProfile(signal),
+    enabled: isAuthenticated,
+    staleTime: 30_000,
+  });
+}
+
 export function useOpenPositions() {
   const { userId, isAuthenticated } = useAuth();
   return useQuery({

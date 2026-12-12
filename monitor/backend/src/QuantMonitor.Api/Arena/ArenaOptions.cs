@@ -21,9 +21,8 @@ public sealed class ArenaOptions
     public bool? AllowProxyQuotes { get; set; }
 
     /// <summary>
-    /// Broker quote files (tradingx_live_quotes.json of the MT5 terminal / of the bridge poller), first fresh file wins.
-    /// Empty = StrategyLibrary:TelemetryDir, the legacy terminal folder of the Administrator account and the folder of
-    /// Monitor:RealMt5:SnapshotPath.
+    /// Broker quote files (tradingx_live_quotes.json of the MarketFeed EA), first fresh file wins. Empty =
+    /// StrategyLibrary:TelemetryDir and the terminal folder of the Administrator account.
     /// </summary>
     public List<string> QuoteFiles { get; set; } = [];
 
@@ -64,7 +63,10 @@ public sealed class ArenaOptions
     /// <summary>Days of self-aggregated M1 bars kept in SQLite.</summary>
     public int BarRetentionDays { get; set; } = 30;
 
-    /// <summary>Account-group keywords that mark a strategy account as SHADOW (empty = test, demo, contest).</summary>
+    /// <summary>
+    /// Legacy: account-group keywords that mark a strategy account as a test account. Merged into
+    /// Monitor:AccountClassification:TestGroupKeywords (see <see cref="Configuration.AccountClassifier"/>).
+    /// </summary>
     public List<string> ShadowGroupKeywords { get; set; } = [];
 
     /// <summary>Per-symbol overrides, e.g. Arena:Symbols:XAUUSD:SwapLongUsdPerLot.</summary>
@@ -102,9 +104,6 @@ public sealed class ArenaOptions
         var modes = ResolveAccountModes();
         return FindAccountMode(DefaultAccountMode) ?? modes.FirstOrDefault(m => m.Ranked) ?? modes[0];
     }
-
-    public IReadOnlyList<string> ResolveShadowGroupKeywords() =>
-        ShadowGroupKeywords.Count > 0 ? ShadowGroupKeywords : ["test", "demo", "contest"];
 }
 
 public sealed record AccountModeOptions

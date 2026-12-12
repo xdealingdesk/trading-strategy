@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Eye, Heart, Megaphone } from 'lucide-react';
 import { useCallouts } from '../../hooks/useArenaData';
+import { useTradeActions } from '../../hooks/useTradeActions';
 import { fmtAgo, fmtNum, fmtUsd, pnlClass } from '../../lib/format';
 import { sideLabel } from '../../lib/orderRules';
 import { useWorkspace } from '../../workspace/WorkspaceContext';
@@ -15,6 +16,7 @@ const MAX_ITEMS = 6;
 /** Latest callouts in the left dock. Only mounted when features.callouts is on. */
 export const DockCallouts: React.FC = () => {
   const { navigate, openSymbol } = useWorkspace();
+  const { toggleCalloutLike } = useTradeActions();
   const query = useCallouts('ALL');
   const [tab, setTab] = useState<CalloutTab>('latest');
 
@@ -72,9 +74,20 @@ export const DockCallouts: React.FC = () => {
 
           <div className="font-mono-num mt-1 flex items-center justify-between text-[10px] text-[#757E80]">
             <span className="flex items-center gap-2">
-              <span className="inline-flex items-center gap-0.5" title="点赞数">
-                <Heart className="h-3 w-3" aria-hidden="true" /> {fmtNum(c.likes)}
-              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void toggleCalloutLike(c.calloutId);
+                }}
+                aria-pressed={Boolean(c.likedByMe)}
+                title={c.likedByMe ? '取消点赞' : '点赞'}
+                className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 transition ${
+                  c.likedByMe ? 'text-[#F26682]' : 'hover:text-[#F0F5F5]'
+                }`}
+              >
+                <Heart className={`h-3 w-3 ${c.likedByMe ? 'fill-current' : ''}`} aria-hidden="true" /> {fmtNum(c.likes)}
+              </button>
               <span className="inline-flex items-center gap-0.5" title="浏览数">
                 <Eye className="h-3 w-3" aria-hidden="true" /> {fmtNum(c.views)}
               </span>

@@ -18,6 +18,8 @@ public static class LibraryServiceCollectionExtensions
 
         services.AddSingleton<LibraryTraderSource>();
         services.AddSingleton<IStrategyTraderSource>(sp => sp.GetRequiredService<LibraryTraderSource>());
+        // Lets the monitor feed leave a strategy to its library trader (one arena trader per strategy).
+        services.AddSingleton<ILibraryInstanceDirectory>(sp => sp.GetRequiredService<StrategyLibraryReader>());
 
         services.AddSingleton<ITrenchSignalSource>(sp =>
             sp.GetRequiredService<IOptions<StrategyLibraryOptions>>().Value.IsEnabled()

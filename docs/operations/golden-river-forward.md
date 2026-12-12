@@ -1,0 +1,119 @@
+# Golden River 独立 EA 测试账号
+
+London 实例 `i-0ff33f8f70e98c4d0`，区域 `eu-west-2`。MT5 server 为 `GoldenRiverHolding-Trade`，组为 `GR\Test\STP_TEST`。MT5 上报账户类型为 REAL。运营方确认该组使用虚拟测试金、无真实 LP 敞口，并授权测试成交。三户均使用 USD、hedging 和 1:500 杠杆。Manager API 在启动终端前逐户核对了账户名称、组、余额、credit 和入金 deal。
+
+| Login | EA | Magic | 图表 | 测试金 / 入金 deal |
+| --- | --- | --- | --- | --- |
+| 988812497 | TX_TrendPullback_EA | 20263230 | XAUUSD. H1 | USD 10,000 / 6416746 |
+| 988812498 | TX_AsiaRangeFade_EA | 20263240 | EURUSD. M15 | USD 10,000 / 6416750 |
+| 988812499 | TX_NyOrbRetest_EA | 20263250 | NAS100. M15 | USD 10,000 / 6416751 |
+
+本次发布的 TxCore 为 1.4.1。EX5 经核准的 SHA-256 如下。
+
+| EA | EX5 SHA-256 |
+| --- | --- |
+| TX_TrendPullback_EA | `6D8A7C381F0BC465B3168AFD6D032EBC8AC22591D55F2409EEB2719DD04BF30A` |
+| TX_AsiaRangeFade_EA | `3975B6E167AFCE8CEA42F3D1DC8C1EE3FE2560993BC0808ACE546F5EE88F986A` |
+| TX_NyOrbRetest_EA | `78732A5D8CD9149407DFF0CBBB07010E37AE632CF41648ED71AA0704A3A408B5` |
+
+悉尼时间 2026-12-12 04:04 左右完成两次心跳采样。三户的时间戳均推进，每户各有一个进程、一张图表，实际 EX5 与表中哈希相符，运行状态为 LIVE、两级 Algo 均开启。三份独立任务均为 Ready，已核对启动与五分钟触发器。该时间点三户均为空仓、零平仓、已实现盈亏为零。主机可用物理内存为 876 MiB，总量 3,920 MiB。
+
+04:08 再次读取 Windows Task Scheduler，三份 watchdog 首次周期执行的 `LastTaskResult` 均为 0，状态均恢复 Ready。三户启动临时文件已清理，启动凭据与终端 config 目录仅 SYSTEM/Administrators 有 Allow 权限。
+
+## 2026-12-12 起的安全规则
+
+把新版 `mql5\tools`（含新增的 `TxSafety.ps1`）和 `mql5\deploy`（含新增的 `accounts.json`）整体复制到服务器 `$root\mql5\` 后生效。三户终端照常运行，不需要重装。
+
+- 账户绑定以 `mql5\deploy\accounts.json` 为准：login、server、组、终端目录、启动配置、profile、计划任务。EA 的品种、周期、Magic 和参数来自 `forward-candidates.json`。
+- 安装默认 SHADOW：`InpRunMode=1`、`InpAllowLiveTrading=false`、`InpAllowedAccount=<login>`，EA 和终端两级 Algo 都关闭，不会发单。
+- 只有人工同时给出 `-Live -AllowLiveTrading -ConfirmTestGroup <组> -ApprovedBy <审批人>` 才装成 LIVE。`-ConfirmTestGroup` 必须等于绑定里的组，且该组列在 `accounts.json` 的 `test_groups` 中。组名由操作人在 Manager 中核对后手工输入，脚本不查询 Manager。
+- 先 SHADOW 后 LIVE：同一账户、同一 EX5 哈希必须先有一次验证通过的安装记录（`terminals\<login>\tx_binding.json`），否则拒绝 LIVE。
+- 从 LIVE 改回 SHADOW 时，若心跳显示 EA 仍有持仓，安装脚本拒绝执行。先平仓，或用 `Stop-TxHost.ps1 -Hold` 停机。
+- 安装、watchdog、启动和部署工具只在 SYSTEM（计划任务或 SSM）下运行，其他账户直接报错退出。`Install-TxHostTask.ps1` 也接受已提权的管理员。
+- 账户锁同时比对 login 和 server：启动配置、心跳都必须与绑定一致。启动配置必须只有 SYSTEM 和 Administrators 能读，否则安装中止。脚本从不输出密码；`Start-TxHost.ps1` 生成的临时启动文件同样限制权限，终端起来后即删除。
+- 每次安装（请求、通过、失败）追加一行到 `%ProgramData%\TradingX\tx_account_audit.jsonl`，含执行账户、时间、审批人和原因。通过或失败另写 Windows 应用程序日志，来源 `TradingX`：4110 LIVE 通过，4111 SHADOW 通过，4112 失败。
+
+## 运行目录和绑定
+
+服务器根目录为 `C:\MT5-Quant\TradingX-Research-20261212`。每户有独立的 `terminals\<login>`、启动配置 `broker-secrets\startup_<login>.ini`、图表 profile `Forward-<login>` 和 SYSTEM 计划任务 `TradingX-Forward-<login>`。服务器凭据目录仅 SYSTEM 和 Administrators 能读。机构操作端将凭据保存在当前 Windows 用户 DPAPI 加密的 `%LOCALAPPDATA%\TradingX\GoldenRiver-Research-20261212` 下。
+
+在服务器 SYSTEM 上执行下列 PowerShell 命令。此示例选取黄金账号。切换账号时，须同时使用表中对应的 EA、Magic 和策略 id（`tx-trend-pullback`、`tx-asia-range-fade`、`tx-ny-orb-retest`）。
+
+```powershell
+$root = 'C:\MT5-Quant\TradingX-Research-20261212'
+$tools = Join-Path $root 'mql5\tools'
+$login = 988812497
+$magic = 20263230
+$ea = 'TX_TrendPullback_EA'
+$id = 'tx-trend-pullback'
+$term = Join-Path $root "terminals\$login"
+$ini = Join-Path $root "broker-secrets\startup_$login.ini"
+$task = "TradingX-Forward-$login"
+```
+
+### 只读巡检
+
+```powershell
+Get-ScheduledTask -TaskName $task | Select-Object TaskName,State
+Get-ScheduledTaskInfo -TaskName $task | Select-Object LastRunTime,LastTaskResult,NextRunTime
+Get-CimInstance Win32_Process -Filter "Name='terminal64.exe'" |
+    Where-Object ExecutablePath -eq "$term\terminal64.exe" | Select-Object ProcessId,ExecutablePath
+$file = Join-Path $env:APPDATA "MetaQuotes\Terminal\Common\Files\tx_strategy_$magic.json"
+Get-Item -LiteralPath $file | Select-Object Name,LastWriteTimeUtc
+Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json |
+    Select-Object strategy_id,magic,login,server,symbol,timeframe,run_mode,ea_algo_allowed,terminal_algo_allowed,updated_utc,quotes_fresh,halted,halt_reason,total_trades,realized_pnl
+```
+
+心跳由 EA 的 timer 产生。检查 `LastWriteTimeUtc` 是否持续推进，再检查 `quotes_fresh`、服务器时间、成交记录及券商对账。休市时心跳可以推进，报价可以停留在上个交易时段。单户日志、重启冷却、状态和告警文件都在 `terminals\<login>\Logs-Watchdog`：
+
+```powershell
+Get-Content -LiteralPath "$term\Logs-Watchdog\tx_watchdog_status.json" -Raw
+Test-Path -LiteralPath "$term\Logs-Watchdog\tx_watchdog.alert.json"
+Get-EventLog -LogName Application -Source TradingX -Newest 20 -ErrorAction SilentlyContinue |
+    Select-Object TimeGenerated,EntryType,EventID,Message
+```
+
+### 停止、恢复与重放
+
+```powershell
+& "$tools\Stop-TxHost.ps1" -TerminalDir $term -Hold
+& "$tools\Start-TxHost.ps1" -TerminalDir $term -BaseConfig $ini -ProfileName "Forward-$login" -AllowAlgoTrading
+```
+
+停止命令关闭单户终端并阻止 watchdog 拉起。已在券商侧的持仓、挂单和已提交 SL/TP 继续存在。维护前核对持仓和挂单，并明确停机期间由谁管理敞口。恢复命令解除 hold（包括 watchdog 暂停留下的 hold）。上面是 LIVE 账户的恢复命令；SHADOW 账户去掉 `-AllowAlgoTrading`。恢复后按上节核对新心跳。
+
+需要重装同一版本或换成经批准的版本时，用发布记录中的 SHA-256 替换 `$approvedHash`。重放不创建账户或入金。先加 `-WhatIf` 看计划：它只做检查并列出步骤，不动终端、文件和任务。
+
+```powershell
+& "$tools\Install-TxForwardAccount.ps1" -Login $login -ExpertName $ea -ExpectedHash $approvedHash -WhatIf
+& "$tools\Install-TxForwardAccount.ps1" -Login $login -ExpertName $ea -ExpectedHash $approvedHash
+```
+
+不带开关装成 SHADOW。脚本核对 manifest、EX5 哈希、启动配置的权限和 login/server、Magic 是否被别的终端占用；然后停机（带 hold），把 EX5 复制到终端的 `MQL5\Experts\TradingX-Approved`，生成单 EA profile，启动后核对心跳里的账号、server、Magic、策略 id、品种、周期、运行模式和两级 Algo 权限；最后注册任务并写 `tx_binding.json`。任何一步失败，终端保持停机并带 hold。
+
+SHADOW 验证通过、复核影子记录后，由人工切 LIVE：
+
+```powershell
+& "$tools\Install-TxForwardAccount.ps1" -Login $login -ExpertName $ea -ExpectedHash $approvedHash `
+    -Live -AllowLiveTrading -ConfirmTestGroup 'GR\Test\STP_TEST' -ApprovedBy '<审批人>' -Reason '<工单或说明>'
+```
+
+三户目前是 LIVE，但还没有 `tx_binding.json`，所以用新工具的第一次重装必须是 SHADOW（在空仓时进行），之后才能切回 LIVE。复核报告（`docs/review/2026-12-12-fix-verification.md`）指出 LIVE→SHADOW→LIVE 会清掉 TxCore 的熔断状态，切换前先确认风控状态。
+
+## Watchdog
+
+每户任务每五分钟检查本户的 `tx_strategy_<magic>.json`。login、server、magic 一致才算存活；任务带 `-StrategyId` 时还核对策略 id。SHADOW 任务（没有 `-AllowAlgoTrading`）看到心跳报告 LIVE，也算不一致。
+
+- 心跳超过 10 分钟不更新：重启终端，30 分钟内最多一次（与以前相同）。
+- 身份不一致，或启动配置登录的不是绑定账户：不再重启。Watchdog 写 hold 文件暂停本户；绑定为 LIVE 或心跳报告 LIVE 时同时关闭终端。另写 `Logs-Watchdog\tx_watchdog.alert.json` 和事件 4101（错误）。之后任务每次以结果 3 退出，直到有人处理。
+- 每次检查的结论写在 `Logs-Watchdog\tx_watchdog_status.json`（OK、STARTING、STARTED、RESTARTED、STALE_COOLDOWN、HOLD、PAUSED_IDENTITY、ERROR）。重启写事件 4102，脚本出错写 4103。
+- TX-Host 的 watchdog 只看 `library.json` 里的 Magic，并核对 TX-Host 自己的 login，三户的心跳不会再掩盖 TX-Host 卡死。
+
+暂停后：读 alert 文件和心跳里的 login、server、strategy_id，查明原因并修正，再用上文的恢复命令启动，它会解除 hold。
+
+现有三户任务是旧参数注册的（没有 `-Server`、`-StrategyId`）。新版 watchdog 照样能用，server 取自启动配置。要同时核对策略 id，只需重新注册任务，不碰终端。三户目前是 LIVE，所以带 `-AllowAlgoTrading`；SHADOW 账户不带：
+
+```powershell
+& "$tools\Install-TxHostTask.ps1" -TerminalDir $term -BaseConfig $ini -ProfileName "Forward-$login" -TaskName $task `
+    -Magic $magic -Login $login -Server 'GoldenRiverHolding-Trade' -StrategyId $id -AllowAlgoTrading
+```

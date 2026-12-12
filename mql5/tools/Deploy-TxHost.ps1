@@ -16,6 +16,11 @@
   -ResetLedger moves the ledgers, journals and telemetry into an archive folder first, so every
   strategy starts from zero.
 
+  Runs as SYSTEM only (SSM): the host is a session-0 terminal whose telemetry lives in SYSTEM's profile.
+  It leaves <TerminalDir>\tx_binding.json (role host, login, server, mode; no secrets), which makes
+  Start-TxHost.ps1 refuse other accounts for this terminal. Before stopping anything it validates the deploy
+  manifests and refuses -Live when deploy\accounts.json binds the host's login to a dedicated EA terminal.
+
 .EXAMPLE
   .\Deploy-TxHost.ps1 -TerminalDir C:\MT5-Quant\TX-Host -BaseConfig C:\MT5-Quant\S2-XHS\config\startup_500091.ini -SymbolSuffix '.'
 #>
@@ -35,7 +40,22 @@ param(
 $ErrorActionPreference = 'Stop'
 # resolved here: $PSScriptRoot is empty in param() defaults under "powershell.exe -File" (Windows PowerShell 5.1)
 if (-not $Manifest) { $Manifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy\library.json' }
+. (Join-Path $PSScriptRoot 'TxSafety.ps1')
+Assert-TxRunAs -Require System -Tool 'Deploy-TxHost.ps1'
 $ps = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File')
+
+# 0. checks before anything stops: valid manifests (none may unlock live trading), and no LIVE host on an account
+#    that accounts.json gives to a dedicated EA (one account, one trading EA)
+$deployDir = Split-Path -Parent $Manifest
+$check = Test-TxDeployManifests -DeployDir $deployDir
+if ($check.Errors.Count -gt 0) { throw ("Deploy manifests are invalid (run Test-TxDeployManifest.ps1):`n  " + ($check.Errors -join "`n  ")) }
+$hostId = Get-TxBrokerIdentity -ConfigPath $BaseConfig
+$shared = @($check.Bindings | Where-Object { $_.Login -eq $hostId.Login })
+if ($shared.Count -gt 0) {
+    $msg = "login $($hostId.Login) is also bound to $($shared[0].Ea) in $($shared[0].Terminal) (accounts.json)"
+    if ($Live) { throw "Deploy-TxHost -Live refused: $msg. Give the host its own login first." }
+    Write-Warning "$msg; the host stays SHADOW and sends no orders on that account."
+}
 
 # 1. stop, and keep the watchdog away until the new profile is in place
 & powershell.exe @ps (Join-Path $PSScriptRoot 'Stop-TxHost.ps1') -TerminalDir $TerminalDir -Hold | ForEach-Object { Write-Output "stop: $_" }
@@ -58,6 +78,11 @@ $expertMode = $(if ($Live) { 1 } else { 0 })
 & (Join-Path $PSScriptRoot 'New-TxChartProfile.ps1') -TerminalDir $TerminalDir -Manifest $Manifest -ProfileName $ProfileName `
     -SymbolSuffix $SymbolSuffix -ExpertMode $expertMode -ExtraInputs $extra 6>&1 | ForEach-Object { "$_" } | Where-Object { $_ -match "^Profile " } | ForEach-Object { Write-Output $_ }
 Write-Output ("mode: {0}" -f $(if ($Live) { 'LIVE where the EA locks allow it' } else { 'SHADOW (no orders)' }))
+Write-TxJsonFile -Path (Join-Path $TerminalDir 'tx_binding.json') -Object ([ordered]@{
+        schema = 1; role = 'host'; login = $hostId.Login; server = $hostId.Server; manifest = $Manifest
+        mode = $(if ($Live) { 'LIVE_WHERE_UNLOCKED' } else { 'SHADOW' }); deployed_utc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        deployed_by = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    })
 
 # 4. start (lifts the hold) and verify
 $out = & powershell.exe @ps (Join-Path $PSScriptRoot 'Start-TxHost.ps1') -TerminalDir $TerminalDir -BaseConfig $BaseConfig -ProfileName $ProfileName -VerifySeconds $VerifySeconds 2>&1

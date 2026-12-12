@@ -426,7 +426,9 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource, IMarketCan
             initialCapital: state.Seed.InitialCapital,
             roundTrips: roundTrips,
             openPositions: state.OpenPositions,
-            nowUtc: DateTimeOffset.UtcNow);
+            nowUtc: DateTimeOffset.UtcNow,
+            accountTradeMode: "DEMO",
+            accountCurrency: "USD");
 
         state.CachedAnalysis = analysis;
         return analysis;
@@ -438,10 +440,11 @@ public sealed class DemoSimulationDataSource : IMt5MonitorDataSource, IMarketCan
         var nowUnix = now.ToUnixTimeSeconds();
         var endBucket = nowUnix - (nowUnix % 900);
 
-        // Create coherent 42-day M15 OHLCV histories (~4032 bars) for 8 major instruments
+        // Create coherent 42-day M15 OHLCV histories (~4032 bars) for all 9 arena instruments (including GER40)
         CreateMarket("XAUUSD", startPrice: 2790.0, tickSize: 0.01, contractVal: 100.0, volPerBar: 2.35, drift: 0.032, endBucket, seed: 101);
         CreateMarket("NAS100", startPrice: 21150.0, tickSize: 0.25, contractVal: 20.0, volPerBar: 26.0, drift: 0.24, endBucket, seed: 102);
         CreateMarket("US30", startPrice: 43800.0, tickSize: 1.0, contractVal: 5.0, volPerBar: 45.0, drift: 0.30, endBucket, seed: 103);
+        CreateMarket("GER40", startPrice: 20450.0, tickSize: 0.5, contractVal: 25.0, volPerBar: 22.0, drift: 0.18, endBucket, seed: 109);
         CreateMarket("EURUSD", startPrice: 1.0580, tickSize: 0.00001, contractVal: 100000.0, volPerBar: 0.00085, drift: 0.000004, endBucket, seed: 104);
         CreateMarket("GBPUSD", startPrice: 1.2720, tickSize: 0.00001, contractVal: 100000.0, volPerBar: 0.00110, drift: -0.000003, endBucket, seed: 105);
         CreateMarket("USDJPY", startPrice: 151.80, tickSize: 0.001, contractVal: 660.0, volPerBar: 0.13, drift: 0.0012, endBucket, seed: 106);

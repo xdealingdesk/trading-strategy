@@ -1,18 +1,23 @@
-"""WebSocket CLI monitor for the local TradingView -> MT5 Execution Bridge."""
+"""WebSocket CLI monitor for the local TradingView -> MT5 Execution Bridge.
+
+The stream always requires the bridge secret; it is read from the TV_BRIDGE_SECRET environment
+variable (never from the command line or the URL) and sent as an Authorization header.
+"""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import os
 
 import websockets
 
 
-async def monitor(url: str, max_messages: int = 0) -> None:
+async def monitor(url: str, secret: str, max_messages: int = 0) -> None:
     print(f"Connecting to {url} ...")
     count = 0
-    async with websockets.connect(url) as ws:
+    async with websockets.connect(url, additional_headers={"Authorization": f"Bearer {secret}"}) as ws:
         await ws.send(json.dumps({"cmd": "ping"}))
         async for raw in ws:
             msg = json.loads(raw)
@@ -38,7 +43,10 @@ def main() -> None:
     parser.add_argument("--url", default="ws://127.0.0.1:8788/ws/stream")
     parser.add_argument("--max", type=int, default=0, help="Exit after N messages (0=forever)")
     args = parser.parse_args()
-    asyncio.run(monitor(args.url, max_messages=args.max))
+    secret = os.environ.get("TV_BRIDGE_SECRET", "").strip()
+    if not secret:
+        raise SystemExit("Set TV_BRIDGE_SECRET to the bridge webhook_secret")
+    asyncio.run(monitor(args.url, secret, max_messages=args.max))
 
 
 if __name__ == "__main__":

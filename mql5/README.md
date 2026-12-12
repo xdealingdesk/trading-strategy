@@ -1,12 +1,15 @@
 # Trading X strategy library (MQL5)
 
-Eighteen strategy EAs plus one market-data EA, all built on one framework (`Include/TradingX/TxCore.mqh`).
+Strategy EAs plus one market-data EA, all built on one framework (`Include/TradingX/TxCore.mqh`, 1.4.2).
 Every EA publishes the same telemetry, so the product can rank, compare and mirror them without knowing
-anything about the strategy inside.
+anything about the strategy inside. Every executing strategy runs as an EA on this framework (product decision,
+2026-12-12); the alerts and webhook payloads of the Pine versions are informational only.
 
 ```text
 mql5/
 ├── Include/TradingX/TxCore.mqh      framework: position book, run modes, risk, telemetry, journals
+├── Include/TradingX/TxPineSeries.mqh TradingView Pine v6 built-ins (ta.ema, ta.supertrend, ta.dmi, ...) for Pine ports
+├── Include/TradingX/TxBarEntry.mqh  restart-safe entry guards for EAs that act on a closed bar, as Pine does
 ├── Experts/TradingX/TX_*_EA.mq5     one file per strategy (+ TX_MarketFeed_EA, quotes and contract specs)
 ├── deploy/library.json              what runs where: EA, symbol, timeframe, magic, input overrides
 └── tools/*.ps1                      build, backtest, publish, mount, watchdog (Windows PowerShell 5.1)
@@ -42,6 +45,37 @@ the EXTREME label, a layer cap and a hard basket stop. Judge a strategy by its t
 Magic numbers follow `2026 3SS I`: `SS` is the strategy number, `I` the instance. One magic = one chart = one
 track record. Never reuse a magic.
 
+### Gold intraday S1 / S2 (ports of the Pine strategies)
+
+| EA | Strategy (`TX_STRATEGY_ID`) | Pine source | Chart | Magic |
+|---|---|---|---|---|
+| `TX_GoldS1_EA` | SuperTrend(14, 3) flip in the EMA 50/200 regime, 3 x ATR catastrophe stop (`gold-s1-supertrend-ema`) | `pine/gold_trad_supertrend_intraday_cfd.pine` | XAUUSD M30 | 20262101 |
+| `TX_GoldS2_EA` | XHS 4-engine direction score, 1.5 x ATR stop, 2 R target, lots x volatility multiplier (`gold-s2-xhs-ai`) | `pine/gold_xhs_ai_quant_intraday_cfd.pine` | XAUUSD H1 | 20262102 |
+
+They keep the magics of the standalone EAs they replace (`Gold_S1_Trad_IntradayCFD_EA`,
+`Gold_S2_XHS_AI_IntradayCFD_EA`, removed together with the Python runner). Each refuses to start on another
+symbol (`XAUUSD` or `XAUUSD.<suffix>`), timeframe or magic. Defaults: fixed 0.10 lots (S2: x 0.4 to 1.5 by
+volatility), at most 0.25 lots, daily loss breaker 3 %, broker-side stops. Run them in SHADOW first.
+
+The EA and the Pine script decide alike: on the bar that has just closed, with the same formulas
+(`TxPineSeries.mqh` follows TradingView's reference implementations), and the order goes out on the first tick
+of the next bar, where Pine fills at its open. The same schedule, on TxCore's session clock (New York + 5 h:
+UTC in US winter, one hour earlier in UTC during US daylight saving):
+
+| | Entries from (signal bar close) | Last signal bar closes before | Flatten |
+|---|---|---|---|
+| S1 Mon-Thu | 01:00 (20:00 NY the evening before) | 20:00 (15:00 NY) | 21:30 (16:30 NY) |
+| S1 Friday | 01:00 | 19:00 (14:00 NY) | 20:30 (15:30 NY) |
+| S2 Mon-Thu | 01:00 | 19:00 (14:00 NY) | 21:00 (16:00 NY) |
+| S2 Friday | 01:00 | 18:00 (13:00 NY) | 20:00 (15:00 NY) |
+
+Same-bar rule: a bar on which a position is closed never opens one (Pine's position is still open while that
+bar is evaluated). Restart safety (`TxBarEntry.mqh`): an entry needs the signal bar to be the bar that has just
+closed and the current bar to be at most 120 s old; one attempt per signal bar, reserved in a terminal global
+variable before the order is sent; an unreadable or offline position state blocks entries instead of counting
+as flat. Holiday early closes are not handled; OBV uses MetaTrader tick volume where TradingView uses its feed's
+volume.
+
 ## Safety model
 
 An EA sends real orders only when **all** of these hold. Anything else runs in **SHADOW**: the same signals,
@@ -58,8 +92,15 @@ server additionally forces `InpRunMode=1`. Going live is a deliberate, manual ac
 
 Framework risk controls, per strategy: capital allocation, risk-% or fixed sizing, max lots, daily loss
 breaker, max drawdown kill switch (flatten + halt), spread guard, optional no-overnight and Friday flat.
-Swing strategies hold over the weekend like their originals (`InpFridayFlat` is off by default); the two
-intraday strategies (London ORB, volatility breakout) flatten before every rollover.
+Swing strategies hold over the weekend like their originals (`InpFridayFlat` is off by default); the
+intraday strategies (London ORB, volatility breakout, gold S1 / S2) flatten before every rollover. The session
+times are on the session clock (New York + 5 h, so they follow US daylight saving); new entries stop
+`InpEntryStopMinutes` (default 60) before a flatten.
+
+A live order the server accepted without confirming it blocks further requests for that position (or further
+opens) only while it is in flight: a request the terminal cannot account for is looked up again in a freshly
+selected history after 30 s and then dropped with one log line; a request still working at the server is
+waited for, up to 10 minutes. A close is sent only after the terminal confirms the position still exists.
 
 A bar's entry that the entry window or the spread guard refuses is not dropped: the framework offers that bar
 again, once, as soon as entries are possible — within the same bar only. This matters on H4 and D1: on this
@@ -94,6 +135,18 @@ Two terminals share one compiled library (both junction `C:\MT5-Quant\TradingX\m
 |---|---|
 | `C:\MT5-Quant\TX-Host` | the **host**: runs the chart profile `TradingX` around the clock, every strategy in SHADOW |
 | `C:\MT5-Quant\S2-XHS` | the **lab**: compiling and Strategy Tester runs; also holds the start config with the login |
+
+Strategies that trade (or are meant to) get a **dedicated account and portable terminal**, one EA each: S1 and S2
+(`C:\MT5-Quant\S1-Trad`, `C:\MT5-Quant\S2-XHS`) and the three forward pilots. Their bindings live in
+`deploy/accounts.json` and are installed with `Install-TxStrategyAccount.ps1`, which always installs SHADOW; LIVE
+needs explicit switches from a person, a test-group confirmation and a verified SHADOW install of the same EX5.
+A dedicated terminal runs a frozen copy of its approved EX5 (`MQL5\Experts\TradingX-Approved`), so a library
+rebuild never swaps it. See `docs/operations/gold-s1-s2-ea.md` and `docs/operations/golden-river-forward.md`.
+
+The server tools (`Deploy-TxHost`, `Install-TxStrategyAccount`, `Watch-TxHost`, `Uninstall-TxPythonRunner`) run
+as SYSTEM only (SSM Run Command or the scheduled tasks): session-0 terminals write their telemetry into SYSTEM's
+profile, and a start from another account would land in the wrong session. `Test-TxDeployManifest.ps1` checks
+every manifest before a rollout and rejects any manifest that tries to set `InpAllowLiveTrading` or LIVE mode.
 
 Rolling out a new build or a changed manifest:
 
@@ -170,7 +223,11 @@ Hang Seng CFDs disagrees with the contract by a factor of ten. The framework siz
 ## Adding a strategy
 
 1. Copy `TX_EmaCross_EA.mq5` (the smallest complete example). Set `TX_STRATEGY_ID`, `TX_STRATEGY_NAME`,
-   `TX_FAMILY`, `TX_RISK_CLASS` and a new `TX_DEFAULT_MAGIC` **before** including `TxCore.mqh`.
+   `TX_FAMILY`, `TX_RISK_CLASS` and a new `TX_DEFAULT_MAGIC` **before** including `TxCore.mqh`. A strategy with
+   its own schedule or sizing defaults defines the matching `TX_DEFAULT_*` there too (`TX_DEFAULT_NO_OVERNIGHT`,
+   `TX_DEFAULT_FLAT_HOUR` / `_MIN`, `TX_DEFAULT_FRIDAY_FLAT_HOUR` / `_MIN`, `TX_DEFAULT_ENTRY_STOP_MINUTES`,
+   `TX_DEFAULT_SIZING`, ...; see the top of `TxCore.mqh`). A port of a Pine strategy uses `TxPineSeries.mqh`
+   and `TxBarEntry.mqh` like `TX_GoldS1_EA.mq5`.
 2. Decide on closed bars only (`shift >= 1`), behind `TxOnTickBegin()` and `TxIsNewBar()`.
    Trade through `TxOpen` / `TxCloseAll`, size with `TxLotsForRisk(stopDistance)`, and publish the stage with
    `TxSignal(...)` every bar — the radar and the trenches board are built from it.

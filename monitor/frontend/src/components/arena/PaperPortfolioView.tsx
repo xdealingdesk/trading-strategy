@@ -9,6 +9,7 @@ import { OpenPositionsTable } from './OpenPositionsTable';
 import { AccountModeBar } from './portfolio/AccountModeBar';
 import { AccountSummary } from './portfolio/AccountSummary';
 import { ClosedTradesPanel } from './portfolio/ClosedTradesPanel';
+import { ProfileSettingsCard } from './portfolio/ProfileSettingsCard';
 import { fmtLocalDateTime } from './portfolio/timeFormat';
 
 /**
@@ -69,6 +70,8 @@ export const PaperPortfolioView: React.FC = () => {
       ) : (
         !accountQuery.isError && <LoadingBlock label="正在加载模拟账户…" />
       )}
+
+      <ProfileSettingsCard />
 
       <section className="tx-panel overflow-hidden rounded-xl" aria-labelledby="open-positions-title">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#22242A] px-4 py-2.5">

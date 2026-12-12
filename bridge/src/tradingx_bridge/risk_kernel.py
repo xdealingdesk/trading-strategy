@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from tradingview_mcp.bridge.models import BridgeConfig, NoOvernightConfig, StrategySpec, TradingViewSignal
+from tradingx_bridge.models import BridgeConfig, NoOvernightConfig, StrategySpec, TradingViewSignal
 
 
 def _parse_hhmm(hhmm: str) -> int:
@@ -122,6 +122,14 @@ def evaluate_entry_risk(
     if not spec.enabled:
         return RiskDecision(False, "REJECTED_DISABLED", f"Strategy {spec.strategy_id} is disabled in config")
 
+    # 0. Protective stop: an entry without SL is refused unless the strategy explicitly allows naked orders
+    if not spec.allow_naked_orders and not (signal.sl and signal.sl > 0):
+        return RiskDecision(
+            False,
+            "REJECTED_NAKED_ORDER",
+            f"Entry for {spec.strategy_id} has no stop loss and allow_naked_orders is false",
+        )
+
     # 1. Stale signal protection (ignore signals arriving too late after bar timestamp)
     if signal.bar_time_ms is not None and signal.bar_time_ms > 0:
         bar_dt = datetime.fromtimestamp(signal.bar_time_ms / 1000.0, tz=timezone.utc)
@@ -160,7 +168,7 @@ def evaluate_entry_risk(
             f"Broker spread {spread_points} pts exceeds max_spread_points={cfg.risk.max_spread_points}",
         )
 
-    # 5. Aggregate exposure cap across both strategies
+    # 5. Aggregate exposure cap across all bridge strategies
     if current_total_lot + proposed_lot > cfg.risk.max_total_lot + 1e-9:
         return RiskDecision(
             False,

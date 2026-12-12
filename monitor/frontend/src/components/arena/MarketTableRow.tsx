@@ -19,7 +19,7 @@ interface MarketTableRowProps {
   leverage: number | null;
 }
 
-const TD = 'px-2.5 py-2.5 align-top';
+const TD = 'px-2 py-2.5 align-top';
 
 /** One market of the CFD market table. Clicking the row opens the symbol in the trading terminal. */
 export const MarketTableRow: React.FC<MarketTableRowProps> = ({ market: m, rank, settings, leverage }) => {
@@ -31,7 +31,7 @@ export const MarketTableRow: React.FC<MarketTableRowProps> = ({ market: m, rank,
 
   return (
     <tr onClick={() => openSymbol(m.symbol)} className="cursor-pointer transition hover:bg-[#1C1E23]">
-      <td className="px-3.5 py-2.5 align-top">
+      <td className="px-2.5 py-2.5 align-top">
         <div className="flex items-start gap-2.5">
           <span className="font-mono-num w-4 pt-0.5 text-[11px] font-bold text-[#757E80]">{rank}</span>
           <div className="min-w-0">
@@ -71,23 +71,26 @@ export const MarketTableRow: React.FC<MarketTableRowProps> = ({ market: m, rank,
 
       <td className={`${TD} font-mono-num text-right`}>
         <div className="font-bold whitespace-nowrap text-[#F0F5F5]" title="价格每变动 1 点、每手的盈亏（美元，按实时汇率）">
-          {fmtUsd(perPoint)} <span className="font-sans text-[10px] font-normal text-[#757E80]">/ 点·手</span>
+          {fmtUsd(perPoint)}<span className="font-sans text-[10px] font-normal text-[#757E80]">/点·手</span>
         </div>
         <div className="text-[10px] whitespace-nowrap text-[#757E80]" title="开 1 手所需保证金（美元，按实时汇率）">
-          1 手保证金 {fmtUsd(margin)}
-          <span className="font-sans">（{marginLeverage}x{leverage === null ? ' 参考' : ''}）</span>
+          保证金 {fmtUsd(margin)}
+          <span className="font-sans">({marginLeverage}x{leverage === null ? ' 参考' : ''})</span>
         </div>
       </td>
 
       {[m.change5mPct, m.change1hPct, m.change24hPct].map((v, i) => (
-        <td key={i} className={`${TD} font-mono-num text-right font-bold ${pnlClass(v)}`}>
+        <td
+          key={i}
+          className={`${TD} font-mono-num text-right font-bold whitespace-nowrap ${pnlClass(v)}${i === 0 ? ' hidden 2xl:table-cell' : ''}`}
+        >
           {fmtPct(v)}
         </td>
       ))}
 
-      <td className={TD} title="最近 30 根 15 分钟 K 线的收盘价；颜色按 24 小时涨跌">
+      <td className={`${TD} hidden xl:table-cell`} title="最近 30 根 15 分钟 K 线的收盘价；颜色按 24 小时涨跌">
         <div className="flex justify-end">
-          <SparklineSvg data={m.sparkline} positive={m.change24hPct >= 0} width={86} height={24} />
+          <SparklineSvg data={m.sparkline} positive={m.change24hPct >= 0} width={56} height={22} />
         </div>
       </td>
 
@@ -109,7 +112,7 @@ export const MarketTableRow: React.FC<MarketTableRowProps> = ({ market: m, rank,
         >
           多头 {crowding === null ? '—' : `${crowding.toFixed(0)}%`}
         </div>
-        <div className="mt-1 ml-auto flex h-1.5 w-20 overflow-hidden rounded-full bg-[#23252C]" aria-hidden="true">
+        <div className="mt-1 ml-auto flex h-1.5 w-16 overflow-hidden rounded-full bg-[#23252C]" aria-hidden="true">
           {crowding !== null && (
             <>
               <div className="bg-[#86D99F]" style={{ width: `${crowding}%` }} />
@@ -125,15 +128,15 @@ export const MarketTableRow: React.FC<MarketTableRowProps> = ({ market: m, rank,
         </div>
       </td>
 
-      <td className={TD}>
+      <td className={`${TD} hidden 2xl:table-cell`}>
         <AuditChips
           audit={m.audit}
           include={['session', 'strategies', 'netLots', 'adr', 'swap']}
-          className="max-w-[340px]"
+          className="max-w-[220px]"
         />
       </td>
 
-      <td className="sticky right-0 bg-[#15161A]/95 px-3.5 py-2.5 text-right align-top">
+      <td className="sticky right-0 border-l border-[#23252C] bg-[#15161A] px-2.5 py-2.5 text-right align-top">
         <QuickOrderButtons symbol={m.symbol} market={m} settings={settings} className="flex flex-col items-end" />
       </td>
     </tr>

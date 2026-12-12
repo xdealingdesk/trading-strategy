@@ -3,7 +3,9 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using QuantMonitor.Api.Arena;
+using QuantMonitor.Api.Configuration;
 using QuantMonitor.Api.Library;
+using QuantMonitor.Api.Models;
 using QuantMonitor.Api.Services;
 using Xunit;
 
@@ -17,16 +19,23 @@ internal sealed class LibraryFixture : IDisposable
 {
     public static readonly DateTimeOffset Now = new(2026, 12, 11, 14, 15, 0, TimeSpan.Zero);
 
-    public LibraryFixture()
+    public LibraryFixture(params long[] testLogins) : this(testLogins, [])
+    {
+    }
+
+    public LibraryFixture(long[] testLogins, long[] realMoneyLogins)
     {
         Dir = Path.Combine(Path.GetTempPath(), "tx-library-tests", Guid.NewGuid().ToString("N"));
         Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "library"), Dir);
         Time = new ManualTime(Now);
         Catalog = new SymbolCatalog(new ArenaOptions());
+        Classifier = new AccountClassifier(new AccountClassificationOptions { RealMoneyAccountLogins = [.. realMoneyLogins] }, testLogins);
         Reader = new StrategyLibraryReader(
-            Microsoft.Extensions.Options.Options.Create(new StrategyLibraryOptions { TelemetryDir = Dir, Enabled = true, StaleSeconds = 90 }),
-            Catalog, Time, NullLogger<StrategyLibraryReader>.Instance);
+            Microsoft.Extensions.Options.Options.Create(new StrategyLibraryOptions { TelemetryDir = Dir, Enabled = true, StaleSeconds = 90, TestAccountLogins = [.. testLogins] }),
+            Catalog, Time, NullLogger<StrategyLibraryReader>.Instance, Classifier);
     }
+
+    public AccountClassifier Classifier { get; }
 
     public string Dir { get; }
     public ManualTime Time { get; }
@@ -97,6 +106,9 @@ public sealed class StrategyLibraryTests
             (bt.Trades, bt.WinRatePct, bt.NetPnl, bt.ReturnPct, bt.ProfitFactor, bt.MaxDrawdownPct, bt.Halted));
         Assert.Equal("2026 年 1–11 月", ema.Backtests[1].Label);
         Assert.True(ema.Backtests[1].Halted);
+        Assert.Null(bt.EndFloatingPnl);
+        Assert.Null(bt.EquityChangePnl);
+        Assert.Null(bt.EquityReturnPct);
 
         var json = JsonSerializer.Serialize(new object[]
         {
@@ -183,14 +195,16 @@ public sealed class StrategyLibraryTests
     }
 
     [Fact]
-    public void RealMoney_OnlyForLiveOnARealAccount_LiveOnADemoAccountIsStillSimulated()
+    public void RealMoney_OnlyForLiveOnAVerifiedRealAccount_LiveOnADemoTestOrUnverifiedAccountIsStillSimulated()
     {
-        using var f = new LibraryFixture();
+        // 1000001 is a verified real-money login, 1000003 a designated test login, 1000004 neither.
+        using var f = new LibraryFixture([1000003], [1000001]);
         var template = File.ReadAllText(Path.Combine(f.Dir, "tx_strategy_20263010.json"));
-        void AddInstance(long magic, string accountMode)
+        void AddInstance(long magic, string accountMode, long login = 1000001)
         {
             File.WriteAllText(Path.Combine(f.Dir, $"tx_strategy_{magic}.json"), template
                 .Replace("20263010", magic.ToString())
+                .Replace("1000001", login.ToString())
                 .Replace("\"account_mode\": \"REAL\"", $"\"account_mode\": \"{accountMode}\"")
                 .Replace("\"run_mode\": \"SHADOW\"", "\"run_mode\": \"LIVE\""));
             File.WriteAllText(Path.Combine(f.Dir, $"tx_signals_{magic}.csv"), SignalsHeader + "\n"
@@ -198,6 +212,10 @@ public sealed class StrategyLibraryTests
         }
         AddInstance(20268001, "DEMO");
         AddInstance(20268002, "REAL");
+        AddInstance(20268003, "REAL", login: 1000003);
+        AddInstance(20268004, "REAL", login: 1000004);       // REAL alone proves nothing: brokers host test groups on REAL servers
+        AddInstance(20268005, "REAL", login: 1000005);       // its group is known from the Manager API: a test group
+        f.Classifier.RecordGroup(1000005, @"GR\Test\STP_TEST");
         var h = new EngineHarness(LibraryFixture.Now);
         var fills = new FillFeed(h.Db, h.Engine, h.Store, Microsoft.Extensions.Options.Options.Create(h.Opts), h.Time);
         var source = new LibraryTraderSource(f.Reader, f.Catalog, h.Fx, fills, f.Time, NullLogger<LibraryTraderSource>.Instance);
@@ -211,8 +229,65 @@ public sealed class StrategyLibraryTests
         Assert.False(Assert.Single(f.Reader.GetStrategy(20268002)!.Signals).IsSimulated);
 
         var views = source.Views;
-        Assert.Equal(AccountKinds.ShadowStrategy, views.Single(v => v.TraderId == "lib-20268001").AccountKind);
+        Assert.Equal(AccountKinds.TestStrategy, views.Single(v => v.TraderId == "lib-20268001").AccountKind);
         Assert.Equal(AccountKinds.LiveStrategy, views.Single(v => v.TraderId == "lib-20268002").AccountKind);
+        Assert.Equal(AccountKinds.TestStrategy, views.Single(v => v.TraderId == "lib-20268003").AccountKind);
+        Assert.Equal(AccountKinds.Unverified, views.Single(v => v.TraderId == "lib-20268004").AccountKind);
+        Assert.Equal(AccountKinds.TestStrategy, views.Single(v => v.TraderId == "lib-20268005").AccountKind);
+        Assert.All(views.Where(v => v.TraderId is "lib-20268004" or "lib-20268005"), v => Assert.True(v.IsSimulated));
+        var test = f.Reader.GetStrategy(20268003)!;
+        Assert.True(test.Strategy.IsSimulated);
+        Assert.Equal(AccountKinds.TestStrategy, Assert.Single(test.Signals).AccountKind);
+        var unverified = f.Reader.GetStrategy(20268004)!;
+        Assert.True(unverified.Strategy.IsSimulated);
+        Assert.True(Assert.Single(unverified.Signals).IsSimulated);
+        Assert.Equal(AccountKinds.Unverified, unverified.Strategy.AccountKind);
+    }
+
+    [Theory]
+    [InlineData(-100.0, -50.0, -2.5)]
+    [InlineData(0.0, 50.0, 2.5)]
+    public void Backtests_UseTheRecordedEndFloatAndRunDeposit(double floating, double change, double percent)
+    {
+        using var f = new LibraryFixture();
+        var data = new { deposit = 10000, model = "1-minute OHLC", results = new[] { new {
+            magic = 20263010, deposit = 2000, model = "Every tick", netPnl = 50, endFloatingPnl = floating } } };
+        File.WriteAllText(Path.Combine(f.Dir, "tx_backtests.json"), JsonSerializer.Serialize(data));
+        f.Reader.PollOnce();
+        var result = Assert.Single(f.Reader.GetStrategy(20263010)!.Strategy.Backtests);
+        Assert.Equal(("Every tick", (double?)floating, (double?)change, (double?)percent),
+            (result.Model, result.EndFloatingPnl, result.EquityChangePnl, result.EquityReturnPct));
+    }
+
+    [Fact]
+    public void Return30d_HasTheMonitorFeedsCaliber_EquityChangeOverTheWindowStartEquity()
+    {
+        using var f = new LibraryFixture();
+        // A +1,000 trade 35 days ago: outside the window, but part of the equity the window starts from.
+        var old = LibraryFixture.Now.AddDays(-35);
+        static string Iso(DateTimeOffset t) => t.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+        var tradesPath = Path.Combine(f.Dir, "tx_trades_20263010.csv");
+        var lines = File.ReadAllLines(tradesPath).ToList();
+        lines.Insert(1, $"{Iso(old)},tx-ema,20263010,XAUUSD.,SHADOW,9,LONG,0.20,{Iso(old.AddHours(-2))},2600.00,2650.07,2590.00,2650.07,1001.40,-1.40,0.00,1000.00,TP");
+        File.WriteAllLines(tradesPath, lines);
+        var statePath = Path.Combine(f.Dir, "tx_strategy_20263010.json");
+        File.WriteAllText(statePath, File.ReadAllText(statePath)
+            .Replace("\"equity\": 10297.20", "\"equity\": 11297.20")
+            .Replace("\"realized_pnl\": 297.20", "\"realized_pnl\": 1297.20"));
+
+        var h = new EngineHarness(LibraryFixture.Now);
+        var fills = new FillFeed(h.Db, h.Engine, h.Store, Microsoft.Extensions.Options.Options.Create(h.Opts), h.Time);
+        var source = new LibraryTraderSource(f.Reader, f.Catalog, h.Fx, fills, f.Time, NullLogger<LibraryTraderSource>.Instance);
+        f.Reader.PollOnce();
+        var ema = source.Views.Single(v => v.TraderId == "lib-20263010");
+
+        // The monitor feed on the same history: 10,000 -> 11,000 (35 days ago) -> 11,297.20 now.
+        var now = LibraryFixture.Now.ToUnixTimeSeconds();
+        static EquityPointDto P(long t, double equity) => new(t, "", equity, equity, equity / 100.0, equity - 10_000, 0, 0);
+        var monitor = StrategyFeedService.Return30d([P(now - 40 * 86_400L, 10_000), P(now - 35 * 86_400L, 11_000), P(now, 11_297.20)]);
+
+        Assert.Equal(2.70, monitor);                                        // 297.20 / 11,000
+        Assert.Equal(monitor, ema.Return30dPct);                            // before: 297.20 / 10,000 allocated = 2.97
     }
 
     [Fact]
@@ -248,6 +323,8 @@ public sealed class StrategyLibraryTests
         Assert.Equal("lib-20263211-7", Assert.Single(gold.Positions).Key);
         var ema = views.Single(v => v.TraderId == "lib-20263010");
         Assert.Equal((0.2, 0.2, 2.97), (ema.AvgLongLots, ema.AvgShortLots, ema.Return30dPct));
+        Assert.True(ema.ZeroOvernightCompliant);                             // two trades, no swap
+        Assert.False(audcad.ZeroOvernightCompliant);                         // no trades is no evidence
 
         var trenches = new LibraryTrenchSignalSource(f.Reader).GetSignals();
         var breakout = Assert.Single(trenches, t => t.Column == "BREAKOUT");

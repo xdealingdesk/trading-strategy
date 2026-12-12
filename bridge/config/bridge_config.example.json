@@ -1,7 +1,17 @@
 {
+  "_notes": [
+    "Package: tradingx_bridge (bridge/src/tradingx_bridge). Run: python bridge/scripts/run_tv_mt5_bridge.py --config bridge/config/bridge_config.json",
+    "Copy this file to bridge_config.json (gitignored) and replace webhook_secret; the bridge refuses to start with the CHANGE_ME placeholder.",
+    "Auth: every endpoint except GET / and GET /health needs the secret: JSON body 'secret' (TradingView alerts), Authorization: Bearer <secret> or X-Webhook-Secret (API and WebSockets), or {\"cmd\":\"auth\",\"secret\":...} as the first /ws/stream message (browser dashboard). Tokens in URL query strings are rejected. Loopback callers get no exemption.",
+    "ws_allowed_origins: exact browser origins allowed to open the WebSockets. trusted_proxies: reverse-proxy IPs/CIDRs whose X-Forwarded-For is believed for log client addresses only.",
+    "symbol_map is an explicit allowlist of exact TradingView tickers; any other ticker is rejected. A strategy's allowed_symbols lists broker symbols; empty means it may trade nothing.",
+    "allow_naked_orders defaults to false: an entry without a stop loss is rejected.",
+    "S1/S2 run only as native EAs. Magics in reserved_magics / reserved_magic_ranges (S1/S2 EAs and the TxCore library) are refused at load time; use a magic outside them for bridge strategies.",
+    "TV_EXAMPLE is a disabled placeholder that shows the strategy fields."
+  ],
   "host": "127.0.0.1",
   "port": 8788,
-  "webhook_secret": "CHANGE_ME_TV_MT5_SECRET",
+  "webhook_secret": "CHANGE_ME_TO_A_RANDOM_SECRET_OF_32_PLUS_CHARS",
   "execution_mode": "shadow",
   "confirm_live_account": null,
   "allowed_demo_accounts": [10000011, 10000012],
@@ -9,35 +19,29 @@
   "mt5_portable": false,
   "default_broker_symbol": "XAUUSD",
   "db_path": "data/tv_mt5_bridge.db",
+  "ws_allowed_origins": ["http://127.0.0.1:8788", "http://localhost:8788"],
+  "trusted_proxies": [],
+  "reserved_magics": [20262101, 20262102],
+  "reserved_magic_ranges": [[20263000, 20263999]],
   "symbol_map": {
     "OANDA:XAUUSD": "XAUUSD",
-    "TVC:GOLD": "XAUUSD",
     "FX_IDC:XAUUSD": "XAUUSD",
     "PEPPERSTONE:XAUUSD": "XAUUSD",
-    "COMEX:GC1!": "XAUUSD",
-    "XAUUSD": "XAUUSD",
-    "XAUUSD.a": "XAUUSD"
+    "TVC:GOLD": "XAUUSD",
+    "XAUUSD": "XAUUSD"
   },
   "strategies": {
-    "TRAD_ST_EMA": {
-      "strategy_id": "TRAD_ST_EMA",
-      "display_name": "S1 传统趋势 (SuperTrend+EMA50/200)",
-      "magic": 20262101,
+    "TV_EXAMPLE": {
+      "strategy_id": "TV_EXAMPLE",
+      "display_name": "Example TradingView-only strategy (disabled)",
+      "magic": 20264001,
       "timeframe": "30m",
       "base_lot": 0.05,
       "max_lot": 0.10,
       "use_vol_mult": false,
-      "enabled": true
-    },
-    "XHS_AI_4ENGINE": {
-      "strategy_id": "XHS_AI_4ENGINE",
-      "display_name": "S2 小红书量化 (XHS AI 4-Engine)",
-      "magic": 20262102,
-      "timeframe": "1h",
-      "base_lot": 0.05,
-      "max_lot": 0.10,
-      "use_vol_mult": true,
-      "enabled": true
+      "allow_naked_orders": false,
+      "allowed_symbols": ["XAUUSD"],
+      "enabled": false
     }
   },
   "risk": {

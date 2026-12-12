@@ -76,24 +76,44 @@ export interface StopsValidation {
 }
 
 /**
- * Side check of SL/TP against the current quote.
- * LONG  (closed at bid): SL below bid, TP above ask.
- * SHORT (closed at ask): SL above ask, TP below bid.
+ * Side & minimum stop-distance check of SL/TP against the current quote.
+ * LONG  (closed at bid): SL below bid - minDist, TP above bid + minDist (and above ask).
+ * SHORT (closed at ask): SL above ask + minDist, TP below ask - minDist (and below bid).
  */
 export function validateStops(
   side: OrderSide,
-  quote: { bid: number; ask: number } | null | undefined,
+  quote: { bid: number; ask: number; tickSize?: number; minStopDistancePoints?: number; digits?: number } | null | undefined,
   stopLoss: number | null,
   takeProfit: number | null,
 ): StopsValidation {
   const result: StopsValidation = { stopLossError: null, takeProfitError: null };
   if (!quote || !positive(quote.bid) || !positive(quote.ask)) return result;
+  const minPts = positive(quote.minStopDistancePoints) ? quote.minStopDistancePoints : 0;
+  const minDist = minPts > 0 && positive(quote.tickSize) ? minPts * quote.tickSize : 0;
+  const eps = 1e-9;
+
   if (side === 'LONG') {
-    if (stopLoss !== null && stopLoss >= quote.bid) result.stopLossError = '做多止损必须低于当前买价 (Bid)';
-    if (takeProfit !== null && takeProfit <= quote.ask) result.takeProfitError = '做多止盈必须高于当前卖价 (Ask)';
+    if (stopLoss !== null) {
+      if (stopLoss >= quote.bid) result.stopLossError = '做多止损必须低于当前买价 (Bid)';
+      else if (minDist > 0 && quote.bid - stopLoss < minDist - eps)
+        result.stopLossError = `做多止损距离当前买价不能小于最小止损距离（${minPts} 点）`;
+    }
+    if (takeProfit !== null) {
+      if (takeProfit <= quote.ask) result.takeProfitError = '做多止盈必须高于当前卖价 (Ask)';
+      else if (minDist > 0 && takeProfit - quote.bid < minDist - eps)
+        result.takeProfitError = `做多止盈距离当前买价不能小于最小止损距离（${minPts} 点）`;
+    }
   } else {
-    if (stopLoss !== null && stopLoss <= quote.ask) result.stopLossError = '做空止损必须高于当前卖价 (Ask)';
-    if (takeProfit !== null && takeProfit >= quote.bid) result.takeProfitError = '做空止盈必须低于当前买价 (Bid)';
+    if (stopLoss !== null) {
+      if (stopLoss <= quote.ask) result.stopLossError = '做空止损必须高于当前卖价 (Ask)';
+      else if (minDist > 0 && stopLoss - quote.ask < minDist - eps)
+        result.stopLossError = `做空止损距离当前卖价不能小于最小止损距离（${minPts} 点）`;
+    }
+    if (takeProfit !== null) {
+      if (takeProfit >= quote.bid) result.takeProfitError = '做空止盈必须低于当前买价 (Bid)';
+      else if (minDist > 0 && quote.ask - takeProfit < minDist - eps)
+        result.takeProfitError = `做空止盈距离当前卖价不能小于最小止损距离（${minPts} 点）`;
+    }
   }
   return result;
 }

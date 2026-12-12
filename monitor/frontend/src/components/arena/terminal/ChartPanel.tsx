@@ -4,7 +4,7 @@ import { fmtLots, fmtNum, fmtPrice, fmtUsd, fmtUtcTimestamp, pnlClass } from '..
 import type { PaperPositionDto, SmartMoneyAvatarMarkerDto } from '../../../types/arena';
 import type { OhlcBarDto } from '../../../types/quant';
 import { EmptyState, ErrorNotice, LoadingBlock } from '../../ui/QueryState';
-import { cleanOhlc, countFills, fillMarker, placeFills, positionPriceLines, type PlacedFill } from './chartModel';
+import { cleanOhlc, countFills, groupFillMarkers, placeFills, positionPriceLines, type PlacedFill } from './chartModel';
 import { TerminalChart } from './TerminalChart';
 import {
   FILL_GROUP_LABELS,
@@ -66,7 +66,7 @@ export const ChartPanel: React.FC<ChartPanelProps> = ({
   const placed = useMemo(() => placeFills(fills ?? [], barTimes), [fills, barTimes]);
   const counts = useMemo(() => countFills(placed), [placed]);
   const visible = useMemo(() => placed.filter((p) => overlays[p.group]), [placed, overlays]);
-  const markers = useMemo(() => visible.map(fillMarker), [visible]);
+  const markers = useMemo(() => groupFillMarkers(visible), [visible]);
   const priceLines = useMemo(() => (overlays.self ? positionPriceLines(positions) : []), [positions, overlays.self]);
 
   const handleBarClick = useCallback(

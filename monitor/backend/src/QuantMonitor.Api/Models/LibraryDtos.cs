@@ -14,10 +14,14 @@ public sealed record LibraryBacktestDto(
     int Trades,
     double WinRatePct,
     double NetPnl,
-    double ReturnPct,        // netPnl / deposit * 100
+    double? ReturnPct,       // realized netPnl / deposit * 100 (legacy field)
     double ProfitFactor,
     double MaxDrawdownPct,
-    bool Halted);
+    bool Halted,
+    double? EndFloatingPnl,
+    double? EquityChangePnl,
+    double? EquityReturnPct,
+    double? Deposit);
 
 public sealed record LibraryPositionSummaryDto(string Side, int Layers, double Lots, double? AvgPrice, double FloatingPnl);
 
@@ -31,6 +35,7 @@ public sealed record LibraryStrategyDto(
     string RiskClass,        // "MEDIUM" | "HIGH" | "EXTREME"
     string RunMode,          // "SHADOW" | "LIVE"
     bool IsSimulated,
+    string AccountKind,
     string Symbol,           // canonical arena symbol, broker suffix stripped
     string Timeframe,
     bool Online,
@@ -56,7 +61,9 @@ public sealed record LibraryStrategyDto(
     double MaxDrawdownPct,
     LibraryLastSignalDto? LastSignal,
     string TraderId,
-    IReadOnlyList<LibraryBacktestDto> Backtests);
+    IReadOnlyList<LibraryBacktestDto> Backtests,
+    bool Copyable = true,
+    string? CopyBlockedReason = null);
 
 public sealed record LibraryPositionDto(
     long Ticket, string Side, double Lots, double Price, double? Sl, double? Tp, string OpenedUtc, double Pnl);
@@ -75,7 +82,8 @@ public sealed record LibrarySignalDto(
     double? Tp,
     string Reason,
     long? Ticket,
-    bool IsSimulated);
+    bool IsSimulated,
+    string AccountKind);
 
 public sealed record LibraryTradeDto(
     string ExitUtc,
@@ -95,7 +103,8 @@ public sealed record LibraryTradeDto(
     double Swap,
     double Net,
     string Reason,
-    bool IsSimulated);
+    bool IsSimulated,
+    string AccountKind);
 
 public sealed record LibraryEquityPointDto(string T, double Equity);
 

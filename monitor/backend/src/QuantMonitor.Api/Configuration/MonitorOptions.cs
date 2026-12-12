@@ -65,6 +65,9 @@ public sealed class MonitorOptions
     public Mt5ManagerOptions Mt5Manager { get; set; } = new();
     public RealMt5BridgeOptions RealMt5 { get; set; } = new();
 
+    /// <summary>Real / test money labels of strategy accounts (see <see cref="AccountClassifier"/>).</summary>
+    public AccountClassificationOptions AccountClassification { get; set; } = new();
+
     public bool IsDemoMode => string.Equals(Mode, ModeDemo, StringComparison.OrdinalIgnoreCase);
     public bool IsLiveMode => string.Equals(Mode, ModeLive, StringComparison.OrdinalIgnoreCase);
     public bool IsRealMt5Mode => string.Equals(Mode, ModeRealMt5, StringComparison.OrdinalIgnoreCase);
@@ -73,21 +76,39 @@ public sealed class MonitorOptions
         KnownModes.Any(m => string.Equals(m, Mode, StringComparison.OrdinalIgnoreCase));
 }
 
+/// <summary>
+/// RealMt5 mode (section Monitor:RealMt5): the monitor reads the files the MQL5 exporter
+/// (mql5/TradingX_RealMt5Exporter.mq5 or TradingX_RealMt5Service.mq5) writes, one tradingx_account_&lt;login&gt;.json per
+/// logged-in terminal. There is no Python poller.
+/// </summary>
 public sealed class RealMt5BridgeOptions
 {
-    public string SnapshotPath { get; set; } = @"C:\MT5-Quant\Monitor\data\real_mt5_snapshot.json";
+    /// <summary>
+    /// Folder holding tradingx_account_*.json (the terminals' Common\Files). Empty =
+    /// %APPDATA%\MetaQuotes\Terminal\Common\Files of the service account.
+    /// </summary>
+    public string? ExportDir { get; set; }
+
+    /// <summary>Admin-managed list of the accounts expected to export (name, server, timeframe, tag).</summary>
     public string AccountsPath { get; set; } = @"C:\MT5-Quant\Monitor\data\real_mt5_accounts.json";
     public bool GroupByMagic { get; set; } = true;
+
+    /// <summary>An account file whose updatedUtc is older than this is OFFLINE (the exporter writes every 2 s).</summary>
     public int StaleThresholdSeconds { get; set; } = 120;
 
     /// <summary>
-    /// B5: broker server time minus UTC, for the deal / position / bar times of the snapshot. null = take it from the
-    /// snapshot (serverUtcOffsetSec) or from the strategy library's market feed (server_gmt_offset_sec, follows DST).
+    /// B5: fallback broker server time minus UTC for the exporter's deal / position / bar times. EA-provided values
+    /// win: an offset in the account files (serverGmtOffsetSec), else the MarketFeed EA's server_gmt_offset_sec
+    /// (tx_market_symbols.json, follows DST). null and no EA value = 0.
     /// </summary>
     public int? ServerUtcOffsetSeconds { get; set; }
-    public bool AutoManagePoller { get; set; } = true;
-    public string PythonExePath { get; set; } = @"C:\MT5-Quant\Monitor\python312\python.exe";
-    public string PollerScriptPath { get; set; } = @"C:\MT5-Quant\Monitor\mt5_real_poller.py";
+
+    public string ResolveExportDir() =>
+        !string.IsNullOrWhiteSpace(ExportDir)
+            ? ExportDir.Trim()
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "MetaQuotes", "Terminal", "Common", "Files");
 }
 
 public sealed class AuthOptions
@@ -141,6 +162,14 @@ public sealed class StrategyLabelOverride
     public string Name { get; set; } = string.Empty;
     public string Tag { get; set; } = string.Empty;
     public string Timeframe { get; set; } = "M30";
+    public string? PrimarySymbol { get; set; }
+    /// <summary>
+    /// Only needed when this login's Manager-API magic differs from the magic of its TxCore EA's telemetry
+    /// (tx_strategy_&lt;magic&gt;.json). A TxCore EA that trades with its telemetry magic on this login (S1 20262101 on
+    /// 500090, S2 20262102 on 500091) is matched automatically: the arena then lists it once, as lib-&lt;magic&gt;.
+    /// Without that telemetry the account stays on the arena as its monitor trader, whatever this says.
+    /// </summary>
+    public ulong? LibraryMagic { get; set; }
 
     /// <summary>
     /// Capital of a strategy (magic) that shares its MT5 account with other magics. Unset = the account's capital is

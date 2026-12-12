@@ -7,7 +7,7 @@
   Reads one or more CSV files written by Invoke-TxBacktest.ps1, one per test period, and writes
   <TelemetryDir>\tx_backtests.json atomically. Rows are matched to manifest instances by magic (CSV column
   Magic) or, for CSVs from older versions of the script, by EA + symbol + timeframe. Rows that did not finish
-  (Status other than OK) are left out.
+  (Status other than OK) are left out. Existing results for other runs are retained.
 
 .EXAMPLE
   .\Export-TxBacktestSummary.ps1 -Csv ..\build\backtests_v13_2025.csv, ..\build\backtests_v13_2026.csv `
@@ -35,27 +35,36 @@ if ($Label.Count -ne $Csv.Count -or $From.Count -ne $Csv.Count -or $To.Count -ne
 
 $lib = Get-Content $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
 $byKey = @{}
+$byMagic = @{}
 foreach ($i in $lib.instances) {
     if ($i.PSObject.Properties['utility'] -and $i.utility) { continue }
+    $byMagic["$($i.magic)"] = $i
     $byKey[('{0}|{1}{2}|{3}' -f $i.ea, $i.symbol, $SymbolSuffix, $i.tf)] = $i
 }
-$byMagic = @{}
-foreach ($i in $byKey.Values) { $byMagic["$($i.magic)"] = $i }
 
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
 function ConvertTo-TxNumber([object]$v) {
-    if ($null -eq $v -or "$v" -eq '') { return 0.0 }
-    return [double]::Parse("$v", $inv)
+    if ([string]::IsNullOrWhiteSpace("$v")) { throw 'Missing numeric result in a completed tester row' }
+    $number = [double]::Parse("$v", $inv)
+    if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { throw "Invalid number: $v" }
+    return $number
 }
 
+$models = @{'0'='Every tick'; '1'='1-minute OHLC'; '2'='Open prices only'; '4'='Every tick based on real ticks'}
 $results = New-Object System.Collections.Generic.List[object]
 for ($n = 0; $n -lt $Csv.Count; $n++) {
     foreach ($r in (Import-Csv $Csv[$n])) {
         if ($r.Status -ne 'OK') { continue }
         $inst = $null
         if ($r.PSObject.Properties['Magic'] -and $r.Magic) { $inst = $byMagic["$($r.Magic)"] }
-        if (-not $inst) { $inst = $byKey[('{0}|{1}|{2}' -f $r.EA, $r.Symbol, $r.TF)] }
+        else { $inst = $byKey[('{0}|{1}|{2}' -f $r.EA, $r.Symbol, $r.TF)] }
         if (-not $inst) { Write-Warning "no manifest instance for $($r.EA) $($r.Symbol) $($r.TF): skipped"; continue }
+        if ($r.Mode -notin 'TESTER','TESTER_SHADOW') { throw "Unexpected tester engine: $($r.Mode)" }
+        if (($r.From -and $r.From.Replace('.','-') -ne $From[$n]) -or ($r.To -and $r.To.Replace('.','-') -ne $To[$n])) { throw "CSV period does not match supplied dates: $($r.From) - $($r.To)" }
+        $rowModel = if ($r.Model -in $models.Keys) { $models[$r.Model] } elseif ($r.Model) { throw "Unknown tester model: $($r.Model)" } else { $Model }
+        $rowDeposit = if ($r.Deposit) { ConvertTo-TxNumber $r.Deposit } else { $Deposit }
+        if ($rowDeposit -le 0) { throw "Invalid tester deposit: $rowDeposit" }
+        $floating = if (-not [string]::IsNullOrWhiteSpace($r.Floating)) { ConvertTo-TxNumber $r.Floating } else { $null }
         $results.Add([ordered]@{
             magic          = [long]$inst.magic
             ea             = $r.EA
@@ -65,9 +74,12 @@ for ($n = 0; $n -lt $Csv.Count; $n++) {
             from           = $From[$n]
             to             = $To[$n]
             engine         = $r.Mode
+            model          = $rowModel
+            deposit        = $rowDeposit
             trades         = [int](ConvertTo-TxNumber $r.Trades)
             wins           = [int](ConvertTo-TxNumber $r.Wins)
             netPnl         = [math]::Round((ConvertTo-TxNumber $r.Net), 2)
+            endFloatingPnl = $floating
             profitFactor   = [math]::Round((ConvertTo-TxNumber $r.PF), 3)
             maxDrawdownPct = [math]::Round((ConvertTo-TxNumber $r.MaxDD), 2)
             halted         = ((ConvertTo-TxNumber $r.Halted) -ne 0)
@@ -75,17 +87,43 @@ for ($n = 0; $n -lt $Csv.Count; $n++) {
     }
 }
 
-$doc = [ordered]@{
-    schema      = 1
-    generatedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    model       = $Model
-    deposit     = $Deposit
-    results     = $results.ToArray()
-}
-$json = $doc | ConvertTo-Json -Depth 5
+if ($results.Count -eq 0) { throw 'No complete tester results matched the manifest; existing file was left intact.' }
 New-Item -ItemType Directory -Force -Path $TelemetryDir | Out-Null
 $out = Join-Path $TelemetryDir 'tx_backtests.json'
-$tmp = "$out.tmp"
-[System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-Move-Item -Path $tmp -Destination $out -Force
-Write-Output ("{0} result(s) from {1} file(s) -> {2}" -f $results.Count, $Csv.Count, $out)
+$tmp = "$out.$([guid]::NewGuid().ToString('N')).tmp"
+$lock = [System.IO.File]::Open("$out.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+try {
+    $rows = [ordered]@{}
+    function Get-ResultKey($row, $modelName, $startingDeposit) {
+        return '{0}|{1}|{2}|{3}|{4}|{5}' -f $row.magic,$row.from,$row.to,$row.engine,$modelName,$startingDeposit
+    }
+    if (Test-Path -LiteralPath $out) {
+        $doc = Get-Content -LiteralPath $out -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($doc.schema -notin 1,2 -or $null -eq $doc.results) { throw 'Unrecognized existing backtest document' }
+        foreach ($row in @($doc.results)) {
+            $rowModel = if ($row.model) { $row.model } else { $doc.model }
+            $rowDeposit = if ($row.deposit) { $row.deposit } else { $doc.deposit }
+            $rows[(Get-ResultKey $row $rowModel $rowDeposit)] = $row
+        }
+    } else {
+        $doc = [pscustomobject]@{schema=2; generatedUtc=''; model=$Model; deposit=$Deposit; results=@()}
+    }
+    foreach ($row in $results) {
+        $key = Get-ResultKey $row $row.model $row.deposit
+        if ($rows.Contains($key) -and $null -ne $rows[$key].endFloatingPnl -and $null -eq $row.endFloatingPnl) {
+            throw "Cannot replace a marked-to-market result with incomplete legacy data: $key"
+        }
+        $rows[$key] = $row
+    }
+    $doc.schema = 2
+    $doc.generatedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $doc.results = @($rows.Values)
+    [System.IO.File]::WriteAllText($tmp, ($doc | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+    if ([System.IO.File]::Exists($out)) { [System.IO.File]::Replace($tmp, $out, [System.Management.Automation.Language.NullString]::Value) }
+    else { [System.IO.File]::Move($tmp, $out) }
+    Write-Output ("{0} supplied, {1} total result(s) -> {2}" -f $results.Count,$rows.Count,$out)
+}
+finally {
+    if ([System.IO.File]::Exists($tmp)) { [System.IO.File]::Delete($tmp) }
+    $lock.Dispose()
+}

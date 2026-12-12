@@ -64,8 +64,28 @@
 #ifndef TX_DEFAULT_DAILY_LOSS
 #define TX_DEFAULT_DAILY_LOSS 3.0
 #endif
+//--- Session schedule defaults, on the session clock (UTC in US winter = New York time + 5 h; see TxSessionMinutes).
+//--- A strategy that carries its own schedule defines these before including this file.
+#ifndef TX_DEFAULT_FLAT_HOUR
+#define TX_DEFAULT_FLAT_HOUR 21           // daily flatten 21:30 = 16:30 New York
+#endif
+#ifndef TX_DEFAULT_FLAT_MIN
+#define TX_DEFAULT_FLAT_MIN 30
+#endif
+#ifndef TX_DEFAULT_FRIDAY_FLAT_HOUR
+#define TX_DEFAULT_FRIDAY_FLAT_HOUR 20    // Friday flatten 20:45 = 15:45 New York
+#endif
+#ifndef TX_DEFAULT_FRIDAY_FLAT_MIN
+#define TX_DEFAULT_FRIDAY_FLAT_MIN 45
+#endif
+#ifndef TX_DEFAULT_ENTRY_STOP_MINUTES
+#define TX_DEFAULT_ENTRY_STOP_MINUTES 60  // new entries stop this many minutes before a scheduled flatten
+#endif
+#ifndef TX_PENDING_WAIT_SEC
+#define TX_PENDING_WAIT_SEC 30            // an unconfirmed live order request is looked up again, then forgotten
+#endif
 
-#define TX_CORE_VERSION "1.3.1"
+#define TX_CORE_VERSION "1.4.2"
 
 enum ENUM_TX_RUN_MODE
 {
@@ -107,11 +127,12 @@ input int              InpSlippagePoints    = 30;               // Max slippage 
 
 input group "=== TX Session (UTC in US winter; one hour earlier during US daylight saving) ==="
 input bool             InpNoOvernight       = TX_DEFAULT_NO_OVERNIGHT; // Flatten every day before rollover (zero swap)
-input int              InpFlatUtcHour       = 21;               // Daily flatten hour (21:30 = 16:30 New York)
-input int              InpFlatUtcMin        = 30;               // Daily flatten minute
+input int              InpFlatUtcHour       = TX_DEFAULT_FLAT_HOUR;    // Daily flatten hour (New York + 5 h)
+input int              InpFlatUtcMin        = TX_DEFAULT_FLAT_MIN;     // Daily flatten minute
 input bool             InpFridayFlat        = TX_DEFAULT_FRIDAY_FLAT;  // Flatten before the weekend
-input int              InpFridayFlatUtcHour = 20;               // Friday flatten hour (20:45 = 15:45 New York)
-input int              InpFridayFlatUtcMin  = 45;               // Friday flatten minute
+input int              InpFridayFlatUtcHour = TX_DEFAULT_FRIDAY_FLAT_HOUR; // Friday flatten hour (New York + 5 h)
+input int              InpFridayFlatUtcMin  = TX_DEFAULT_FRIDAY_FLAT_MIN;  // Friday flatten minute
+input int              InpEntryStopMinutes  = TX_DEFAULT_ENTRY_STOP_MINUTES; // New entries stop this many minutes before a flatten
 input int              InpServerGmtWinter   = 2;                // Tester only: server GMT offset in winter (+1 in US DST)
 
 input group "=== TX Safety & Isolation ==="
@@ -177,6 +198,15 @@ long          g_txSignalSeq         = 0;
 datetime      g_txLastBarTime       = 0;
 datetime      g_txLastTelemetry     = 0;
 bool          g_txStatsDirty        = true;
+struct TxPendingRequest
+{
+   ulong    order;           // order ticket of a live request the server accepted but has not confirmed yet
+   ulong    closingTicket;   // 0 = an open, else the position the request closes
+   datetime since;           // TimeLocal() when remembered (bounds the wait)
+   datetime placedAt;        // TimeCurrent() when remembered (history window of the re-check)
+   bool     warned;          // the "still working at the server" line was printed
+};
+TxPendingRequest g_txPending[];
 datetime      g_txLastSwapDay       = 0;
 datetime      g_txNextFlattenTry    = 0;
 datetime      g_txNextCloseTry      = 0;      // live closes pause briefly after a rejected attempt
@@ -462,6 +492,15 @@ int TxSessionMinutes()
    return g.hour * 60 + g.min + (TxIsUsDst(now) ? 60 : 0);
 }
 
+//--- The same session clock for a server-clock time, e.g. the close time of the bar a signal came from
+int TxSessionMinutesOf(const datetime serverTime)
+{
+   datetime utc = TxToUtc(serverTime);
+   MqlDateTime g;
+   TimeToStruct(utc, g);
+   return g.hour * 60 + g.min + (TxIsUsDst(utc) ? 60 : 0);
+}
+
 //--- True when every position must be flat (weekend guard / no-overnight)
 bool TxInFlatWindow()
 {
@@ -482,7 +521,7 @@ bool TxInFlatWindow()
    return false;
 }
 
-//--- New entries stop one hour before a scheduled flatten
+//--- New entries stop InpEntryStopMinutes (default one hour) before a scheduled flatten
 bool TxEntryWindowOpen()
 {
    if(TxInFlatWindow())
@@ -491,9 +530,10 @@ bool TxEntryWindowOpen()
    int mins = TxSessionMinutes();
    if(dow == 0 || dow == 6)
       return false;
-   if(InpFridayFlat && dow == 5 && mins >= InpFridayFlatUtcHour * 60 + InpFridayFlatUtcMin - 60)
+   int stop = MathMax(0, InpEntryStopMinutes);
+   if(InpFridayFlat && dow == 5 && mins >= InpFridayFlatUtcHour * 60 + InpFridayFlatUtcMin - stop)
       return false;
-   if(InpNoOvernight && mins >= InpFlatUtcHour * 60 + InpFlatUtcMin - 60)
+   if(InpNoOvernight && mins >= InpFlatUtcHour * 60 + InpFlatUtcMin - stop)
       return false;
    return true;
 }
@@ -675,12 +715,12 @@ void TxRecordSignal(const string action, const double price, const double lots,
 }
 
 void TxJournalTrade(const TxPos &p, const double exitPrice, const double gross, const double commission,
-                    const double swap, const string reason)
+                    const double swap, const string reason, const datetime exitTime = 0)
 {
    TxAppendLine(TxFileName("trades", "csv"),
                 "exit_utc,strategy_id,magic,symbol,mode,ticket,side,lots,entry_utc,entry_price,exit_price,sl,tp,gross,commission,swap,net,reason",
                 StringFormat("%s,%s,%I64u,%s,%s,%I64u,%s,%s,%s,%s,%s,%s,%s,%.2f,%.2f,%.2f,%.2f,%s",
-                             TxIso(TxUtcNow()), TX_STRATEGY_ID, InpMagicNumber, _Symbol,
+                             TxIso(exitTime > 0 ? TxToUtc(exitTime) : TxUtcNow()), TX_STRATEGY_ID, InpMagicNumber, _Symbol,
                              TxRunModeLabel(), p.ticket, (p.dir > 0 ? "LONG" : "SHORT"), TxLotsStr(p.lots),
                              TxIso(TxToUtc(p.time)),
                              DoubleToString(p.price, TxDigits()), DoubleToString(exitPrice, TxDigits()),
@@ -707,6 +747,7 @@ void TxSaveState()
    s += StringFormat("worst_floating=%.2f\n", g_txWorstFloating);
    s += StringFormat("max_layers=%d\n", g_txMaxLayers);
    s += StringFormat("day=%d\n", g_txDayKey);
+   s += StringFormat("day_blocked=%d\n", g_txDayBlocked ? 1 : 0);
    s += StringFormat("day_start=%.2f\n", g_txDayStartEquity);
    // a bar whose pass is still waiting for its data, or for its entry window, is offered again after a restart
    bool pending = g_txInBarPass && ((g_txBarMiss && g_txBarActions == 0) || (g_txBarEntryDeferred && g_txBarOpens == 0));
@@ -800,6 +841,7 @@ void TxLoadState()
       else if(k == "worst_floating") g_txWorstFloating = StringToDouble(v);
       else if(k == "max_layers")     g_txMaxLayers = (int)StringToInteger(v);
       else if(k == "day")            g_txDayKey = (int)StringToInteger(v);
+      else if(k == "day_blocked")    g_txDayBlocked = (StringToInteger(v) != 0);
       else if(k == "day_start")      g_txDayStartEquity = StringToDouble(v);
       else if(k == "last_bar")       g_txLastBarTime = (datetime)StringToInteger(v);
       else if(k == "sig")
@@ -860,6 +902,60 @@ void TxLoadState()
 //| Live statistics from the deal history (matched by position id,   |
 //| so SL/TP deals generated by the server are counted correctly)    |
 //+------------------------------------------------------------------+
+struct TxEntryPool
+{
+   double volume;
+   double cost;
+   double price;
+   datetime opened;
+};
+
+struct TxExitPart
+{
+   double volume;
+   double cost;
+   double price;
+   datetime opened;
+};
+
+// Consume entry commission/fees pro rata from the outstanding position. Both the dashboard
+// and the exit-deal journal use this chronological allocation; INOUT first closes then reverses.
+bool TxAllocateDeal(const ulong ticket, TxEntryPool &pool, TxExitPart &exit)
+{
+   ZeroMemory(exit);
+   long side = HistoryDealGetInteger(ticket, DEAL_TYPE);
+   if(side != DEAL_TYPE_BUY && side != DEAL_TYPE_SELL) return false;
+   long entry = HistoryDealGetInteger(ticket, DEAL_ENTRY);
+   double volume = HistoryDealGetDouble(ticket, DEAL_VOLUME);
+   if(volume <= 0) return false;
+   double cost = HistoryDealGetDouble(ticket, DEAL_COMMISSION) + HistoryDealGetDouble(ticket, DEAL_FEE);
+   double price = HistoryDealGetDouble(ticket, DEAL_PRICE);
+   datetime time = (datetime)HistoryDealGetInteger(ticket, DEAL_TIME);
+   if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY || entry == DEAL_ENTRY_INOUT)
+   {
+      exit.volume = entry == DEAL_ENTRY_INOUT ? MathMin(volume, pool.volume) : volume;
+      double fraction = pool.volume > 0 ? MathMin(1.0, exit.volume / pool.volume) : 0.0;
+      exit.cost = pool.cost * fraction + cost * exit.volume / volume;
+      exit.price = pool.price;
+      exit.opened = pool.opened;
+      pool.cost *= 1.0 - fraction;
+      pool.volume = MathMax(0.0, pool.volume - exit.volume);
+      if(pool.volume < 1e-9) ZeroMemory(pool);
+   }
+   if(entry == DEAL_ENTRY_IN || entry == DEAL_ENTRY_INOUT)
+   {
+      double added = volume - exit.volume;
+      if(added > 1e-9)
+      {
+         if(pool.volume == 0) pool.opened = time;
+         pool.price = (pool.price * pool.volume + price * added) / (pool.volume + added);
+         pool.volume += added;
+         pool.cost += cost * added / volume;
+      }
+   }
+   return exit.volume > 0;
+}
+
 void TxLoadLiveStats()
 {
    double realized = 0.0, gp = 0.0, gl = 0.0, dayRealized = 0.0;
@@ -876,7 +972,8 @@ void TxLoadLiveStats()
       if(tk == 0) continue;
       if((ulong)HistoryDealGetInteger(tk, DEAL_MAGIC) != InpMagicNumber) continue;
       if(HistoryDealGetString(tk, DEAL_SYMBOL) != _Symbol) continue;
-      if(HistoryDealGetInteger(tk, DEAL_ENTRY) != DEAL_ENTRY_IN) continue;
+      long entry = HistoryDealGetInteger(tk, DEAL_ENTRY);
+      if(entry != DEAL_ENTRY_IN && entry != DEAL_ENTRY_INOUT) continue;
       int m = ArraySize(ids);
       ArrayResize(ids, m + 1, 256);
       ids[m] = HistoryDealGetInteger(tk, DEAL_POSITION_ID);
@@ -885,6 +982,9 @@ void TxLoadLiveStats()
    if(idCount > 0)
    {
       ArraySort(ids);
+      TxEntryPool pools[];
+      ArrayResize(pools, idCount);
+      for(int k = 0; k < idCount; ++k) ZeroMemory(pools[k]);
       datetime dayStart = TxServerDayStart();
       for(int i = 0; i < n; i++)
       {
@@ -896,11 +996,12 @@ void TxLoadLiveStats()
          if(at < 0 || at >= idCount || ids[at] != pid) continue;
          double net = HistoryDealGetDouble(tk, DEAL_PROFIT) + HistoryDealGetDouble(tk, DEAL_SWAP)
                     + HistoryDealGetDouble(tk, DEAL_COMMISSION) + HistoryDealGetDouble(tk, DEAL_FEE);
-         long entry = HistoryDealGetInteger(tk, DEAL_ENTRY);
          datetime dt = (datetime)HistoryDealGetInteger(tk, DEAL_TIME);
          realized += net;
          if(dt >= dayStart) dayRealized += net;
-         if(entry == DEAL_ENTRY_IN) continue;
+         TxExitPart exit;
+         if(!TxAllocateDeal(tk, pools[at], exit)) continue;
+         net = HistoryDealGetDouble(tk, DEAL_PROFIT) + HistoryDealGetDouble(tk, DEAL_SWAP) + exit.cost;
          trades++;
          if(net > 0.0) { wins++; gp += net; }
          else gl += -net;
@@ -1012,6 +1113,7 @@ bool TxSpreadOk()
 //--- All guards a strategy must pass before opening or adding a position (TxOpen enforces it too)
 bool TxCanEnter()
 {
+   if(g_txLive && g_txStatsDirty) { TxLoadLiveStats(); if(g_txStatsDirty) { TxLogBlockOnce("waiting for deal history"); return false; } }
    if(g_txHalted)            { TxLogBlockOnce("kill switch engaged"); return false; }
    if(g_txDayBlocked)        { TxLogBlockOnce("daily loss breaker"); return false; }
    if(!TxEntryWindowOpen())  { TxLogBlockOnce("outside the entry window (session / weekend guard)"); TxDeferBarEntry(); return false; }
@@ -1050,8 +1152,8 @@ double TxNormalizeLots(const double rawLots)
    return NormalizeDouble(v, volDigits);
 }
 
-//--- Lots that lose InpRiskPct of strategy equity if price travels stopDistance against us.
-//--- Returns 0 (skip the trade) when even the minimum lot would risk more than twice the budget.
+//--- Lots that lose at most InpRiskPct of strategy equity if price travels stopDistance against us.
+//--- Returns 0 (skip the trade) when even the minimum lot would exceed the configured risk budget.
 double TxLotsForRisk(const double stopDistance)
 {
    if(InpSizingMode == TX_SIZE_FIXED)
@@ -1068,12 +1170,36 @@ double TxLotsForRisk(const double stopDistance)
       return 0.0;
    double raw = riskMoney / lossPerLot;
    double minVol = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   if(raw < minVol && minVol * lossPerLot > riskMoney * 2.0)
+   if(minVol <= 0.0) minVol = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(minVol <= 0.0) minVol = 0.01;
+   if(raw < minVol - 1e-9 || minVol * lossPerLot > riskMoney + 1e-9)
    {
       TxLogBlockOnce("stop is too wide for the risk budget at the minimum lot");
       return 0.0;
    }
    return TxNormalizeLots(raw);
+}
+
+//--- Shadow margin estimation for one order (account currency)
+double TxShadowCalcMargin(const int dir, const double lots, const double price)
+{
+   if(lots <= 0.0 || price <= 0.0) return 0.0;
+   double margin = 0.0;
+   ENUM_ORDER_TYPE ot = (dir > 0) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   if(OrderCalcMargin(ot, _Symbol, lots, price, margin) && margin > 0.0 && MathIsValidNumber(margin))
+      return margin;
+   long lev = AccountInfoInteger(ACCOUNT_LEVERAGE);
+   if(lev <= 0) lev = 100;
+   double notional = TxMoneyPerLot(price) * lots;
+   return (notional > 0.0) ? (notional / (double)lev) : 0.0;
+}
+
+double TxShadowUsedMargin()
+{
+   double total = 0.0;
+   for(int i = 0; i < ArraySize(g_txBook); i++)
+      total += TxShadowCalcMargin(g_txBook[i].dir, g_txBook[i].lots, g_txBook[i].price);
+   return total;
 }
 
 //--- Keep stops on the right side of the market and outside the broker's stop level
@@ -1126,6 +1252,93 @@ void TxShadowSettle(const int idx, const double exitPrice, const string reason)
    TxRemoveBookIndex(idx);
 }
 
+//--- Live requests the server accepted without confirming them yet (TRADE_RETCODE_PLACED / partial fills).
+//--- Nothing is sent again for a request in flight. A request the terminal cannot account for after
+//--- TX_PENDING_WAIT_SEC (neither working at the server nor in its history) is looked up once more in a freshly
+//--- selected recent history and then forgotten with one log line, so a lost answer never blocks a close (or the
+//--- kill switch / session flatten) forever. A request still working at the server is waited for, up to
+//--- 20 x TX_PENDING_WAIT_SEC: sending it again could not help and could double it.
+void TxRememberOrder(const ulong order, const ulong closingTicket)
+{
+   if(order == 0) return;
+   int n = ArraySize(g_txPending);
+   ArrayResize(g_txPending, n + 1);
+   g_txPending[n].order = order;
+   g_txPending[n].closingTicket = closingTicket;
+   g_txPending[n].since = TimeLocal();
+   g_txPending[n].placedAt = TimeCurrent();
+   g_txPending[n].warned = false;
+}
+
+//--- The order has left the active list and the history shows it in a final state
+bool TxOrderFinal(const ulong order)
+{
+   if(!HistoryOrderSelect(order))
+      return false;
+   long state = HistoryOrderGetInteger(order, ORDER_STATE);
+   return (state == ORDER_STATE_FILLED || state == ORDER_STATE_CANCELED ||
+           state == ORDER_STATE_REJECTED || state == ORDER_STATE_EXPIRED);
+}
+
+//--- Select the recent history again (the terminal may not have loaded it) and look the order up there
+bool TxOrderInRecentHistory(const ulong order, const datetime placedAt)
+{
+   datetime from = (placedAt > 3600) ? (datetime)((long)placedAt - 3600) : (datetime)0;
+   if(!HistorySelect(from, TimeCurrent() + 86400))
+      return false;
+   for(int i = HistoryOrdersTotal() - 1; i >= 0; --i)
+      if(HistoryOrderGetTicket(i) == order)
+         return true;
+   return false;
+}
+
+bool TxAwaitingOrder(const ulong closingTicket)
+{
+   bool waiting = false;
+   for(int i = ArraySize(g_txPending) - 1; i >= 0; --i)
+   {
+      ulong order = g_txPending[i].order;
+      bool active = OrderSelect(order);
+      if(!active && TxOrderFinal(order))
+      {
+         ArrayRemove(g_txPending, i, 1);
+         continue;
+      }
+      long age = (long)TimeLocal() - (long)g_txPending[i].since;
+      string what = (g_txPending[i].closingTicket == 0) ? "open"
+                    : StringFormat("close of #%I64u", g_txPending[i].closingTicket);
+      if(age >= TX_PENDING_WAIT_SEC)
+      {
+         if(!active)
+         {
+            bool known = TxOrderInRecentHistory(order, g_txPending[i].placedAt);
+            if(!known)
+               PrintFormat("[TX %s] order %I64u (%s) unconfirmed after %I64d s and not in the history: marker dropped",
+                           TX_STRATEGY_ID, order, what, age);
+            g_txStatsDirty = true;
+            ArrayRemove(g_txPending, i, 1);
+            continue;
+         }
+         if(age >= 20L * TX_PENDING_WAIT_SEC)
+         {
+            PrintFormat("[TX %s] order %I64u (%s) still working at the server after %I64d s: marker dropped",
+                        TX_STRATEGY_ID, order, what, age);
+            g_txStatsDirty = true;
+            ArrayRemove(g_txPending, i, 1);
+            continue;
+         }
+         if(!g_txPending[i].warned)
+         {
+            g_txPending[i].warned = true;
+            PrintFormat("[TX %s] order %I64u (%s) still working at the server after %I64d s: waiting for it",
+                        TX_STRATEGY_ID, order, what, age);
+         }
+      }
+      if(g_txPending[i].closingTicket == closingTicket) waiting = true;
+   }
+   return waiting;
+}
+
 //--- Open one position at market. Enforces TxCanEnter(). reason becomes the order comment (31 chars max).
 //--- sl / tp are absolute prices, 0 = none. Returns false when blocked or rejected.
 bool TxOpen(const int dir, const double rawLots, double sl, double tp, const string reason)
@@ -1143,10 +1356,28 @@ bool TxOpen(const int dir, const double rawLots, double sl, double tp, const str
       return false;
    double price = (dir > 0) ? ask : bid;
    TxSanitizeStops(dir, price, sl, tp);
+   // Enforce risk budget AFTER stop sanitization so broker min-stop / spread widening never oversizes the trade
+   if(InpSizingMode == TX_SIZE_RISK_PCT && sl > 0.0)
+   {
+      double actualStopDist = MathAbs(price - sl);
+      double maxRiskLots = TxLotsForRisk(actualStopDist);
+      if(maxRiskLots <= 0.0)
+      {
+         TxLogBlockOnce("sanitized stop exceeds risk budget at minimum lot");
+         return false;
+      }
+      if(maxRiskLots < lots - 1e-9)
+         lots = maxRiskLots;
+   }
    string comment = StringSubstr(reason, 0, 31);
 
    if(g_txLive)
    {
+      if(TxAwaitingOrder(0))
+      {
+         TxLogBlockOnce("an earlier open request is not confirmed yet");
+         return false;
+      }
       bool sent = (dir > 0) ? g_txTrade.Buy(lots, _Symbol, 0.0, sl, tp, comment)
                             : g_txTrade.Sell(lots, _Symbol, 0.0, sl, tp, comment);
       uint rc = g_txTrade.ResultRetcode();
@@ -1156,12 +1387,30 @@ bool TxOpen(const int dir, const double rawLots, double sl, double tp, const str
                      lots, rc, g_txTrade.ResultRetcodeDescription());
          return false;
       }
+      if(rc == TRADE_RETCODE_PLACED || rc == TRADE_RETCODE_DONE_PARTIAL)
+         TxRememberOrder(g_txTrade.ResultOrder(), 0);
+      if(rc == TRADE_RETCODE_PLACED || g_txTrade.ResultVolume() <= 0.0)
+      {
+         g_txBarActions++;
+         g_txBarOpens++;
+         return true;  // accepted request; DEAL_ADD publishes the eventual fill and its actual volume
+      }
+      lots = g_txTrade.ResultVolume();
       if(g_txTrade.ResultPrice() > 0.0)
          price = g_txTrade.ResultPrice();
       g_txStatsDirty = true;
    }
    else
    {
+      // Enforce virtual free margin so Shadow mode cannot accumulate unbounded exposure beyond allocated equity
+      double eq = TxEquity();
+      double reqMargin = TxShadowCalcMargin(dir, lots, price);
+      double freeMargin = eq - TxShadowUsedMargin();
+      if(eq <= 0.0 || (reqMargin > 0.0 && freeMargin < reqMargin - 1e-6))
+      {
+         TxLogBlockOnce("shadow insufficient free margin");
+         return false;
+      }
       int n = ArraySize(g_txBook);
       ArrayResize(g_txBook, n + 1, 16);
       g_txBook[n].ticket  = g_txNextShadowTicket++;
@@ -1178,8 +1427,8 @@ bool TxOpen(const int dir, const double rawLots, double sl, double tp, const str
    g_txBarActions++;
    g_txBarOpens++;
    ulong tk = g_txLive ? g_txTrade.ResultOrder() : 0;   // hedging: a position carries its opening order's ticket
-   TxRecordSignal(dir > 0 ? "OPEN_LONG" : "OPEN_SHORT", price, lots, sl, tp, reason,
-                  g_txLive ? tk : g_txNextShadowTicket - 1);
+   if(!g_txLive)
+      TxRecordSignal(dir > 0 ? "OPEN_LONG" : "OPEN_SHORT", price, lots, sl, tp, reason, g_txNextShadowTicket - 1);
    if(g_txLive && tk != 0
       && (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
    {
@@ -1225,7 +1474,19 @@ bool TxCloseIndex(const int idx, const string reason)
       if(TimeLocal() < g_txNextCloseTry)
          return false;                          // a close was just rejected: do not hammer the server every tick
       TxPos p = g_txBook[idx];
-      if(!g_txTrade.PositionClose(p.ticket, (ulong)InpSlippagePoints))
+      if(TxAwaitingOrder(p.ticket)) return false;
+      // re-verify before (re)sending: a position that is already gone (its stop, an earlier close whose answer
+      // was lost, a manual close) is never closed twice. The next book refresh drops it.
+      if(!PositionSelectByTicket(p.ticket))
+      {
+         PrintFormat("[TX %s] close of #%I64u not sent: the terminal does not list the position (already closed?)",
+                     TX_STRATEGY_ID, p.ticket);
+         g_txStatsDirty = true;
+         return false;
+      }
+      bool sent = g_txTrade.PositionClose(p.ticket, (ulong)InpSlippagePoints);
+      uint rc = g_txTrade.ResultRetcode();
+      if(!sent || (rc != TRADE_RETCODE_DONE && rc != TRADE_RETCODE_DONE_PARTIAL && rc != TRADE_RETCODE_PLACED))
       {
          PrintFormat("[TX %s] close ticket=%I64u failed: retcode=%u %s", TX_STRATEGY_ID, p.ticket,
                      g_txTrade.ResultRetcode(), g_txTrade.ResultRetcodeDescription());
@@ -1233,8 +1494,16 @@ bool TxCloseIndex(const int idx, const string reason)
             g_txNextCloseTry = TimeLocal() + 5;
          return false;
       }
-      double px = (g_txTrade.ResultPrice() > 0.0) ? g_txTrade.ResultPrice() : (p.dir > 0 ? TxBid() : TxAsk());
-      TxRecordSignal(p.dir > 0 ? "CLOSE_LONG" : "CLOSE_SHORT", px, p.lots, p.sl, p.tp, reason, p.ticket);
+      if(rc == TRADE_RETCODE_PLACED || rc == TRADE_RETCODE_DONE_PARTIAL)
+         TxRememberOrder(g_txTrade.ResultOrder(), p.ticket);
+      if(rc == TRADE_RETCODE_PLACED || g_txTrade.ResultVolume() <= 0.0) return false;
+      if(g_txTrade.ResultVolume() < p.lots - 1e-9)
+      {
+         g_txBook[idx].lots = p.lots - g_txTrade.ResultVolume();
+         g_txStatsDirty = true;
+         g_txBarActions++;
+         return false;  // outstanding volume remains open
+      }
       TxRemoveBookIndex(idx);
       g_txStatsDirty = true;
       g_txBarActions++;
@@ -1282,8 +1551,17 @@ bool TxModifyIndex(const int idx, double sl, double tp)
       return true;
    if(g_txLive)
    {
-      if(!g_txTrade.PositionModify(g_txBook[idx].ticket, sl, tp))
+      bool sent = g_txTrade.PositionModify(g_txBook[idx].ticket, sl, tp);
+      uint rc = g_txTrade.ResultRetcode();
+      if(!sent || (rc != TRADE_RETCODE_DONE && rc != TRADE_RETCODE_NO_CHANGES))
+      {
+         PrintFormat("[TX %s] modify ticket=%I64u failed: retcode=%u %s", TX_STRATEGY_ID, g_txBook[idx].ticket,
+                     rc, g_txTrade.ResultRetcodeDescription());
          return false;
+      }
+      if(rc == TRADE_RETCODE_NO_CHANGES &&
+         (!PositionSelectByTicket(g_txBook[idx].ticket) || MathAbs(PositionGetDouble(POSITION_SL) - sl) >= TxPoint() * 0.5 ||
+          MathAbs(PositionGetDouble(POSITION_TP) - tp) >= TxPoint() * 0.5)) return false;
    }
    g_txBook[idx].sl = sl;
    g_txBook[idx].tp = tp;
@@ -1346,6 +1624,41 @@ void TxShadowProcessStops()
       {
          if(g_txBook[i].sl > 0.0 && ask >= g_txBook[i].sl)       { TxShadowSettle(i, ask, "SL"); changed = true; }
          else if(g_txBook[i].tp > 0.0 && ask <= g_txBook[i].tp)  { TxShadowSettle(i, g_txBook[i].tp, "TP"); changed = true; }
+      }
+   }
+   // Shadow margin-level stop-out simulation (liquidates worst-losing position first until margin level recovers)
+   if(ArraySize(g_txBook) > 0)
+   {
+      TxRefreshBook();
+      double soLevel = AccountInfoDouble(ACCOUNT_MARGIN_SO_SO);
+      long   soMode  = AccountInfoInteger(ACCOUNT_MARGIN_SO_MODE);
+      if(soLevel <= 0.0 && soMode != ACCOUNT_STOPOUT_MODE_MONEY) soLevel = 50.0;
+      while(ArraySize(g_txBook) > 0)
+      {
+         double eq = TxEquity();
+         double usedMargin = TxShadowUsedMargin();
+         bool stopOut = false;
+         if(eq <= 0.0)
+            stopOut = true;
+         else if(usedMargin > 0.0)
+         {
+            if(soMode == ACCOUNT_STOPOUT_MODE_MONEY)
+               stopOut = (eq <= soLevel);
+            else
+               stopOut = ((eq / usedMargin) * 100.0 <= soLevel);
+         }
+         if(!stopOut) break;
+         int worstIdx = 0;
+         double worstPnl = g_txBook[0].profit + g_txBook[0].swap;
+         for(int j = 1; j < ArraySize(g_txBook); j++)
+         {
+            double pnl = g_txBook[j].profit + g_txBook[j].swap;
+            if(pnl < worstPnl) { worstPnl = pnl; worstIdx = j; }
+         }
+         double exitPx = (g_txBook[worstIdx].dir > 0) ? bid : ask;
+         TxShadowSettle(worstIdx, exitPx, "STOP_OUT");
+         changed = true;
+         TxRefreshBook();
       }
    }
    if(changed) TxSaveState();
@@ -1442,6 +1755,7 @@ void TxUpdateRisk()
       {
          g_txDayBlocked = true;
          PrintFormat("[TX %s] daily loss breaker: %.2f%% today, no new entries until tomorrow.", TX_STRATEGY_ID, dayPct);
+         TxSaveState();
       }
    }
 }
@@ -1638,12 +1952,22 @@ bool TxInit()
       g_txLive = (InpRunMode != TX_RUN_SHADOW) && accountOk && (virtualMoney || InpAllowLiveTrading);
    }
 
+#ifndef TX_ALLOW_NETTING
+   if(g_txLive && (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+   {
+      PrintFormat("[TX %s] REFUSING LIVE START: account %I64d is not in hedging mode (margin_mode=%I64d). Multi-strategy / multi-layer strategies require a hedging account.",
+                  TX_STRATEGY_ID, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoInteger(ACCOUNT_MARGIN_MODE));
+      return false;
+   }
+#endif
+
    g_txTrade.SetExpertMagicNumber(InpMagicNumber);
    g_txTrade.SetDeviationInPoints((ulong)InpSlippagePoints);
    g_txTrade.SetTypeFillingBySymbol(_Symbol);
    g_txTrade.LogLevel(LOG_LEVEL_ERRORS);
 
    ArrayResize(g_txBook, 0, 16);
+   ArrayResize(g_txPending, 0);
    g_txHalted = false; g_txHaltReason = ""; g_txDayBlocked = false;
    g_txRealized = 0.0; g_txGrossProfit = 0.0; g_txGrossLoss = 0.0; g_txTrades = 0; g_txWins = 0;
    g_txDayRealized = 0.0; g_txDayTrades = 0; g_txDayWins = 0;
@@ -1668,6 +1992,7 @@ bool TxInit()
    if(g_txDayKey != TxServerDayKey())
    {
       g_txDayKey = TxServerDayKey();
+      g_txDayBlocked = false;
       g_txDayStartEquity = TxEquity();
    }
    if(g_txDayStartEquity <= 0.0) g_txDayStartEquity = TxEquity();
@@ -1681,8 +2006,6 @@ bool TxInit()
                TxAccountModeLabel(), AccountInfoInteger(ACCOUNT_LOGIN), InpAllocatedCapital, TX_CORE_VERSION);
    if(!g_txLive && !TxIsTester() && InpRunMode != TX_RUN_SHADOW)
       PrintFormat("[TX %s] REAL account lock is ON: running in SHADOW mode, no real orders will be sent.", TX_STRATEGY_ID);
-   if(g_txLive && (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
-      PrintFormat("[TX %s] warning: account is not in hedging mode; multi-layer strategies will be netted.", TX_STRATEGY_ID);
    g_txInitDone = true;
    TxWriteTelemetry();
    return true;
@@ -1829,9 +2152,7 @@ void TxOnTimer()
 //--- including the ones closed by the server (SL / TP / stop-out) or by hand
 void TxOnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
 {
-   if(!g_txLive)
-      return;
-   if(trans.type != TRADE_TRANSACTION_DEAL_ADD || trans.deal == 0)
+   if(!g_txLive || trans.type != TRADE_TRANSACTION_DEAL_ADD || trans.deal == 0)
       return;
    if(TxIsTester())
    {
@@ -1845,34 +2166,46 @@ void TxOnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeReques
       return;
    g_txStatsDirty = true;
    long entry = HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
-   if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT && entry != DEAL_ENTRY_OUT_BY)
-      return;
+   long type = HistoryDealGetInteger(trans.deal, DEAL_TYPE);
+   if(type != DEAL_TYPE_BUY && type != DEAL_TYPE_SELL) return;
    long pid = HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
    bool ours = ((ulong)HistoryDealGetInteger(trans.deal, DEAL_MAGIC) == InpMagicNumber);
-   double entryPrice = 0.0;
-   datetime entryTime = 0;
-   if(HistorySelectByPosition(pid))
+   double volume = HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
+   double price = HistoryDealGetDouble(trans.deal, DEAL_PRICE);
+   double sl = HistoryDealGetDouble(trans.deal, DEAL_SL), tp = HistoryDealGetDouble(trans.deal, DEAL_TP);
+   string comment = HistoryDealGetString(trans.deal, DEAL_COMMENT);
+   if(entry == DEAL_ENTRY_IN)
    {
-      for(int i = 0; i < HistoryDealsTotal(); i++)
+      if(ours)
       {
-         ulong tk = HistoryDealGetTicket(i);
-         if(tk == 0 || HistoryDealGetInteger(tk, DEAL_ENTRY) != DEAL_ENTRY_IN) continue;
-         if((ulong)HistoryDealGetInteger(tk, DEAL_MAGIC) == InpMagicNumber) ours = true;
-         entryPrice = HistoryDealGetDouble(tk, DEAL_PRICE);
-         entryTime  = (datetime)HistoryDealGetInteger(tk, DEAL_TIME);
-         break;
+         TxRecordSignal(type == DEAL_TYPE_BUY ? "OPEN_LONG" : "OPEN_SHORT", price, volume, sl, tp, comment, (ulong)pid);
+         TxSaveState();
       }
-   }
-   if(!ours || !HistoryDealSelect(trans.deal))
       return;
+   }
+   if(!HistorySelectByPosition(pid)) return;
+   TxEntryPool pool = {};
+   TxExitPart exit = {};
+   bool found = false;
+   for(int i = 0; i < HistoryDealsTotal(); ++i)
+   {
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk == 0) continue;
+      long kind = HistoryDealGetInteger(tk, DEAL_ENTRY);
+      if((kind == DEAL_ENTRY_IN || kind == DEAL_ENTRY_INOUT) &&
+         (ulong)HistoryDealGetInteger(tk, DEAL_MAGIC) == InpMagicNumber) ours = true;
+      TxAllocateDeal(tk, pool, exit);
+      if(tk == trans.deal) { found = true; break; }
+   }
+   if(!ours || !found || !HistoryDealSelect(trans.deal)) return;
    TxPos p;
    p.ticket  = (ulong)pid;
    p.dir     = (HistoryDealGetInteger(trans.deal, DEAL_TYPE) == DEAL_TYPE_SELL) ? 1 : -1; // a sell deal closes a long
-   p.lots    = HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
-   p.price   = entryPrice;
+   p.lots    = exit.volume;
+   p.price   = exit.price;
    p.sl      = HistoryDealGetDouble(trans.deal, DEAL_SL);
    p.tp      = HistoryDealGetDouble(trans.deal, DEAL_TP);
-   p.time    = entryTime;
+   p.time    = exit.opened;
    p.profit  = 0.0;
    p.swap    = 0.0;
    p.comment = "";
@@ -1881,12 +2214,16 @@ void TxOnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeReques
    string why = (reason == DEAL_REASON_SL) ? "SL" : (reason == DEAL_REASON_TP) ? "TP"
               : (reason == DEAL_REASON_SO) ? "STOP_OUT"
               : (reason == DEAL_REASON_EXPERT) ? HistoryDealGetString(trans.deal, DEAL_COMMENT) : "MANUAL";
-   TxJournalTrade(p, exitPrice, HistoryDealGetDouble(trans.deal, DEAL_PROFIT),
-                  HistoryDealGetDouble(trans.deal, DEAL_COMMISSION) + HistoryDealGetDouble(trans.deal, DEAL_FEE),
-                  HistoryDealGetDouble(trans.deal, DEAL_SWAP), why);
-   // closes sent by this EA already recorded their signal in TxCloseIndex
-   if(reason != DEAL_REASON_EXPERT)
+   if(exit.volume > 0)
+   {
+      TxJournalTrade(p, exitPrice, HistoryDealGetDouble(trans.deal, DEAL_PROFIT), exit.cost,
+                     HistoryDealGetDouble(trans.deal, DEAL_SWAP), why, (datetime)HistoryDealGetInteger(trans.deal, DEAL_TIME));
       TxRecordSignal(p.dir > 0 ? "CLOSE_LONG" : "CLOSE_SHORT", exitPrice, p.lots, p.sl, p.tp, why, p.ticket);
+   }
+   if(entry == DEAL_ENTRY_INOUT && volume - exit.volume > 1e-9)
+      TxRecordSignal(type == DEAL_TYPE_BUY ? "OPEN_LONG" : "OPEN_SHORT", price, volume - exit.volume,
+                     sl, tp, comment, (ulong)pid);
+   TxSaveState();
 }
 
 #endif // __TX_CORE_MQH__

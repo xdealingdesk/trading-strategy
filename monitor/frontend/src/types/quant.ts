@@ -31,6 +31,8 @@ export interface PortfolioOverviewDto {
   totalSwapPaid: number;
   zeroSwapViolations: number;
   updatedAtUtc: string;
+  /** Strategies left out of the today figures (no day-start baseline yet, or an incomplete snapshot). */
+  todayPnlUnavailableCount?: number;
 }
 
 export interface StrategySummaryDto {
@@ -66,6 +68,16 @@ export interface StrategySummaryDto {
   zeroOvernightCompliant: boolean;
   sparkline: number[];
   lastUpdatedUtc: string;
+  realizedProfit?: number | null;
+  accountTradeMode?: string;
+  accountCurrency?: string;
+  todayPnlAvailable?: boolean;
+  /** Account, positions and deal history were all read successfully this round. */
+  snapshotComplete?: boolean;
+  /** Net P&L of round trips closed since 00:00 UTC (part of todayPnl). */
+  todayRealizedPnl?: number;
+  /** Equity the today return is measured against; 0 when unknown. */
+  todayBaseEquity?: number;
 }
 
 export interface EquityPointDto {

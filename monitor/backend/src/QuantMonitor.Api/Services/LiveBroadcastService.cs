@@ -28,7 +28,7 @@ public sealed class LiveBroadcastService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await snapshotRepository.InitializeAsync(stoppingToken);
-        drawdowns.Seed(await snapshotRepository.LoadDrawdownMarksAsync(stoppingToken));
+        drawdowns.Seed(await snapshotRepository.LoadDrawdownMarksDetailedAsync(stoppingToken));
         var intervalMs = Math.Clamp(options.Value.TickIntervalMs, 1000, 30_000);
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(intervalMs));
 
@@ -52,7 +52,7 @@ public sealed class LiveBroadcastService(
                 if (DateTimeOffset.UtcNow - _lastSnapshotWriteUtc >= TimeSpan.FromMinutes(5))
                 {
                     await snapshotRepository.SaveSnapshotsAsync(snapshot.Strategies, stoppingToken);
-                    await snapshotRepository.SaveDrawdownMarksAsync(drawdowns.Snapshot(), stoppingToken);
+                    await snapshotRepository.SaveDrawdownMarksAsync(drawdowns.SnapshotDetailed(), stoppingToken);
                     _lastSnapshotWriteUtc = DateTimeOffset.UtcNow;
                 }
             }

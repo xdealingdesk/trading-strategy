@@ -148,26 +148,51 @@ public sealed partial class TradingEngine
                 MirrorLeaderExit = origin?.MirrorLeaderExit ?? false
             };
 
-            account.Balance -= commission;
-            account.TotalCommission += commission;
-            if (isLong)
-            {
-                account.LongTrades++;
-                account.LongLots += lots;
-            }
-            else
-            {
-                account.ShortTrades++;
-                account.ShortLots += lots;
-            }
+            var prevBalance = account.Balance;
+            var prevCommission = account.TotalCommission;
+            var prevLongTrades = account.LongTrades;
+            var prevLongLots = account.LongLots;
+            var prevShortTrades = account.ShortTrades;
+            var prevShortLots = account.ShortLots;
+            var prevPeak = account.PeakEquity;
+            var prevMaxDd = account.MaxDrawdownPct;
 
-            _db.InTransaction(() =>
+            try
             {
-                position.PositionId = _store.NextId(origin?.CopyTaskId is null ? "TX" : "CP");
-                _store.AddPosition(account, position);
-                TrackDrawdown(account);
-                _store.SaveAccount(account);
-            });
+                _db.InTransaction(() =>
+                {
+                    account.Balance -= commission;
+                    account.TotalCommission += commission;
+                    if (isLong)
+                    {
+                        account.LongTrades++;
+                        account.LongLots += lots;
+                    }
+                    else
+                    {
+                        account.ShortTrades++;
+                        account.ShortLots += lots;
+                    }
+
+                    position.PositionId = _store.NextId(origin?.CopyTaskId is null ? "TX" : "CP");
+                    _store.AddPosition(account, position);
+                    TrackDrawdown(account);
+                    _store.SaveAccount(account);
+                });
+            }
+            catch
+            {
+                account.Balance = prevBalance;
+                account.TotalCommission = prevCommission;
+                account.LongTrades = prevLongTrades;
+                account.LongLots = prevLongLots;
+                account.ShortTrades = prevShortTrades;
+                account.ShortLots = prevShortLots;
+                account.PeakEquity = prevPeak;
+                account.MaxDrawdownPct = prevMaxDd;
+                account.Positions.Remove(position);
+                throw;
+            }
             _rankingAt = DateTimeOffset.MinValue;
 
             Enqueue(new PaperFillEvent(
@@ -423,7 +448,7 @@ public sealed partial class TradingEngine
             WinRatePct: account.ClosedCount > 0 ? Math.Round(account.WinCount * 100.0 / account.ClosedCount, 1) : 0,
             ProfitFactor: ProfitFactor(account.GrossProfit, account.GrossLoss),
             TotalCommissionPaid: Math.Round(account.TotalCommission, 2),
-            TotalSwapPaid: Math.Round(-account.TotalSwap, 2),
+            TotalSwapPaid: Math.Round(-account.TotalSwap, 2) is var swapPaid && swapPaid == 0 ? 0.0 : swapPaid,
             ZeroOvernightDefault: profile.ZeroOvernightDefault,
             OpenPositionsCount: account.Positions.Count,
             ClosedTradesCount: account.ClosedCount,

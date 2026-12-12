@@ -18,8 +18,11 @@ strategy(
 
 // ============================================================================
 // STRATEGY 1 (TRADITIONAL): SuperTrend(14,3) + EMA50/200 Regime — CFD Intraday
-// Recommended Timeframe: 30m (WR ~48.0%, PF 1.285) or 15m (WR ~44.0%, PF 1.260)
-// Strict No-Overnight Flat before 22:00 UTC / NY 17:00 CFD Swap Rollover
+// Timeframe: 30m. Strict no-overnight: flat 16:30 New York (Friday 15:30), before the 17:00 NY swap rollover.
+// Live orders come only from the TxCore EA mql5/Experts/TradingX/TX_GoldS1_EA.mq5 (XAUUSD M30, magic
+// 20262101), which follows this script on the same closed bars, the same session clock and the same
+// same-bar rule. Session inputs map to the EA's InpEntryStartHour, InpFlatUtcHour/Min,
+// InpFridayFlatUtcHour/Min and InpEntryStopMinutes.
 // ============================================================================
 
 grpCore = "1. 传统趋势核心参数 (SuperTrend + EMA50/200)"
@@ -30,12 +33,14 @@ emaSlowLen = input.int(200, "多空分界均线 (EMA200)", minval = 20, group = 
 allowLong  = input.bool(true, "允许做多 (Allow Long)", group = grpCore)
 allowShort = input.bool(true, "允许做空 (Allow Short)", group = grpCore)
 
-grpCfd = "2. CFD 不过夜避仓息时间窗 (UTC 严格日内平仓)"
-openUtcHour   = input.int(1, "允许开仓起始小时 (UTC, 避开0点宽点差)", minval = 0, maxval = 12, group = grpCfd)
-cutoffUtcHour = input.int(20, "停止新开仓小时 (UTC)", minval = 12, maxval = 21, group = grpCfd)
-flatUtcHour   = input.int(21, "强制全平小时 (UTC, 22:00为CFD过夜滚息)", minval = 18, maxval = 21, group = grpCfd)
-flatUtcMin    = input.int(30, "强制全平分钟 (UTC, 建议30m用30 / 1H用0)", minval = 0, maxval = 55, step = 5, group = grpCfd)
-slAtrGuard    = input.float(3.0, "MT5 端灾难硬止损参考 (x ATR14, 仅写入JSON)", minval = 1.0, maxval = 6.0, step = 0.5, group = grpCfd)
+grpCfd = "2. CFD 不过夜时间窗 (会话时钟 = 纽约时间 + 5h = 美国冬令时的 UTC, 夏令时自动提前 1 小时)"
+openUtcHour      = input.int(1, "允许开仓起始小时 (会话时钟, 1 = 纽约前一晚 20:00)", minval = 0, maxval = 12, group = grpCfd)
+flatUtcHour      = input.int(21, "周一至周四强制全平小时 (会话时钟, 21:30 = 纽约 16:30)", minval = 18, maxval = 21, group = grpCfd)
+flatUtcMin       = input.int(30, "周一至周四强制全平分钟 (按K线收盘时刻触发)", minval = 0, maxval = 55, step = 5, group = grpCfd)
+friFlatUtcHour   = input.int(20, "周五提前全平小时 (会话时钟, 20:30 = 纽约 15:30)", minval = 16, maxval = 21, group = grpCfd)
+friFlatUtcMin    = input.int(30, "周五提前全平分钟 (按K线收盘时刻触发)", minval = 0, maxval = 55, step = 5, group = grpCfd)
+entryStopMin     = input.int(90, "强平前多少分钟停止新开仓 (周一至周五, 90 = 周一至周四 20:00 / 周五 19:00)", minval = 0, maxval = 600, step = 30, group = grpCfd)
+slAtrGuard       = input.float(3.0, "灾难硬止损 (x ATR14, 回测与Webhook同步生效)", minval = 1.0, maxval = 6.0, step = 0.5, group = grpCfd)
 
 grpWh = "3. TradingView -> 本地 MT5 Webhook 鉴权"
 strategyId  = input.string("TRAD_ST_EMA", "策略唯一ID (映射 MT5 Magic 20262101)", group = grpWh)
@@ -53,40 +58,65 @@ bearRegime = close < emaSlow and emaFast < emaSlow
 flipLong  = stDir < 0 and stDir[1] > 0
 flipShort = stDir > 0 and stDir[1] < 0
 
-// === CFD Intraday Session Gate (UTC) ===
-int utcMins    = hour(time, "UTC") * 60 + minute(time, "UTC")
-int openMins   = openUtcHour * 60
-int cutoffMins = cutoffUtcHour * 60
-int flatMins   = flatUtcHour * 60 + flatUtcMin
+// === CFD Intraday Session Gate ===
+// Session clock = New York time + 5 h: UTC in US winter, one hour earlier in UTC during US daylight saving, so the
+// flatten stays 30 min before the 17:00 NY rollover all year. It is the TxCore EA's clock (TxSessionMinutes).
+// Evaluated on the bar's CLOSE time: the order fills at the next bar's open, the moment the EA acts on that bar.
+int  evalTime   = nz(time_close, time)
+int  sessTime   = evalTime + 5 * 3600000
+int  sessDow    = dayofweek(sessTime, "America/New_York")
+bool isFriday   = sessDow == dayofweek.friday
+bool isWeekend  = sessDow == dayofweek.saturday or sessDow == dayofweek.sunday
+int  sessMins   = hour(sessTime, "America/New_York") * 60 + minute(sessTime, "America/New_York")
+int  openMins   = openUtcHour * 60
+int  flatMins   = isFriday ? (friFlatUtcHour * 60 + friFlatUtcMin) : (flatUtcHour * 60 + flatUtcMin)
+int  cutoffMins = flatMins - entryStopMin
 
-bool allowEntry = utcMins >= openMins and utcMins < cutoffMins
-bool forceFlat  = utcMins >= flatMins or utcMins < 30
+bool allowEntry = not isWeekend and sessMins >= openMins and sessMins < cutoffMins
+bool forceFlat  = isWeekend or sessMins >= flatMins or sessMins < 30
 
+// Alerts / webhook payloads below are informational only: S1 orders are sent by the TxCore EA, never by TradingView.
 // Helper to construct deterministic idempotent Webhook JSON
 f_msg(string act, float slPx, float tpPx, string cmt) =>
     string eid = strategyId + "|" + syminfo.tickerid + "|" + timeframe.period + "|" + str.tostring(time) + "|" + act
     '{"secret":"' + webhookSec + '","event_id":"' + eid + '","strategy_id":"' + strategyId + '","action":"' + act + '","symbol":"' + syminfo.tickerid + '","tf":"' + timeframe.period + '","price":' + str.tostring(close) + ',"sl":' + str.tostring(slPx) + ',"tp":' + str.tostring(tpPx) + ',"vol_mult":1.0,"confidence":100,"no_overnight":true,"bar_time_ms":' + str.tostring(time) + ',"comment":"' + cmt + '"}'
 
 // === Execution Engine ===
+// Same-bar rule (identical in the EA): a close fills at the next bar's open, so strategy.position_size is still
+// non-zero on the bar that closes a position and the opposite entry below cannot fire on that bar. The next bar is
+// no flip bar, so that flip never opens a reversal.
+var float activeGuardSl = na
+
 if forceFlat
     if strategy.position_size > 0
         strategy.close("Long", comment = "EOD_FLAT", alert_message = f_msg("FLATTEN_EOD", 0.0, 0.0, "CFD_NoOvernight_Flat"))
     if strategy.position_size < 0
         strategy.close("Short", comment = "EOD_FLAT", alert_message = f_msg("FLATTEN_EOD", 0.0, 0.0, "CFD_NoOvernight_Flat"))
+    activeGuardSl := na
 else
     if flipLong
         if strategy.position_size < 0
             strategy.close("Short", comment = "ST_Flip_Long", alert_message = f_msg("CLOSE_SHORT", 0.0, 0.0, "ST_Flip_Long"))
         if allowLong and bullRegime and allowEntry and strategy.position_size == 0
             float guardSl = math.min(stLine, close - slAtrGuard * atr14)
+            activeGuardSl := guardSl
             strategy.entry("Long", strategy.long, comment = "ST_Long", alert_message = f_msg("ENTER_LONG", guardSl, 0.0, "ST_EMA_Long"))
+            strategy.exit("Long_GuardSL", "Long", stop = guardSl, comment = "Guard_SL", alert_message = f_msg("CLOSE_LONG", 0.0, 0.0, "Catastrophe_SL"))
 
     if flipShort
         if strategy.position_size > 0
             strategy.close("Long", comment = "ST_Flip_Short", alert_message = f_msg("CLOSE_LONG", 0.0, 0.0, "ST_Flip_Short"))
         if allowShort and bearRegime and allowEntry and strategy.position_size == 0
             float guardSl = math.max(stLine, close + slAtrGuard * atr14)
+            activeGuardSl := guardSl
             strategy.entry("Short", strategy.short, comment = "ST_Short", alert_message = f_msg("ENTER_SHORT", guardSl, 0.0, "ST_EMA_Short"))
+            strategy.exit("Short_GuardSL", "Short", stop = guardSl, comment = "Guard_SL", alert_message = f_msg("CLOSE_SHORT", 0.0, 0.0, "Catastrophe_SL"))
+
+    // Keep catastrophe protective stop active across subsequent bars until closed
+    if strategy.position_size > 0 and not na(activeGuardSl)
+        strategy.exit("Long_GuardSL", "Long", stop = activeGuardSl, comment = "Guard_SL", alert_message = f_msg("CLOSE_LONG", 0.0, 0.0, "Catastrophe_SL"))
+    if strategy.position_size < 0 and not na(activeGuardSl)
+        strategy.exit("Short_GuardSL", "Short", stop = activeGuardSl, comment = "Guard_SL", alert_message = f_msg("CLOSE_SHORT", 0.0, 0.0, "Catastrophe_SL"))
 
 // === Chart Overlays ===
 plot(stDir < 0 ? stLine : na, "SuperTrend Up", color = color.new(color.teal, 0), style = plot.style_linebr, linewidth = 2)

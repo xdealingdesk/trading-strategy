@@ -12,6 +12,7 @@ import {
   fmtProfitFactor,
   fmtRatio,
   fmtWinRate,
+  isBrokerTestGroup,
   profitFactorClass,
   strategyStatusMeta,
   tradeKey,
@@ -48,10 +49,13 @@ function metricCards(detail: StrategyDetailDto): MetricCard[] {
     },
     {
       label: '今日盈亏 (UTC)',
-      value: fmtUsd(s.todayPnl, true),
-      valueClass: pnlClass(s.todayPnl),
+      value: s.todayPnlAvailable === false ? '—' : fmtUsd(s.todayPnl, true),
+      valueClass: s.todayPnlAvailable === false ? 'text-[#757E80]' : pnlClass(s.todayPnl),
       sub: (
         <>
+          {s.todayPnlAvailable === false ? (
+            <span title="存在隔夜持仓且缺少今日日初净值基准，暂不估算今日盈亏">缺日初基准 · </span>
+          ) : null}
           浮动 <span className={pnlClass(s.floatingPnl)}>{fmtUsd(s.floatingPnl, true)}</span>
         </>
       ),
@@ -184,6 +188,7 @@ export const StrategyDetailView: React.FC<StrategyDetailViewProps> = ({
                 {summary.primarySymbol} · {summary.timeframe}
               </span>
               {summary.tag && <span className="rounded bg-[#23252C] px-2 py-0.5 text-[#C4CCCC]">{summary.tag}</span>}
+              {isBrokerTestGroup(summary.accountGroup) && <span className="tx-pill-yellow rounded px-2 py-0.5">券商测试组</span>}
               {isAdmin && (
                 <>
                   <span className="rounded bg-[#23252C] px-2 py-0.5 text-[#C4CCCC]">账号 {summary.accountLogin}</span>

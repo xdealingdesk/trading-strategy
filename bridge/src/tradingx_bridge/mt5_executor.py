@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
-from tradingview_mcp.bridge.models import BridgeConfig, ExecutionResult, StrategySpec, TradingViewSignal
-from tradingview_mcp.bridge.risk_kernel import compute_safe_lot, evaluate_entry_risk
-from tradingview_mcp.bridge.store import BridgeStore
+from tradingx_bridge.models import BridgeConfig, ExecutionResult, StrategySpec, TradingViewSignal
+from tradingx_bridge.risk_kernel import compute_safe_lot, evaluate_entry_risk
+from tradingx_bridge.store import BridgeStore
 
 try:
     import MetaTrader5 as mt5
@@ -132,19 +132,17 @@ class LiveMT5Backend:
         self._initialized = True
         return True, None
 
-    def _resolve_mt5_symbol(self, preferred: str) -> str:
-        candidates = [preferred, f"{preferred}.a", "XAUUSD", "XAUUSD.a", "GOLD"]
-        seen: set[str] = set()
-        for sym in candidates:
-            if not sym or sym in seen:
-                continue
-            seen.add(sym)
-            si = mt5.symbol_info(sym)
-            if si is not None:
-                if not si.visible:
-                    mt5.symbol_select(sym, True)
-                return sym
-        return preferred
+    def _resolve_mt5_symbol(self, preferred: str) -> str | None:
+        """Strictly resolve the requested broker symbol — NEVER silently substitute another instrument."""
+        sym = (preferred or "").strip()
+        if not sym:
+            return None
+        si = mt5.symbol_info(sym)
+        if si is not None:
+            if not si.visible:
+                mt5.symbol_select(sym, True)
+            return sym
+        return None
 
     @staticmethod
     def _pick_filling_mode(si: Any) -> int:
@@ -185,8 +183,8 @@ class LiveMT5Backend:
             ti = mt5.terminal_info()
             ai = mt5.account_info()
             resolved = self._resolve_mt5_symbol(symbol)
-            si = mt5.symbol_info(resolved)
-            tick = mt5.symbol_info_tick(resolved)
+            si = mt5.symbol_info(resolved) if resolved else None
+            tick = mt5.symbol_info_tick(resolved) if resolved else None
 
             return MarketSnapshot(
                 connected=bool(ti and ti.connected),
@@ -197,7 +195,7 @@ class LiveMT5Backend:
                 balance=float(ai.balance) if ai else 0.0,
                 equity=float(ai.equity) if ai else 0.0,
                 floating_pnl=float(ai.profit) if ai else 0.0,
-                symbol=resolved,
+                symbol=resolved or symbol,
                 bid=float(tick.bid) if tick else (float(si.bid) if si else None),
                 ask=float(tick.ask) if tick else (float(si.ask) if si else None),
                 spread_points=int(si.spread) if si else None,
@@ -208,7 +206,7 @@ class LiveMT5Backend:
                 max_lot=float(si.volume_max) if si else 100.0,
                 swap_long=float(si.swap_long) if si else None,
                 swap_short=float(si.swap_short) if si else None,
-                error=None if (ti and ai and si) else str(mt5.last_error()),
+                error=None if (ti and ai and resolved and si) else (f"Symbol '{symbol}' not available on broker" if resolved is None else str(mt5.last_error())),
             )
 
     def list_managed_positions(self, magics: set[int]) -> list[dict[str, Any]]:
@@ -268,13 +266,18 @@ class LiveMT5Backend:
             if not ok:
                 return {"ok": False, "error": err}
             resolved = self._resolve_mt5_symbol(symbol)
+            if resolved is None:
+                return {"ok": False, "code": "REJECTED_UNKNOWN_SYMBOL", "error": f"Symbol '{symbol}' not found on broker (refusing cross-symbol fallback)"}
             si = mt5.symbol_info(resolved)
             tick = mt5.symbol_info_tick(resolved)
             if si is None or tick is None:
-                return {"ok": False, "error": f"Symbol/tick unavailable for {resolved}"}
+                return {"ok": False, "code": "REJECTED_UNKNOWN_SYMBOL", "error": f"Symbol/tick unavailable for {resolved}"}
 
             digits = int(si.digits)
+            point = float(getattr(si, "point", 0.0) or 0.0)
+            stops_dist = int(getattr(si, "trade_stops_level", 0) or 0) * point
             price = float(tick.ask) if side == "BUY" else float(tick.bid)
+            close_ref = float(tick.bid) if side == "BUY" else float(tick.ask)
             order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
             req: dict[str, Any] = {
                 "action": mt5.TRADE_ACTION_DEAL,
@@ -288,24 +291,56 @@ class LiveMT5Backend:
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": self._pick_filling_mode(si),
             }
+            # E2: NEVER silently drop a requested SL/TP and send a naked order!
             if sl and sl > 0:
-                if (side == "BUY" and sl < price) or (side == "SELL" and sl > price):
-                    req["sl"] = round(sl, digits)
+                valid_sl = (
+                    (side == "BUY" and sl < close_ref and (close_ref - sl) >= stops_dist - 1e-9)
+                    or (side == "SELL" and sl > close_ref and (sl - close_ref) >= stops_dist - 1e-9)
+                )
+                if not valid_sl:
+                    return {
+                        "ok": False,
+                        "code": "REJECTED_INVALID_SL",
+                        "error": f"Requested SL={sl} is invalid for {side} at bid={tick.bid}/ask={tick.ask} (minDist={stops_dist}); refusing naked order",
+                    }
+                req["sl"] = round(sl, digits)
             if tp and tp > 0:
-                if (side == "BUY" and tp > price) or (side == "SELL" and tp < price):
-                    req["tp"] = round(tp, digits)
+                valid_tp = (
+                    (side == "BUY" and tp > close_ref and (tp - close_ref) >= stops_dist - 1e-9)
+                    or (side == "SELL" and tp < close_ref and (close_ref - tp) >= stops_dist - 1e-9)
+                )
+                if not valid_tp:
+                    return {
+                        "ok": False,
+                        "code": "REJECTED_INVALID_TP",
+                        "error": f"Requested TP={tp} is invalid for {side} at bid={tick.bid}/ask={tick.ask} (minDist={stops_dist})",
+                    }
+                req["tp"] = round(tp, digits)
 
             res = mt5.order_send(req)
-            if res is None or int(res.retcode) != mt5.TRADE_RETCODE_DONE:
+            rc = int(getattr(res, "retcode", -1)) if res is not None else None
+            done_codes = (mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
+            if res is None or rc not in done_codes:
                 return {
                     "ok": False,
-                    "retcode": getattr(res, "retcode", None),
-                    "error": f"order_send failed: retcode={getattr(res, 'retcode', None)} comment={getattr(res, 'comment', None)}",
+                    "retcode": rc,
+                    "requested_lot": float(lot),
+                    "filled_lot": 0.0,
+                    "remaining_lot": float(lot),
+                    "error": f"order_send failed: retcode={rc} comment={getattr(res, 'comment', None)}",
                 }
+            filled = float(getattr(res, "volume", lot) or 0.0)
+            if filled <= 0.0 and rc == mt5.TRADE_RETCODE_DONE:
+                filled = float(lot)
+            remaining = round(max(0.0, float(lot) - filled), 4)
             return {
-                "ok": True,
+                "ok": filled > 0.0,
+                "partial": rc != mt5.TRADE_RETCODE_DONE or remaining > 1e-6,
                 "ticket": int(res.order),
                 "deal": int(res.deal),
+                "requested_lot": float(lot),
+                "filled_lot": round(filled, 4),
+                "remaining_lot": remaining,
                 "fill_price": float(res.price),
                 "sl": req.get("sl", 0.0),
                 "tp": req.get("tp", 0.0),
@@ -323,7 +358,9 @@ class LiveMT5Backend:
             ok, err = self._ensure_connected()
             if not ok:
                 return {"ok": False, "closed": 0, "error": err}
-            raw = mt5.positions_get() or []
+            raw = mt5.positions_get()
+            if raw is None:
+                return {"ok": False, "closed": 0, "error": f"positions_get failed: {mt5.last_error()}"}
             targets = []
             for p in raw:
                 if int(p.magic) != magic:
@@ -334,13 +371,26 @@ class LiveMT5Backend:
                 targets.append((p, p_side))
 
             if not targets:
-                return {"ok": True, "closed": 0, "pnl_usd": 0.0, "fill_price": None}
+                return {
+                    "ok": True,
+                    "closed": 0,
+                    "requested_lot": 0.0,
+                    "filled_lot": 0.0,
+                    "remaining_lot": 0.0,
+                    "pnl_usd": 0.0,
+                    "fill_price": None,
+                }
 
             closed = 0
+            requested_lot = 0.0
+            filled_lot = 0.0
             total_pnl = 0.0
             last_price: float | None = None
             errors: list[str] = []
+            partial_retcode = getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)
             for p, p_side in targets:
+                pos_vol = float(p.volume)
+                requested_lot += pos_vol
                 si = mt5.symbol_info(p.symbol)
                 tick = mt5.symbol_info_tick(p.symbol)
                 if si is None or tick is None:
@@ -352,7 +402,7 @@ class LiveMT5Backend:
                     "action": mt5.TRADE_ACTION_DEAL,
                     "symbol": str(p.symbol),
                     "position": int(p.ticket),
-                    "volume": float(p.volume),
+                    "volume": pos_vol,
                     "type": close_type,
                     "price": close_price,
                     "deviation": deviation,
@@ -362,18 +412,33 @@ class LiveMT5Backend:
                     "type_filling": self._pick_filling_mode(si),
                 }
                 res = mt5.order_send(req)
-                if res is None or int(res.retcode) != mt5.TRADE_RETCODE_DONE:
+                rc = int(getattr(res, "retcode", -1)) if res is not None else -1
+                if res is None or rc not in (mt5.TRADE_RETCODE_DONE, partial_retcode):
                     errors.append(
                         f"ticket {p.ticket} close failed: retcode={getattr(res, 'retcode', None)} comment={getattr(res, 'comment', None)}"
+                    )
+                    continue
+                res_vol = float(getattr(res, "volume", 0.0) or 0.0)
+                if res_vol <= 0.0 and rc == mt5.TRADE_RETCODE_DONE:
+                    res_vol = pos_vol
+                filled_lot += res_vol
+                last_price = float(getattr(res, "price", 0.0) or close_price)
+                if rc == partial_retcode or res_vol < pos_vol - 1e-6:
+                    rem = max(0.0, pos_vol - res_vol)
+                    errors.append(
+                        f"ticket {p.ticket} partially closed: filled={res_vol:.4f} of {pos_vol:.4f} (remaining={rem:.4f})"
                     )
                 else:
                     closed += 1
                     total_pnl += float(p.profit) + float(p.swap)
-                    last_price = float(res.price)
 
+            remaining_lot = round(max(0.0, requested_lot - filled_lot), 6)
             return {
-                "ok": len(errors) == 0,
+                "ok": len(errors) == 0 and remaining_lot <= 1e-6,
                 "closed": closed,
+                "requested_lot": round(requested_lot, 6),
+                "filled_lot": round(filled_lot, 6),
+                "remaining_lot": remaining_lot,
                 "pnl_usd": round(total_pnl, 2),
                 "fill_price": last_price,
                 "error": "; ".join(errors) if errors else None,
@@ -395,6 +460,10 @@ class ExecutionRouter:
         store: BridgeStore,
         backend: MT5BackendProtocol,
     ) -> None:
+        # Re-check here too: a config mutated after validation must not trade an EA's magic.
+        problems = config.strategy_magic_problems()
+        if problems:
+            raise ValueError("; ".join(problems))
         self.config = config
         self.store = store
         self.backend = backend
@@ -472,27 +541,34 @@ class ExecutionRouter:
         t0 = time.perf_counter()
         now = now_utc or datetime.now(timezone.utc)
         ts_str = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        broker_symbol = self.config.resolve_broker_symbol(signal.symbol)
+        mapped_symbol = self.config.resolve_broker_symbol(signal.symbol)
+        broker_symbol = mapped_symbol or ""
 
         with self._exec_lock:
-            # 1. Idempotency check
+            # 1. Idempotency check (E3: failed CLOSE / FLATTEN events may be retried instead of silently ignored!)
             existing = self.store.has_event(signal.event_id)
             if existing is not None:
-                return ExecutionResult(
-                    ok=True,
-                    status="DUPLICATE_IGNORED",
-                    mode=self.config.execution_mode,
-                    event_id=signal.event_id,
-                    strategy_id=signal.strategy_id,
-                    action=signal.action,
-                    broker_symbol=broker_symbol,
-                    message=f"Duplicate event_id already processed at {existing['received_at_utc']}",
-                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    timestamp_utc=ts_str,
-                )
+                prev_ok = bool(existing.get("result", {}).get("ok", False))
+                is_close_action = signal.action in ("CLOSE_LONG", "CLOSE_SHORT", "FLATTEN_EOD", "FLATTEN_ALL")
+                if not (is_close_action and not prev_ok):
+                    return ExecutionResult(
+                        ok=prev_ok or existing.get("status") != "ERROR_MT5_CLOSE",
+                        status="DUPLICATE_IGNORED",
+                        mode=self.config.execution_mode,
+                        event_id=signal.event_id,
+                        strategy_id=signal.strategy_id,
+                        action=signal.action,
+                        broker_symbol=broker_symbol,
+                        message=f"Duplicate event_id already processed ({existing['status']}) at {existing['received_at_utc']}",
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                        timestamp_utc=ts_str,
+                    )
 
             # 2. Global emergency flatten (doesn't require a single strategy_id)
             if signal.action == "FLATTEN_ALL":
+                self.store.record_event(
+                    signal.event_id, signal.strategy_id, signal.action, broker_symbol, "PENDING", signal.model_dump(), {"ok": False, "status": "PENDING"}
+                )
                 res = self.flatten_all_managed(reason=signal.comment or "WEBHOOK_FLATTEN_ALL", event_id=signal.event_id, now_utc=now)
                 self.store.record_event(
                     signal.event_id, signal.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump()
@@ -517,7 +593,63 @@ class ExecutionRouter:
                 self.store.record_event(signal.event_id, signal.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
                 return res
 
+            # Only exact, allowlisted TradingView tickers are mapped; anything else never reaches the broker.
+            if mapped_symbol is None:
+                res = ExecutionResult(
+                    ok=False,
+                    status="REJECTED_SYMBOL_NOT_MAPPED",
+                    mode=self.config.execution_mode,
+                    event_id=signal.event_id,
+                    strategy_id=spec.strategy_id,
+                    action=signal.action,
+                    broker_symbol=broker_symbol,
+                    magic=spec.magic,
+                    message=f"TradingView symbol '{signal.symbol}' is not in the symbol_map allowlist",
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    timestamp_utc=ts_str,
+                )
+                self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
+                return res
+
+            # allowed_symbols is an allowlist: empty means the strategy may trade nothing.
+            if broker_symbol not in set(spec.allowed_symbols):
+                res = ExecutionResult(
+                    ok=False,
+                    status="REJECTED_SYMBOL_MISMATCH",
+                    mode=self.config.execution_mode,
+                    event_id=signal.event_id,
+                    strategy_id=spec.strategy_id,
+                    action=signal.action,
+                    broker_symbol=broker_symbol,
+                    magic=spec.magic,
+                    message=(
+                        f"Symbol '{broker_symbol}' is not allowed for strategy '{spec.strategy_id}' (allowed={spec.allowed_symbols})"
+                        if spec.allowed_symbols
+                        else f"Strategy '{spec.strategy_id}' has an empty allowed_symbols list (deny-all)"
+                    ),
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    timestamp_utc=ts_str,
+                )
+                self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
+                return res
+
             snap = self.backend.get_snapshot(broker_symbol)
+            if self.config.execution_mode != "shadow" and (snap.bid is None or snap.ask is None):
+                res = ExecutionResult(
+                    ok=False,
+                    status="REJECTED_UNKNOWN_SYMBOL",
+                    mode=self.config.execution_mode,
+                    event_id=signal.event_id,
+                    strategy_id=spec.strategy_id,
+                    action=signal.action,
+                    broker_symbol=broker_symbol,
+                    magic=spec.magic,
+                    message=snap.error or f"Symbol '{broker_symbol}' has no live bid/ask on broker",
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    timestamp_utc=ts_str,
+                )
+                self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
+                return res
             broker_symbol = snap.symbol
 
             # 4. Mode & Account safety latch
@@ -542,6 +674,9 @@ class ExecutionRouter:
 
             # 5. Route CLOSE / FLATTEN_EOD (always allowed even inside rollover blackout!)
             if signal.action in ("CLOSE_LONG", "CLOSE_SHORT", "FLATTEN_EOD"):
+                self.store.record_event(
+                    signal.event_id, spec.strategy_id, signal.action, broker_symbol, "PENDING", signal.model_dump(), {"ok": False, "status": "PENDING"}
+                )
                 side_filter = "BUY" if signal.action == "CLOSE_LONG" else "SELL" if signal.action == "CLOSE_SHORT" else None
                 res = self._execute_close(spec, snap, signal, side_filter, t0, ts_str)
                 self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
@@ -552,6 +687,8 @@ class ExecutionRouter:
             lot = compute_safe_lot(spec, signal.vol_mult, snap.min_lot, snap.lot_step, snap.max_lot)
             open_positions = self._get_open_positions()
             strat_existing = [p for p in open_positions if int(p["magic"]) == spec.magic]
+            opposite_side: str | None = None
+            opposite_lots = 0.0
             if strat_existing:
                 existing_side = strat_existing[0]["side"]
                 if existing_side == side:
@@ -570,11 +707,11 @@ class ExecutionRouter:
                     )
                     self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
                     return res
-                # Close opposite position before reversing
-                self._execute_close(spec, snap, signal, existing_side, t0, ts_str)
-                open_positions = self._get_open_positions()
+                opposite_side = existing_side
+                opposite_lots = sum(float(p["lot"]) for p in strat_existing)
 
-            current_total_lot = sum(float(p["lot"]) for p in open_positions)
+            # E3: Validate entry risk & protective SL/TP BEFORE closing any opposite position!
+            effective_total_lot = max(0.0, sum(float(p["lot"]) for p in open_positions) - opposite_lots)
             daily_pnl = (
                 self.store.shadow_daily_pnl_usd(now)
                 if self.config.execution_mode == "shadow"
@@ -586,7 +723,7 @@ class ExecutionRouter:
                 cfg=self.config,
                 now_utc=now,
                 spread_points=snap.spread_points,
-                current_total_lot=current_total_lot,
+                current_total_lot=effective_total_lot,
                 proposed_lot=lot,
                 daily_pnl_usd=daily_pnl,
             )
@@ -601,6 +738,8 @@ class ExecutionRouter:
                     broker_symbol=broker_symbol,
                     magic=spec.magic,
                     lot=lot,
+                    requested_lot=lot,
+                    remaining_lot=lot,
                     spread_points=snap.spread_points,
                     message=risk_decision.reason,
                     latency_ms=round((time.perf_counter() - t0) * 1000, 2),
@@ -608,6 +747,82 @@ class ExecutionRouter:
                 )
                 self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
                 return res
+
+            # E2: Pre-check SL/TP validity on live bid/ask before reversing or sending order
+            close_ref = snap.bid if side == "BUY" else snap.ask
+            if close_ref is not None:
+                if signal.sl and signal.sl > 0:
+                    if (side == "BUY" and signal.sl >= close_ref) or (side == "SELL" and signal.sl <= close_ref):
+                        res = ExecutionResult(
+                            ok=False,
+                            status="REJECTED_INVALID_SL",
+                            mode=self.config.execution_mode,
+                            event_id=signal.event_id,
+                            strategy_id=spec.strategy_id,
+                            action=signal.action,
+                            broker_symbol=broker_symbol,
+                            magic=spec.magic,
+                            lot=lot,
+                            requested_lot=lot,
+                            remaining_lot=lot,
+                            spread_points=snap.spread_points,
+                            message=f"SL={signal.sl} is on the wrong side of current {('bid' if side == 'BUY' else 'ask')}={close_ref}; refusing naked order",
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                            timestamp_utc=ts_str,
+                        )
+                        self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
+                        return res
+                if signal.tp and signal.tp > 0:
+                    if (side == "BUY" and signal.tp <= close_ref) or (side == "SELL" and signal.tp >= close_ref):
+                        res = ExecutionResult(
+                            ok=False,
+                            status="REJECTED_INVALID_TP",
+                            mode=self.config.execution_mode,
+                            event_id=signal.event_id,
+                            strategy_id=spec.strategy_id,
+                            action=signal.action,
+                            broker_symbol=broker_symbol,
+                            magic=spec.magic,
+                            lot=lot,
+                            requested_lot=lot,
+                            remaining_lot=lot,
+                            spread_points=snap.spread_points,
+                            message=f"TP={signal.tp} is on the wrong side of current {('bid' if side == 'BUY' else 'ask')}={close_ref}",
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                            timestamp_utc=ts_str,
+                        )
+                        self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
+                        return res
+
+            # Persist intent BEFORE sending any broker order (E3 crash-window hardening)
+            self.store.record_event(
+                signal.event_id, spec.strategy_id, signal.action, broker_symbol, "PENDING", signal.model_dump(), {"ok": False, "status": "PENDING", "requested_lot": lot}
+            )
+
+            # Reversal: close opposite position AND verify it succeeded + remaining opposite exposure is 0
+            if opposite_side is not None:
+                close_res = self._execute_close(spec, snap, signal, opposite_side, t0, ts_str)
+                open_positions = self._get_open_positions()
+                still_opposite = [p for p in open_positions if int(p["magic"]) == spec.magic and p["side"] == opposite_side]
+                if not close_res.ok or still_opposite:
+                    res = ExecutionResult(
+                        ok=False,
+                        status="ERROR_REVERSE_CLOSE_FAILED",
+                        mode=self.config.execution_mode,
+                        event_id=signal.event_id,
+                        strategy_id=spec.strategy_id,
+                        action=signal.action,
+                        broker_symbol=broker_symbol,
+                        magic=spec.magic,
+                        requested_lot=lot,
+                        remaining_lot=lot,
+                        spread_points=snap.spread_points,
+                        message=f"Refused reverse entry: failed to fully close opposite {opposite_side} position ({close_res.message})",
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                        timestamp_utc=ts_str,
+                    )
+                    self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
+                    return res
 
             # 7. Execute Entry (Shadow vs Demo/Live MT5)
             if self.config.execution_mode == "shadow":
@@ -633,6 +848,9 @@ class ExecutionRouter:
                     broker_symbol=broker_symbol,
                     magic=spec.magic,
                     lot=lot,
+                    requested_lot=lot,
+                    filled_lot=lot,
+                    remaining_lot=0.0,
                     fill_price=fill_px,
                     sl=signal.sl,
                     tp=signal.tp,
@@ -652,22 +870,34 @@ class ExecutionRouter:
                     comment=signal.comment or f"{spec.strategy_id}_{side}",
                     deviation=self.config.risk.deviation_points,
                 )
+                ok_flag = bool(out.get("ok"))
+                filled_lot = float(out.get("filled_lot", lot if ok_flag else 0.0))
+                remaining_lot = float(out.get("remaining_lot", 0.0 if ok_flag else lot))
+                status = (
+                    ("PARTIALLY_EXECUTED" if out.get("partial") else "EXECUTED")
+                    if ok_flag
+                    else str(out.get("code") or "ERROR_MT5_ORDER")
+                )
                 res = ExecutionResult(
-                    ok=bool(out.get("ok")),
-                    status="EXECUTED" if out.get("ok") else "ERROR_MT5_ORDER",
+                    ok=ok_flag,
+                    status=status,
                     mode=self.config.execution_mode,
                     event_id=signal.event_id,
                     strategy_id=spec.strategy_id,
                     action=signal.action,
                     broker_symbol=out.get("symbol", broker_symbol),
                     magic=spec.magic,
-                    lot=lot,
+                    lot=filled_lot if ok_flag else lot,
+                    requested_lot=lot,
+                    filled_lot=filled_lot,
+                    remaining_lot=remaining_lot,
                     fill_price=out.get("fill_price"),
                     sl=out.get("sl"),
                     tp=out.get("tp"),
                     spread_points=snap.spread_points,
                     ticket=out.get("ticket"),
-                    message="MT5 order executed" if out.get("ok") else str(out.get("error")),
+                    deal_id=out.get("deal"),
+                    message="MT5 order executed" if ok_flag else str(out.get("error")),
                     latency_ms=round((time.perf_counter() - t0) * 1000, 2),
                     timestamp_utc=ts_str,
                 )

@@ -216,7 +216,9 @@ public sealed class MarketViewService
         double Change(long secondsAgo)
         {
             if (mid <= 0) return 0;
-            var then = PriceAt(spec.Symbol, m15, nowUnix - secondsAgo);
+            // For 1h/6h/24h windows, allow bridging up to a 76-hour weekend/holiday close so Monday morning isn't stuck at 0.00%
+            var maxGap = secondsAgo >= 3_600 ? 76L * 3_600 : 3L * 900;
+            var then = PriceAt(spec.Symbol, m15, nowUnix - secondsAgo, maxGap);
             return then is > 0 ? Math.Round((mid - then.Value) / then.Value * 100.0, 3) : 0;
         }
 
@@ -290,7 +292,8 @@ public sealed class MarketViewService
             MarketStatus: state.Label,
             PipSize: spec.PipSize,
             QuoteCurrency: spec.QuoteCurrency,
-            QuoteToUsd: Math.Round(_fx.QuoteToUsd(spec) ?? 0, 8));
+            QuoteToUsd: Math.Round(_fx.QuoteToUsd(spec) ?? 0, 8),
+            MinStopDistancePoints: spec.MinStopDistancePoints);
     }
 
     private CfdAuditDto BuildAudit(
@@ -376,16 +379,17 @@ public sealed class MarketViewService
         return result;
     }
 
-    /// <summary>Close of the last bar that ended at or before <paramref name="unix"/> (M1 store first, then M15).</summary>
-    private double? PriceAt(string symbol, IReadOnlyList<OhlcBarDto> m15, long unix)
+    /// <summary>Close of the last bar that ended at or before <paramref name="unix"/> (M1 store first, then M15).
+    /// Allows spanning a weekend/holiday market closure (up to 76h) for 24h/6h/1h lookbacks so Monday open shows real change.</summary>
+    private double? PriceAt(string symbol, IReadOnlyList<OhlcBarDto> m15, long unix, long maxGapSeconds = 3 * 900)
     {
-        if (_bars.LastAtOrBefore(symbol, unix, 900) is { } own) return own.Close;
+        if (_bars.LastAtOrBefore(symbol, unix, (int)Math.Min(maxGapSeconds, int.MaxValue)) is { } own) return own.Close;
 
         for (var i = m15.Count - 1; i >= 0; i--)
         {
             var bar = m15[i];
             if (bar.Time + 900 > unix) continue;
-            return unix - (bar.Time + 900) <= 3 * 900 ? bar.Close : null;
+            return unix - (bar.Time + 900) <= maxGapSeconds ? bar.Close : null;
         }
 
         return null;

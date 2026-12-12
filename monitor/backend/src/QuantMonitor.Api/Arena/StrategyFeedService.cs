@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Options;
@@ -22,7 +23,9 @@ public sealed class StrategyFeedService : IStrategyTraderSource
     private sealed class Tracker
     {
         public readonly HashSet<string> OpenKeys = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, double> OpenLots = new(StringComparer.Ordinal);
         public readonly Dictionary<string, int> Missing = new(StringComparer.Ordinal);
+        public long LastSnapshotSequence;
         public ulong LastTicket;
         public bool Initialized;
     }
@@ -33,10 +36,12 @@ public sealed class StrategyFeedService : IStrategyTraderSource
     private readonly CurrencyConverter _fx;
     private readonly IBrokerContractSource _contracts;
     private readonly FillFeed _fills;
-    private readonly ArenaOptions _options;
+    private readonly Mt5ManagerOptions _managerOptions;
     private readonly bool _demoMode;
     private readonly TimeProvider _time;
     private readonly ILogger<StrategyFeedService> _logger;
+    private readonly AccountClassifier _classifier;
+    private readonly ILibraryInstanceDirectory? _library;
     private readonly Dictionary<string, Tracker> _trackers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _brokerSymbolOfKey = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
@@ -52,7 +57,9 @@ public sealed class StrategyFeedService : IStrategyTraderSource
         IOptions<ArenaOptions> options,
         IOptions<MonitorOptions> monitorOptions,
         TimeProvider time,
-        ILogger<StrategyFeedService> logger)
+        ILogger<StrategyFeedService> logger,
+        AccountClassifier? classifier = null,
+        ILibraryInstanceDirectory? library = null)
     {
         _dataSource = dataSource;
         _visibility = visibility;
@@ -60,10 +67,13 @@ public sealed class StrategyFeedService : IStrategyTraderSource
         _fx = fx;
         _contracts = contracts;
         _fills = fills;
-        _options = options.Value;
+        _managerOptions = monitorOptions.Value.Mt5Manager;
         _demoMode = monitorOptions.Value.IsDemoMode;
         _time = time;
         _logger = logger;
+        _classifier = classifier
+            ?? new AccountClassifier(monitorOptions.Value.AccountClassification, legacyTestKeywords: options.Value.ShadowGroupKeywords);
+        _library = library;
     }
 
     /// <summary>Published strategies as of the last refresh.</summary>
@@ -72,6 +82,7 @@ public sealed class StrategyFeedService : IStrategyTraderSource
     public DateTimeOffset LastRefreshUtc { get; private set; } = DateTimeOffset.MinValue;
 
     public event Action<LeaderOpenEvent>? LeaderOpened;
+    public event Action<LeaderReduceEvent>? LeaderReduced;
     public event Action<LeaderCloseEvent>? LeaderClosed;
 
     public Func<string, IReadOnlyCollection<string>>? FollowedKeys { get; set; }
@@ -92,7 +103,14 @@ public sealed class StrategyFeedService : IStrategyTraderSource
         try
         {
             var now = _time.GetUtcNow();
-            var universe = _visibility.FilterArenaUniverse(await _dataSource.GetStrategiesAsync(ct));
+            var all = await _dataSource.GetStrategiesAsync(ct);
+            // The broker groups of every monitored login label library instances too (TxCore telemetry has no group).
+            if (!_demoMode)
+            {
+                foreach (var s in all) _classifier.RecordGroup((long)s.AccountLogin, s.AccountGroup);
+            }
+
+            var universe = _visibility.FilterArenaUniverse(all);
             var utc = TimestampsAreUtc;
             var views = new List<StrategyView>(universe.Count);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -106,35 +124,67 @@ public sealed class StrategyFeedService : IStrategyTraderSource
                 var traderId = TraderIdOf(summary.StrategyId);
                 var positions = MapPositions(summary.StrategyId, detail.OpenPositions);
                 var s = detail.Summary;
-                views.Add(new StrategyView(
-                    TraderId: traderId,
-                    Name: s.Name,
-                    Tag: s.Tag,
-                    AccountKind: KindOf(s),
-                    PrimarySymbol: _catalog.ResolveArenaSymbol(s.PrimarySymbol) ?? s.PrimarySymbol,
-                    LinkedStrategyId: s.StrategyId,
-                    Online: string.Equals(s.Status, "ONLINE", StringComparison.OrdinalIgnoreCase),
-                    EquityUsd: s.Equity,
-                    Return30dPct: Return30d(detail.EquityCurve),
-                    RealizedPnlUsd: s.NetProfit,
-                    UnrealizedPnlUsd: s.FloatingPnl,
-                    WinRatePct: s.WinRatePct,
-                    ProfitFactor: s.ProfitFactor,
-                    MaxDrawdownPct: s.MaxDrawdownPct,
-                    TotalTrades: s.TotalTrades,
-                    AvgLongLots: AverageLots(detail.RecentTrades, "LONG"),
-                    AvgShortLots: AverageLots(detail.RecentTrades, "SHORT"),
-                    ZeroOvernightCompliant: s.ZeroOvernightCompliant,
-                    Positions: positions));
+
+                // Item 8: a TxCore EA (S1 / S2 and the strategy library) that also writes its telemetry is one arena
+                // trader, lib-<magic>, not two. The account's monitor identity then stays off the arena; it is only
+                // tracked for the exits of copies that followers opened under it before.
+                var publishedByLibrary = PublishedByLibrary(summary);
+                // The deposit currency is never assumed: an unknown one ("") converts to nothing.
+                var currency = (s.AccountCurrency ?? string.Empty).Trim().ToUpperInvariant();
+                var fxToUsd = currency.Length == 0 ? null : _fx.ToUsd(currency);
+                // M4: Convert deposit-currency equity/PnL to USD via live FX rate; 0 when rate is unavailable so
+                // PROPORTIONAL copy sizing explicitly refuses instead of dividing USD by JPY/EUR raw numbers.
+                var equityUsd = fxToUsd is { } rate ? Math.Round(s.Equity * rate, 2) : 0.0;
+                // M1: RealizedPnlUsd must reflect closed-trade realized profit only (never include floating PnL).
+                var realizedNative = s.RealizedProfit ?? Math.Round(s.NetProfit - s.FloatingPnl, 2);
+                var realizedUsd = fxToUsd is { } r1 ? Math.Round(realizedNative * r1, 2) : 0.0;
+                var floatingUsd = fxToUsd is { } r2 ? Math.Round(s.FloatingPnl * r2, 2) : 0.0;
+                positions = ConvertPositions(positions, fxToUsd);
+
+                if (!publishedByLibrary)
+                {
+                    views.Add(new StrategyView(
+                        TraderId: traderId,
+                        Name: s.Name,
+                        Tag: s.Tag,
+                        AccountKind: KindOf(s),
+                        PrimarySymbol: _catalog.ResolveArenaSymbol(s.PrimarySymbol) ?? s.PrimarySymbol,
+                        LinkedStrategyId: s.StrategyId,
+                        Online: string.Equals(s.Status, "ONLINE", StringComparison.OrdinalIgnoreCase),
+                        EquityUsd: equityUsd,
+                        Return30dPct: Return30d(detail.EquityCurve),
+                        RealizedPnlUsd: realizedUsd,
+                        UnrealizedPnlUsd: floatingUsd,
+                        WinRatePct: s.WinRatePct,
+                        ProfitFactor: s.ProfitFactor,
+                        MaxDrawdownPct: s.MaxDrawdownPct,
+                        TotalTrades: s.TotalTrades,
+                        AvgLongLots: AverageLots(detail.RecentTrades, "LONG"),
+                        AvgShortLots: AverageLots(detail.RecentTrades, "SHORT"),
+                        ZeroOvernightCompliant: s.ZeroOvernightCompliant && s.TotalTrades > 0,
+                        Positions: positions,
+                        AccountCurrency: currency));
+                }
 
                 if (!_trackers.TryGetValue(summary.StrategyId, out var tracker))
                 {
                     _trackers[summary.StrategyId] = tracker = new Tracker();
                 }
 
-                var deals = await _dataSource.GetDealsAsync(summary.StrategyId, DealsPerPoll, ct);
-                ProcessDeals(traderId, tracker, deals, utc, now);
-                ProcessPositions(traderId, tracker, positions, s.Equity);
+                // Item 11: only a complete snapshot (account, positions and deal history all read this round) may
+                // initialise the tracker or move it. An incomplete first snapshot would otherwise record too few
+                // positions and replay the rest as fresh opens next round; an incomplete later one would count
+                // positions as missing towards a follower close, or advance the deal cursor past unseen deals.
+                if (!s.SnapshotComplete || !s.PositionsComplete) continue;
+
+                if (!publishedByLibrary)
+                {
+                    var deals = await _dataSource.GetDealsAsync(summary.StrategyId, DealsPerPoll, ct);
+                    ProcessDeals(traderId, tracker, deals, utc, now);
+                }
+
+                ProcessPositions(traderId, tracker, positions, equityUsd, currency, s.PositionsComplete, s.SnapshotSequence,
+                    raiseOpens: !publishedByLibrary);
                 tracker.Initialized = true;
             }
 
@@ -150,15 +200,36 @@ public sealed class StrategyFeedService : IStrategyTraderSource
         }
     }
 
-    /// <summary>Real money only when the account is not in a test / demo / contest group (and never in Demo mode).</summary>
-    private string KindOf(StrategySummaryDto summary)
-    {
-        if (_demoMode) return AccountKinds.ShadowStrategy;
-        var group = summary.AccountGroup ?? string.Empty;
-        return _options.ResolveShadowGroupKeywords().Any(k => group.Contains(k, StringComparison.OrdinalIgnoreCase))
+    /// <summary>
+    /// The account rule shared with the strategy library (<see cref="AccountClassifier"/>): test money for DEMO /
+    /// CONTEST, designated test logins and test groups; real money only for a verified REAL login; otherwise
+    /// UNVERIFIED (shown as simulated). The Demo simulator is always SHADOW.
+    /// </summary>
+    internal string KindOf(StrategySummaryDto summary) =>
+        _demoMode
             ? AccountKinds.ShadowStrategy
-            : AccountKinds.LiveStrategy;
+            : AccountClassifier.KindOf(_classifier.Classify((long)summary.AccountLogin, summary.AccountTradeMode, summary.AccountGroup));
+
+    /// <summary>
+    /// True when the strategy library publishes this account's strategy (see <see cref="ILibraryInstanceDirectory"/>).
+    /// Monitor:Mt5Manager:StrategyLabels:{login}:LibraryMagic names the instance of a dedicated login whose Manager-API
+    /// magic differs. Only an instance that exists counts: without its telemetry the account stays on the arena.
+    /// </summary>
+    private bool PublishedByLibrary(StrategySummaryDto summary)
+    {
+        if (_demoMode || _library is null) return false;
+        if (_library.Publishes(summary.AccountLogin, summary.MagicNumber)) return true;
+        return _managerOptions.StrategyLabels.TryGetValue(summary.AccountLogin.ToString(CultureInfo.InvariantCulture), out var label)
+               && label.LibraryMagic is { } libraryMagic && libraryMagic > 0
+               && (summary.MagicNumber == 0 || summary.MagicNumber == libraryMagic)
+               && _library.Publishes(summary.AccountLogin, libraryMagic);
     }
+
+    /// <summary>Position P&L arrives in the deposit currency; the view's FloatingUsd is USD (0 when not convertible).</summary>
+    private static IReadOnlyList<StrategyPositionView> ConvertPositions(IReadOnlyList<StrategyPositionView> positions, double? toUsd) =>
+        toUsd == 1.0
+            ? positions
+            : positions.Select(p => p with { FloatingUsd = toUsd is { } rate ? Math.Round(p.FloatingUsd * rate, 2) : 0.0 }).ToList();
 
     private IReadOnlyList<StrategyPositionView> MapPositions(string strategyId, IReadOnlyList<OpenPositionDto> positions)
     {
@@ -183,14 +254,46 @@ public sealed class StrategyFeedService : IStrategyTraderSource
         return result;
     }
 
-    private void ProcessPositions(string traderId, Tracker tracker, IReadOnlyList<StrategyPositionView> positions, double leaderEquity)
+    /// <param name="raiseOpens">
+    /// False for an account whose strategy the library publishes: its positions are only tracked so the copies that
+    /// followers opened under this trader id earlier still get their reductions and closes.
+    /// </param>
+    private void ProcessPositions(
+        string traderId,
+        Tracker tracker,
+        IReadOnlyList<StrategyPositionView> positions,
+        double leaderEquityUsd,
+        string leaderCurrency,
+        bool positionsComplete,
+        long snapshotSequence,
+        bool raiseOpens = true)
     {
+        // M3: Never advance missing-position counters or close followers on an incomplete broker snapshot.
+        if (!positionsComplete)
+        {
+            return;
+        }
+
+        // M3: Re-reading the exact same snapshot sequence must never double-count missing polls.
+        if (tracker.Initialized && snapshotSequence > 0 && snapshotSequence == tracker.LastSnapshotSequence)
+        {
+            return;
+        }
+        if (snapshotSequence > 0)
+        {
+            tracker.LastSnapshotSequence = snapshotSequence;
+        }
+
         var current = positions.ToDictionary(p => p.Key, StringComparer.Ordinal);
 
         if (!tracker.Initialized)
         {
             // Positions that were already open are recorded, never replayed as fresh opens.
-            foreach (var key in current.Keys) tracker.OpenKeys.Add(key);
+            foreach (var (key, p) in current)
+            {
+                tracker.OpenKeys.Add(key);
+                tracker.OpenLots[key] = p.Lots;
+            }
 
             // Positions followers still mirror but that are not open any more were closed while nobody was
             // watching. They are confirmed over more polls than usual: right after a reconnect the broker's
@@ -207,16 +310,32 @@ public sealed class StrategyFeedService : IStrategyTraderSource
         foreach (var (key, p) in current)
         {
             tracker.Missing.Remove(key);
-            if (!tracker.OpenKeys.Add(key)) continue;
+            if (!tracker.OpenKeys.Add(key))
+            {
+                // M3: Position still open — detect partial closes and mirror them proportionally.
+                if (tracker.OpenLots.TryGetValue(key, out var prevLots) && prevLots > 0 && p.Lots < prevLots - 1e-6)
+                {
+                    var closeFraction = Math.Clamp((prevLots - p.Lots) / prevLots, 0.0, 1.0);
+                    tracker.OpenLots[key] = p.Lots;
+                    Raise(() => LeaderReduced?.Invoke(new LeaderReduceEvent(traderId, key, closeFraction, p.Lots)));
+                }
+                else
+                {
+                    tracker.OpenLots[key] = p.Lots;
+                }
+                continue;
+            }
+            tracker.OpenLots[key] = p.Lots;
+            if (!raiseOpens) continue;
             var valuePerUnit = _brokerSymbolOfKey.TryGetValue(key, out var brokerSymbol) ? BrokerValuePerUnit(brokerSymbol) : null;
             Raise(() => LeaderOpened?.Invoke(new LeaderOpenEvent(
-                traderId, key, p.Symbol, p.IsLong, p.Lots, p.PriceOpen, p.StopLoss, p.TakeProfit, leaderEquity, valuePerUnit)));
+                traderId, key, p.Symbol, p.IsLong, p.Lots, p.PriceOpen, p.StopLoss, p.TakeProfit, leaderEquityUsd, valuePerUnit, leaderCurrency)));
         }
 
         foreach (var key in tracker.OpenKeys.Where(k => !current.ContainsKey(k)).ToList())
         {
-            // A close is only reported after the position was missing in two consecutive polls, so a single
-            // incomplete read of the broker never closes followers' positions.
+            // A close is only reported after the position was missing in two consecutive complete snapshots,
+            // so a single transient broker glitch never closes followers' positions.
             var misses = tracker.Missing.GetValueOrDefault(key) + 1;
             if (misses < MissesBeforeClose)
             {
@@ -226,6 +345,7 @@ public sealed class StrategyFeedService : IStrategyTraderSource
 
             tracker.Missing.Remove(key);
             tracker.OpenKeys.Remove(key);
+            tracker.OpenLots.Remove(key);
             _brokerSymbolOfKey.Remove(key);
             Raise(() => LeaderClosed?.Invoke(new LeaderCloseEvent(traderId, key)));
         }
@@ -306,17 +426,26 @@ public sealed class StrategyFeedService : IStrategyTraderSource
         }
     }
 
-    /// <summary>Return over the last 30 days from the real equity curve (since inception when it is younger).</summary>
-    private static double Return30d(IReadOnlyList<EquityPointDto> curve)
+    /// <summary>
+    /// M1: Return over the last 30 days from the cash-flow-adjusted time-weighted return index (NormalizedEquity),
+    /// so external deposits/withdrawals NEVER inflate or deflate 30-day performance or trader rankings.
+    /// </summary>
+    /// <summary>The <see cref="ArenaReturns"/> caliber read off the equity curve (normalized: deposit-neutral).</summary>
+    internal static double Return30d(IReadOnlyList<EquityPointDto> curve)
     {
         if (curve.Count < 2) return 0;
         var last = curve[^1];
-        var from = last.TimeUnix - 30L * 86_400;
+        var from = last.TimeUnix - ArenaReturns.WindowDays * 86_400L;
         var reference = curve[0];
         foreach (var point in curve)
         {
             if (point.TimeUnix > from) break;
             reference = point;
+        }
+
+        if (reference.NormalizedEquity > 0 && last.NormalizedEquity > 0)
+        {
+            return Math.Round((last.NormalizedEquity - reference.NormalizedEquity) / reference.NormalizedEquity * 100.0, 2);
         }
 
         return reference.Equity > 0 ? Math.Round((last.Equity - reference.Equity) / reference.Equity * 100.0, 2) : 0;

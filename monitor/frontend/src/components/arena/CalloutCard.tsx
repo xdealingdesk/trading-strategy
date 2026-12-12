@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Eye, Heart, Users, Zap } from 'lucide-react';
+import { ChevronDown, ChevronUp, Eye, Heart, Trash2, Users, Zap } from 'lucide-react';
+import { useTradeActions } from '../../hooks/useTradeActions';
 import { fmtAgo, fmtLots, fmtNum, fmtPct, fmtPrice, fmtUsd, fmtUtcTimestamp, pnlClass } from '../../lib/format';
 import { sideLabel, type OrderSide } from '../../lib/orderRules';
 import type { CalloutPostDto, CfdMarketTickerDto } from '../../types/arena';
@@ -39,10 +40,27 @@ const CalloutFollowOrder: React.FC<{ callout: CalloutPostDto; market: CfdMarketT
 /** One callout. Counters are the server's real values (0 included). */
 export const CalloutCard: React.FC<CalloutCardProps> = ({ callout: c, market }) => {
   const { openSymbol } = useWorkspace();
+  const { toggleCalloutLike, deleteCallout } = useTradeActions();
   const [followOpen, setFollowOpen] = useState(false);
+  const [liking, setLiking] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const result = boundPositionResult(c);
   const digits = market?.digits;
   const isShort = c.side === 'SHORT';
+
+  const onLike = async () => {
+    if (liking) return;
+    setLiking(true);
+    await toggleCalloutLike(c.calloutId);
+    setLiking(false);
+  };
+
+  const onDelete = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    await deleteCallout(c.calloutId);
+    setDeleting(false);
+  };
 
   return (
     <article className="tx-card rounded-xl p-3.5">
@@ -96,12 +114,35 @@ export const CalloutCard: React.FC<CalloutCardProps> = ({ callout: c, market }) 
 
       <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#757E80]">
         <div className="font-mono-num flex items-center gap-3">
-          <span className="inline-flex items-center gap-1" title="点赞数">
-            <Heart className="h-3.5 w-3.5" aria-hidden="true" /> {fmtNum(c.likes)}
-          </span>
+          <button
+            type="button"
+            disabled={liking}
+            onClick={() => void onLike()}
+            aria-pressed={Boolean(c.likedByMe)}
+            title={c.likedByMe ? '取消点赞' : '点赞这条观点'}
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+              c.likedByMe
+                ? 'bg-[#F26682]/15 text-[#F26682]'
+                : 'hover:bg-[#23252C] hover:text-[#F0F5F5]'
+            }`}
+          >
+            <Heart className={`h-3.5 w-3.5 ${c.likedByMe ? 'fill-current' : ''}`} aria-hidden="true" /> {fmtNum(c.likes)}
+          </button>
           <span className="inline-flex items-center gap-1" title="浏览数">
             <Eye className="h-3.5 w-3.5" aria-hidden="true" /> {fmtNum(c.views)}
           </span>
+          {c.canDelete && (
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={() => void onDelete()}
+              title="删除这条观点"
+              aria-label="删除这条观点"
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-sans text-[10.5px] text-[#757E80] transition hover:bg-[#F26682]/15 hover:text-[#F26682]"
+            >
+              <Trash2 className="h-3 w-3" aria-hidden="true" /> 删除
+            </button>
+          )}
         </div>
 
         <button

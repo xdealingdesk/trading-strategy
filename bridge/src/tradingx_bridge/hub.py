@@ -4,25 +4,36 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 
 from pydantic import ValidationError
 from starlette.applications import Starlette
-from starlette.requests import Request
+from starlette.requests import HTTPConnection, Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from tradingview_mcp.bridge.models import BridgeConfig, TradingViewSignal
-from tradingview_mcp.bridge.mt5_executor import ExecutionRouter
-from tradingview_mcp.bridge.risk_kernel import (
+from tradingx_bridge.models import BridgeConfig, TradingViewSignal, normalize_origin
+from tradingx_bridge.mt5_executor import ExecutionRouter
+from tradingx_bridge.risk_kernel import (
     is_entry_allowed,
     seconds_until_flatten,
     should_force_flatten,
 )
+
+log = logging.getLogger("tradingx_bridge.hub")
+
+# Browsers cannot set headers on a WebSocket handshake, so /ws/stream also accepts the secret as the
+# first message, {"cmd": "auth", "secret": "..."}, which must arrive within this many seconds.
+WS_AUTH_TIMEOUT_SEC = 10.0
+_URL_TOKEN_PARAMS = ("token", "secret")
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 class WebSocketBroadcaster:
@@ -40,8 +51,9 @@ class WebSocketBroadcaster:
     def relay_count(self) -> int:
         return len(self._relays)
 
-    async def connect(self, ws: WebSocket, relay: bool = False) -> None:
-        await ws.accept()
+    async def connect(self, ws: WebSocket, relay: bool = False, accept: bool = True) -> None:
+        if accept:
+            await ws.accept()
         if relay:
             self._relays.add(ws)
         else:
@@ -71,21 +83,76 @@ class WebSocketBroadcaster:
             self.disconnect(ws)
 
 
-def _verify_secret(expected: str, provided: str | None) -> bool:
-    if not provided:
+def _verify_secret(expected: str, provided: Any) -> bool:
+    if not isinstance(provided, str) or not provided:
         return False
     return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
 
 
+def _header_token(conn: HTTPConnection) -> str | None:
+    """Secret from X-Webhook-Secret, X-Bridge-Secret or Authorization (Bearer). Never from the URL."""
+    for name in ("x-webhook-secret", "x-bridge-secret"):
+        val = (conn.headers.get(name) or "").strip()
+        if val:
+            return val
+    auth = (conn.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        auth = auth[7:].strip()
+    return auth or None
+
+
 def _extract_auth_token(request: Request, body_dict: dict[str, Any] | None = None) -> str | None:
+    """Secret from the JSON body (TradingView alerts can only send a body) or from headers.
+
+    URL query parameters are never read: query strings end up in proxy, access and browser logs.
+    """
     if body_dict and isinstance(body_dict.get("secret"), str):
         return body_dict["secret"]
-    hdr = request.headers.get("x-webhook-secret") or request.headers.get("authorization")
-    if hdr:
-        if hdr.lower().startswith("bearer "):
-            return hdr[7:].strip()
-        return hdr.strip()
-    return request.query_params.get("token")
+    return _header_token(request)
+
+
+def _url_token_hint(conn: HTTPConnection) -> str:
+    if any(name in conn.query_params for name in _URL_TOKEN_PARAMS):
+        return " (a token in the URL query string is not accepted; send it in a header or the JSON body)"
+    return ""
+
+
+def _ip_in(addr: str, networks: Sequence[IPNetwork]) -> bool:
+    if not networks:
+        return False
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return any(ip in net for net in networks)
+
+
+def client_ip(conn: HTTPConnection, trusted_proxies: Sequence[IPNetwork]) -> str:
+    """Client address for logs. X-Forwarded-For is believed only when the peer is a configured proxy.
+
+    Nothing in the bridge grants access by address: a port-forward or SSH/SSM tunnel connects from
+    loopback, and a forwarded header can be forged, so every protected endpoint requires the secret.
+    """
+    peer = conn.client.host if conn.client else ""
+    if not _ip_in(peer, trusted_proxies):
+        return peer
+    hops = [h.strip() for h in (conn.headers.get("x-forwarded-for") or "").split(",") if h.strip()]
+    for hop in reversed(hops):
+        if not _ip_in(hop, trusted_proxies):
+            return hop
+    return hops[0] if hops else peer
+
+
+def _origin_allowed(ws: WebSocket, allowed: set[str]) -> bool:
+    """Browsers always send Origin on a WebSocket handshake; it must be allowlisted.
+
+    A client without an Origin header is not a browser (so cross-site hijacking does not apply);
+    it still has to present the secret.
+    """
+    origin = ws.headers.get("origin")
+    if origin is None:
+        return True
+    return normalize_origin(origin) in allowed
 
 
 def create_bridge_app(
@@ -95,6 +162,36 @@ def create_bridge_app(
 ) -> Starlette:
     hub = WebSocketBroadcaster()
     bg_tasks: list[asyncio.Task[Any]] = []
+    allowed_origins = set(config.ws_allowed_origins)
+    proxies = config.trusted_proxy_networks()
+
+    def _authorized(request: Request, body_dict: dict[str, Any] | None = None) -> bool:
+        return _verify_secret(config.webhook_secret, _extract_auth_token(request, body_dict))
+
+    def _reject_http(request: Request, message: str) -> JSONResponse:
+        # Log the path only: never the query string, which may carry a (rejected) token.
+        log.warning("auth rejected: %s %s from %s", request.method, request.url.path, client_ip(request, proxies))
+        return JSONResponse(
+            {"ok": False, "status": "REJECTED_AUTH", "message": message + _url_token_hint(request)},
+            status_code=401,
+        )
+
+    async def _close_ws(ws: WebSocket, code: int, reason: str) -> None:
+        log.warning("websocket rejected (%s): %s from %s", reason, ws.url.path, client_ip(ws, proxies))
+        try:
+            await ws.close(code=code, reason=reason)
+        except Exception:
+            pass
+
+    def _session_gate(now: datetime) -> dict[str, Any]:
+        entry_ok, win_reason = is_entry_allowed(now, config.no_overnight)
+        return {
+            "entry_allowed": entry_ok,
+            "reason": win_reason,
+            "seconds_to_eod_flatten": seconds_until_flatten(now, config.no_overnight),
+            "ws_clients": hub.client_count,
+            "ws_relays": hub.relay_count,
+        }
 
     async def _watchdog_loop() -> None:
         """Independent local CFD No-Overnight Guardian & Shadow SL/TP evaluator."""
@@ -130,14 +227,7 @@ def create_bridge_app(
                 if hub.client_count > 0 or hub.relay_count > 0:
                     now = datetime.now(timezone.utc)
                     state = await asyncio.to_thread(router.get_live_state, now)
-                    entry_ok, win_reason = is_entry_allowed(now, config.no_overnight)
-                    state["session_gate"] = {
-                        "entry_allowed": entry_ok,
-                        "reason": win_reason,
-                        "seconds_to_eod_flatten": seconds_until_flatten(now, config.no_overnight),
-                        "ws_clients": hub.client_count,
-                        "ws_relays": hub.relay_count,
-                    }
+                    state["session_gate"] = _session_gate(now)
                     await hub.broadcast("telemetry", state, include_relays=False)
             except asyncio.CancelledError:
                 raise
@@ -159,6 +249,12 @@ def create_bridge_app(
             router.backend.shutdown()
 
     async def health(_request: Request) -> JSONResponse:
+        # Unauthenticated liveness probe only: no account, mode, quote or position data.
+        return JSONResponse({"status": "ok"})
+
+    async def health_details(request: Request) -> JSONResponse:
+        if not _authorized(request):
+            return _reject_http(request, "Invalid bridge token")
         now = datetime.now(timezone.utc)
         state = await asyncio.to_thread(router.get_live_state, now)
         entry_ok, win_reason = is_entry_allowed(now, config.no_overnight)
@@ -185,17 +281,14 @@ def create_bridge_app(
             }
         )
 
-    async def api_state(_request: Request) -> JSONResponse:
+    async def api_state(request: Request) -> JSONResponse:
+        # Always authenticated: loopback is no proof of trust (port-forwards and tunnels arrive from
+        # 127.0.0.1 without forwarded headers), and forwarded headers can be forged.
+        if not _authorized(request):
+            return _reject_http(request, "Invalid bridge token")
         now = datetime.now(timezone.utc)
         state = await asyncio.to_thread(router.get_live_state, now)
-        entry_ok, win_reason = is_entry_allowed(now, config.no_overnight)
-        state["session_gate"] = {
-            "entry_allowed": entry_ok,
-            "reason": win_reason,
-            "seconds_to_eod_flatten": seconds_until_flatten(now, config.no_overnight),
-            "ws_clients": hub.client_count,
-            "ws_relays": hub.relay_count,
-        }
+        state["session_gate"] = _session_gate(now)
         return JSONResponse(state)
 
     async def webhook_tradingview(request: Request) -> JSONResponse:
@@ -208,9 +301,8 @@ def create_bridge_app(
         except Exception as exc:
             return JSONResponse({"ok": False, "status": "INVALID_JSON", "message": f"Malformed JSON: {exc}"}, status_code=400)
 
-        token = _extract_auth_token(request, body_dict)
-        if not _verify_secret(config.webhook_secret, token):
-            return JSONResponse({"ok": False, "status": "REJECTED_AUTH", "message": "Invalid webhook secret"}, status_code=401)
+        if not _authorized(request, body_dict):
+            return _reject_http(request, "Invalid webhook secret")
 
         try:
             signal = TradingViewSignal.model_validate(body_dict)
@@ -233,28 +325,52 @@ def create_bridge_app(
                 body_dict = json.loads(raw.decode("utf-8"))
         except Exception:
             body_dict = None
-        token = _extract_auth_token(request, body_dict)
-        if not _verify_secret(config.webhook_secret, token):
-            return JSONResponse({"ok": False, "status": "REJECTED_AUTH", "message": "Invalid secret"}, status_code=401)
+        if not isinstance(body_dict, dict):
+            body_dict = None
+        if not _authorized(request, body_dict):
+            return _reject_http(request, "Invalid secret")
 
         res = await asyncio.to_thread(router.flatten_all_managed, "MANUAL_API_FLATTEN")
         await hub.broadcast("execution", res.model_dump())
         return JSONResponse(res.model_dump())
 
+    async def _first_message_auth(ws: WebSocket) -> bool:
+        """After accept(): the first message must be {"cmd": "auth", "secret": "..."} (browser clients)."""
+        try:
+            raw = await asyncio.wait_for(ws.receive_text(), timeout=WS_AUTH_TIMEOUT_SEC)
+            msg = json.loads(raw)
+        except Exception:
+            return False
+        return (
+            isinstance(msg, dict)
+            and str(msg.get("cmd", "")).lower() == "auth"
+            and _verify_secret(config.webhook_secret, msg.get("secret"))
+        )
+
     async def ws_stream(ws: WebSocket) -> None:
-        await hub.connect(ws, relay=False)
+        # Checked on every connection, loopback included: see api_state.
+        if not _origin_allowed(ws, allowed_origins):
+            await _close_ws(ws, 1008, "Origin not allowed")
+            return
+        token = _header_token(ws)
+        if token is not None:
+            if not _verify_secret(config.webhook_secret, token):
+                await _close_ws(ws, 1008, "Invalid bridge token")
+                return
+            await ws.accept()
+        else:
+            await ws.accept()
+            if not await _first_message_auth(ws):
+                await _close_ws(ws, 1008, "Authentication required")
+                return
+            await ws.send_text(json.dumps({"type": "auth_ok"}))
+        # Only authenticated sockets join the broadcast set.
+        await hub.connect(ws, relay=False, accept=False)
         try:
             # Send immediate state snapshot on connect
             now = datetime.now(timezone.utc)
             state = await asyncio.to_thread(router.get_live_state, now)
-            entry_ok, win_reason = is_entry_allowed(now, config.no_overnight)
-            state["session_gate"] = {
-                "entry_allowed": entry_ok,
-                "reason": win_reason,
-                "seconds_to_eod_flatten": seconds_until_flatten(now, config.no_overnight),
-                "ws_clients": hub.client_count,
-                "ws_relays": hub.relay_count,
-            }
+            state["session_gate"] = _session_gate(now)
             await ws.send_text(json.dumps({"type": "telemetry", "data": state}, ensure_ascii=False))
 
             while True:
@@ -290,10 +406,9 @@ def create_bridge_app(
             hub.disconnect(ws)
 
     async def ws_mt5_relay(ws: WebSocket) -> None:
-        """Authenticated WebSocket connector for remote/local MT5 worker relays."""
-        token = ws.query_params.get("token") or ws.headers.get("x-webhook-secret")
-        if not _verify_secret(config.webhook_secret, token):
-            await ws.close(code=4401, reason="Unauthorized")
+        """Authenticated WebSocket connector for remote/local MT5 worker relays (secret in a header)."""
+        if not _origin_allowed(ws, allowed_origins) or not _verify_secret(config.webhook_secret, _header_token(ws)):
+            await _close_ws(ws, 4401, "Unauthorized")
             return
         await hub.connect(ws, relay=True)
         try:
@@ -332,6 +447,7 @@ def create_bridge_app(
     routes = [
         Route("/", dashboard, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
+        Route("/health/details", health_details, methods=["GET"]),
         Route("/api/state", api_state, methods=["GET"]),
         Route("/webhook/tradingview", webhook_tradingview, methods=["POST"]),
         Route("/api/flatten-all", api_flatten_all, methods=["POST"]),
@@ -369,7 +485,7 @@ _DASHBOARD_HTML = """<!doctype html>
   th { color:var(--muted); font-weight:600; }
   .pos { color:var(--green); } .neg { color:var(--red); } .cyan { color:var(--cyan); }
   .controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:10px; }
-  input { background:#0b1220; border:1px solid var(--border); color:#fff; padding:7px 10px; border-radius:8px; font-size:13px; }
+  input, select { background:#0b1220; border:1px solid var(--border); color:#fff; padding:7px 10px; border-radius:8px; font-size:13px; }
   button { cursor:pointer; border:none; border-radius:8px; padding:8px 14px; font-size:13px; font-weight:600; color:#fff; background:#2563eb; }
   button.buy { background:#059669; } button.sell { background:#dc2626; } button.flat { background:#d97706; }
   pre { background:#070b12; border:1px solid var(--border); padding:12px; border-radius:8px; max-height:260px; overflow:auto; font-size:12px; color:#cbd5e1; }
@@ -417,9 +533,12 @@ _DASHBOARD_HTML = """<!doctype html>
       <tbody id="posBody"><tr><td colspan="8" style="color:#64748b">当前空仓</td></tr></tbody>
     </table>
     <div class="controls">
-      <input id="secInput" type="password" placeholder="输入 webhook_secret 用于手动测试/一键全平" style="width:300px" />
-      <button class="buy" onclick="sendTest('TRAD_ST_EMA','ENTER_LONG')">模拟 S1 传统做多</button>
-      <button class="sell" onclick="sendTest('XHS_AI_4ENGINE','ENTER_SHORT')">模拟 S2 小红书做空</button>
+      <input id="secInput" type="password" placeholder="webhook_secret（实时流、手动测试、一键全平都需要）" style="width:300px" />
+      <button onclick="connectWs()">连接实时流</button>
+      <select id="stratSel"></select>
+      <input id="slInput" type="number" step="0.01" min="0" placeholder="止损价（策略未允许裸单时必填）" style="width:220px" />
+      <button class="buy" onclick="sendTest('ENTER_LONG')">测试做多</button>
+      <button class="sell" onclick="sendTest('ENTER_SHORT')">测试做空</button>
       <button class="flat" onclick="flattenAll()">一键全平受控仓位</button>
     </div>
   </div>
@@ -432,7 +551,27 @@ _DASHBOARD_HTML = """<!doctype html>
 
 <script>
 const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
-let ws;
+let ws = null;
+let wsRetry = null;
+function setWsBadge(text, cls) {
+  const b = document.getElementById('wsBadge');
+  b.textContent = text;
+  b.className = 'badge ' + cls;
+}
+function renderStrategies(strats) {
+  const sel = document.getElementById('stratSel');
+  const ids = Object.keys(strats || {});
+  if (Array.from(sel.options).map(o => o.value).join('|') === ids.join('|')) return;
+  const prev = sel.value;
+  sel.innerHTML = '';
+  for (const id of ids) {
+    const opt = document.createElement('option');
+    opt.value = id;
+    opt.textContent = `${id} [${strats[id].magic}]`;
+    sel.appendChild(opt);
+  }
+  if (ids.includes(prev)) sel.value = prev;
+}
 function fmtSec(s) {
   if (!s || s <= 0) return '已进入平仓/空仓期';
   const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), sec = s%60;
@@ -441,6 +580,7 @@ function fmtSec(s) {
 function renderState(st) {
   const m = st.mt5 || {};
   const g = st.session_gate || {};
+  renderStrategies(st.strategies);
   document.getElementById('modeBadge').textContent = `MODE: ${(st.execution_mode||'').toUpperCase()}`;
   document.getElementById('modeBadge').className = 'badge ' + (st.execution_mode === 'live' ? 'b-err' : 'b-warn');
   document.getElementById('mt5Badge').textContent = m.connected ? `MT5: ${m.login} (${m.account_type})` : 'MT5: 离线';
@@ -481,25 +621,37 @@ function renderState(st) {
   }
 }
 function connectWs() {
-  ws = new WebSocket(`${wsProto}://${location.host}/ws/stream`);
-  ws.onopen = () => { document.getElementById('wsBadge').textContent = 'WebSocket 已连接'; document.getElementById('wsBadge').className = 'badge b-ok'; };
-  ws.onmessage = (ev) => {
+  clearTimeout(wsRetry);
+  if (ws) { const old = ws; ws = null; old.close(); }
+  const secret = document.getElementById('secInput').value.trim();
+  if (!secret) { setWsBadge('输入 webhook_secret 后连接实时流', 'b-warn'); return; }
+  setWsBadge('WebSocket 连接中...', 'b-warn');
+  const sock = new WebSocket(`${wsProto}://${location.host}/ws/stream`);
+  ws = sock;
+  // Browsers cannot set headers on a WebSocket handshake: authenticate with the first message.
+  sock.onopen = () => sock.send(JSON.stringify({ cmd: 'auth', secret }));
+  sock.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.type === 'telemetry') renderState(msg.data);
+    if (msg.type === 'auth_ok') setWsBadge('WebSocket 已连接', 'b-ok');
+    else if (msg.type === 'telemetry') renderState(msg.data);
     else {
       const box = document.getElementById('logBox');
       box.textContent = `[WS ${msg.type}] ${JSON.stringify(msg.data)}\\n` + box.textContent;
     }
   };
-  ws.onclose = () => {
-    document.getElementById('wsBadge').textContent = 'WebSocket 断线重连中...';
-    document.getElementById('wsBadge').className = 'badge b-err';
-    setTimeout(connectWs, 2000);
+  sock.onclose = (ev) => {
+    if (ws !== sock) return;
+    if (ev.code === 1008) { setWsBadge('实时流认证失败：检查 webhook_secret 后重新连接', 'b-err'); return; }
+    setWsBadge('WebSocket 断线重连中...', 'b-err');
+    wsRetry = setTimeout(connectWs, 2000);
   };
 }
-async function sendTest(stratId, action) {
+async function sendTest(action) {
   const secret = document.getElementById('secInput').value.trim();
-  const payload = { secret, event_id: `UI_TEST|${stratId}|${Date.now()}|${action}`, strategy_id: stratId, action, symbol: 'OANDA:XAUUSD', tf: '30', price: 0, sl: 0, tp: 0, vol_mult: 1.0, confidence: 80, comment: 'UI_Test' };
+  const stratId = document.getElementById('stratSel').value;
+  if (!stratId) { alert('当前配置没有可测试的策略'); return; }
+  const sl = Number(document.getElementById('slInput').value) || 0;
+  const payload = { secret, event_id: `UI_TEST|${stratId}|${Date.now()}|${action}`, strategy_id: stratId, action, symbol: 'OANDA:XAUUSD', tf: '30', price: 0, sl, tp: 0, vol_mult: 1.0, confidence: 80, comment: 'UI_Test' };
   const r = await fetch('/webhook/tradingview', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload) });
   alert(JSON.stringify(await r.json(), null, 2));
 }

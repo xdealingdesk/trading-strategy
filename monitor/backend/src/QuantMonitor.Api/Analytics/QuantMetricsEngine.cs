@@ -40,8 +40,15 @@ public static class QuantMetricsEngine
         DateTimeOffset nowUtc,
         double? authoritativeBalance = null,
         double? authoritativeEquity = null,
-        IReadOnlyList<CapitalFlow>? capitalFlows = null)
+        IReadOnlyList<CapitalFlow>? capitalFlows = null,
+        double? dayStartEquity = null,
+        string accountTradeMode = "UNKNOWN",
+        string accountCurrency = "USD",
+        bool positionsComplete = true,
+        long snapshotSequence = 0,
+        bool snapshotComplete = true)
     {
+        var complete = snapshotComplete && positionsComplete;
         var safeInitial = Math.Max(initialCapital, 1.0);
         var orderedTrades = roundTrips
             .OrderBy(t => t.ExitTimeUnix)
@@ -68,12 +75,45 @@ public static class QuantMetricsEngine
         // balance, never the profit, the (time-weighted) return or the drawdown.
         var totalNetProfit = Math.Round(realizedNetProfit + floatingPnl, 2);
 
-        // Today PnL (UTC day)
+        // Today PnL (UTC day): use persisted/observed day-start equity minus today's external capital flows when
+        // available. If overnight positions are open and no day-start baseline exists, mark TodayPnl unavailable
+        // instead of counting yesterday's carried floating profit as today's P&L (M1).
         var todayStartUnix = new DateTimeOffset(nowUtc.Year, nowUtc.Month, nowUtc.Day, 0, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
         var todayRealized = orderedTrades.Where(t => t.ExitTimeUnix >= todayStartUnix).Sum(t => t.NetProfit);
-        var todayPnl = Math.Round(todayRealized + floatingPnl, 2);
-        var equityAtDayStart = Math.Max(1.0, equity - todayPnl);
-        var todayReturnPct = Math.Round((todayPnl / equityAtDayStart) * 100.0, 2);
+        var todayFlows = flows.Where(f => f.TimeUnix >= todayStartUnix).Sum(f => f.Amount);
+        var hasOvernightOpen = openPositions.Any(p => p.OpenTimeUnix > 0 && p.OpenTimeUnix < todayStartUnix);
+
+        bool todayPnlAvailable;
+        double todayPnl;
+        double equityAtDayStart;
+        if (!complete)
+        {
+            // An incomplete snapshot (account, positions or deal history not read this round) cannot say what
+            // today made: a failed login or position query would otherwise show as a loss or gain.
+            todayPnlAvailable = false;
+            todayPnl = 0.0;
+            equityAtDayStart = Math.Max(1.0, equity);
+        }
+        else if (dayStartEquity.HasValue && dayStartEquity.Value > 0)
+        {
+            todayPnlAvailable = true;
+            todayPnl = Math.Round((equity - dayStartEquity.Value) - todayFlows, 2);
+            equityAtDayStart = Math.Max(1.0, dayStartEquity.Value + Math.Max(0.0, todayFlows));
+        }
+        else if (hasOvernightOpen)
+        {
+            todayPnlAvailable = false;
+            todayPnl = 0.0;
+            equityAtDayStart = Math.Max(1.0, equity);
+        }
+        else
+        {
+            todayPnlAvailable = true;
+            todayPnl = Math.Round(todayRealized + floatingPnl, 2);
+            equityAtDayStart = Math.Max(1.0, equity - todayPnl - todayFlows);
+        }
+
+        var todayReturnPct = todayPnlAvailable ? Math.Round((todayPnl / equityAtDayStart) * 100.0, 2) : 0.0;
 
         // Build Equity & Drawdown Curve
         var equityCurve = new List<EquityPointDto>(orderedTrades.Count + 2);
@@ -192,8 +232,13 @@ public static class QuantMetricsEngine
         // Compact 36-point sparkline for high-density leaderboard rendering (100+ rows)
         var sparkline = DownsampleSparkline(equityCurve, 36);
 
-        // Zero-overnight compliance audit (swap near zero across closed & open)
-        var zeroOvernightCompliant = Math.Abs(totalSwap) < 0.01;
+        // Zero-overnight compliance audit: sum absolute swap per trade and open position so opposite-signed swaps
+        // (+10 and -10) never cancel out to zero (R2).
+        var grossAbsSwap = orderedTrades.Sum(t => Math.Abs(t.Swap)) + openPositions.Sum(p => Math.Abs(p.Swap));
+        var zeroOvernightCompliant = grossAbsSwap < 0.01;
+        var normTradeMode = string.IsNullOrWhiteSpace(accountTradeMode) ? "UNKNOWN" : accountTradeMode.Trim().ToUpperInvariant();
+        // Unknown stays unknown (""): the arena converts nothing it cannot convert, instead of assuming USD.
+        var normCurrency = string.IsNullOrWhiteSpace(accountCurrency) ? string.Empty : accountCurrency.Trim().ToUpperInvariant();
 
         var summary = new StrategySummaryDto(
             StrategyId: strategyId,
@@ -227,7 +272,17 @@ public static class QuantMetricsEngine
             TotalSwap: totalSwap,
             ZeroOvernightCompliant: zeroOvernightCompliant,
             Sparkline: sparkline,
-            LastUpdatedUtc: nowUtc);
+            LastUpdatedUtc: nowUtc,
+            RealizedProfit: realizedNetProfit,
+            AccountTradeMode: normTradeMode,
+            AccountCurrency: normCurrency,
+            NormalizedEquity: Math.Round(liveIndex * 100.0, 3),
+            PositionsComplete: positionsComplete,
+            SnapshotSequence: snapshotSequence,
+            TodayPnlAvailable: todayPnlAvailable,
+            SnapshotComplete: complete,
+            TodayRealizedPnl: complete ? Math.Round(todayRealized, 2) : 0.0,
+            TodayBaseEquity: todayPnlAvailable ? Math.Round(equityAtDayStart, 2) : 0.0);
 
         return new QuantAnalysisResult(
             Summary: summary,
@@ -262,10 +317,16 @@ public static class QuantMetricsEngine
         var totalBalance = Math.Round(strategies.Sum(s => s.Balance), 2);
         var totalEquity = Math.Round(strategies.Sum(s => s.Equity), 2);
         var totalFloating = Math.Round(strategies.Sum(s => s.FloatingPnl), 2);
-        var todayTotal = Math.Round(strategies.Sum(s => s.TodayPnl), 2);
-        var todayRealized = Math.Round(todayTotal - totalFloating, 2);
-        var startOfDayEquity = Math.Max(1.0, totalEquity - todayTotal);
-        var todayReturnPct = Math.Round((todayTotal / startOfDayEquity) * 100.0, 2);
+
+        // Today: the same caliber as each strategy (AnalyzeStrategy). Only strategies whose today figure is available
+        // count; the realized part is the round trips closed today (not "total − all floating", which counted
+        // yesterday's carried floating P&L as a realized loss), and the return is measured against their summed
+        // start-of-day equity.
+        var todayCounted = strategies.Where(s => s.TodayPnlAvailable).ToList();
+        var todayTotal = Math.Round(todayCounted.Sum(s => s.TodayPnl), 2);
+        var todayRealized = Math.Round(todayCounted.Sum(s => s.TodayRealizedPnl), 2);
+        var startOfDayEquity = Math.Max(1.0, todayCounted.Sum(s => s.TodayBaseEquity > 0 ? s.TodayBaseEquity : s.Equity - s.TodayPnl));
+        var todayReturnPct = todayCounted.Count > 0 ? Math.Round((todayTotal / startOfDayEquity) * 100.0, 2) : 0.0;
         var cumProfit = Math.Round(strategies.Sum(s => s.NetProfit), 2);   // B1: trading results, not equity − capital
         var cumReturnPct = totalInitial > 0 ? Math.Round((cumProfit / totalInitial) * 100.0, 2) : 0.0;
         var avgWinRate = Math.Round(strategies.Average(s => s.WinRatePct), 2);
@@ -300,7 +361,8 @@ public static class QuantMetricsEngine
             TotalClosedTrades: strategies.Sum(s => s.TotalTrades),
             TotalSwapPaid: totalSwap,
             ZeroSwapViolations: zeroSwapViolations,
-            UpdatedAtUtc: nowUtc);
+            UpdatedAtUtc: nowUtc,
+            TodayPnlUnavailableCount: strategies.Count - todayCounted.Count);
     }
 
     public static CorrelationMatrixDto ComputeCorrelationMatrix(

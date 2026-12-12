@@ -70,6 +70,7 @@ export const PortfolioKpiBar: React.FC<PortfolioKpiBarProps> = ({ strategies }) 
 
   const swapClean = overview.zeroSwapViolations === 0;
   const worst = derived.worst;
+  const todayMissing = overview.todayPnlUnavailableCount ?? 0;
 
   return (
     <div className="space-y-2">
@@ -95,7 +96,12 @@ export const PortfolioKpiBar: React.FC<PortfolioKpiBarProps> = ({ strategies }) 
         />
         <Card
           label="今日盈亏 (UTC)"
-          title="UTC 当日已平仓盈亏 + 当前浮动盈亏"
+          title={
+            '各策略今日盈亏之和（与策略列表同一口径：UTC 当日净值变化，扣除当日出入金；已平仓 = 当日平仓的交易）。' +
+            (todayMissing > 0
+              ? `另有 ${todayMissing} 个策略今日数据暂不可用（缺少当日起始净值或本轮数据不完整），未计入。`
+              : '')
+          }
           icon={
             overview.todayTotalPnl < 0 ? (
               <TrendingDown className={`h-3.5 w-3.5 ${pnlClass(overview.todayTotalPnl)}`} aria-hidden="true" />
@@ -109,6 +115,7 @@ export const PortfolioKpiBar: React.FC<PortfolioKpiBarProps> = ({ strategies }) 
             <>
               <span className={pnlClass(overview.todayReturnPct)}>{fmtPct(overview.todayReturnPct)}</span> · 已平仓{' '}
               <span className={pnlClass(overview.todayRealizedPnl)}>{fmtUsd(overview.todayRealizedPnl, true)}</span>
+              {todayMissing > 0 && <span className="font-sans text-[#F2C366]"> · {todayMissing} 个未计入</span>}
             </>
           }
         />
