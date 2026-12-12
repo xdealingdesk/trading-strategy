@@ -80,6 +80,10 @@ builder.Services.AddSingleton<IMt5MonitorDataSource>(sp =>
 });
 
 builder.Services.AddSingleton<OwnerDeskReader>();
+builder.Services.AddSingleton<OwnerStream>();
+builder.Services.AddSingleton<OwnerExecution>();
+builder.Services.AddSingleton<IOwnerStreamSource, OwnerStreamSource>();
+builder.Services.AddHostedService<OwnerManagerWakeService>();
 builder.Services.AddSingleton<OwnerDeskHealthService>();
 builder.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<IOptions<MonitorOptions>>().Value.OwnerDesk.Enabled
     ? sp.GetRequiredService<OwnerDeskHealthService>() : sp.GetRequiredService<ArenaEngineService>());
@@ -163,6 +167,7 @@ MonitorStartupValidator.ThrowIfInvalid(app.Services);
 LogStartupPosture(app);
 
 app.UseForwardedHeaders();
+app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(15) });
 app.UseCors("QuantMonitorCors");
 app.UseAuthentication();
 app.UseAuthorization();
@@ -172,6 +177,10 @@ app.MapAuthAndAdminEndpoints();
 if (app.Services.GetRequiredService<IOptions<MonitorOptions>>().Value.OwnerDesk.Enabled)
 {
     app.MapOwnerDeskEndpoints();
+    // Browser WebSocket upgrades cannot set Authorization. The first frame must
+    // authenticate before the stream is allowed to access any account data.
+    app.MapGet("/api/operator/stream", (HttpContext http, OwnerStream stream) =>
+        stream.ServeAsync(http)).AllowAnonymous();
     // Research reports predate production account bindings and carry no account-holder information.
     app.MapGet("/api/library/backtests", (StrategyLibraryReader reader, IOptions<MonitorOptions> options) =>
         Results.Ok(reader.GetArchive() with { Studies = options.Value.OwnerDesk.Studies, Correlation = options.Value.OwnerDesk.Correlation }))

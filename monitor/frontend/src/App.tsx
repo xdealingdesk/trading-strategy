@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowUpRight, BookOpen, Layers3, LayoutDashboard, LockKeyhole, LogOut } from 'lucide-react';
 import { AuthProvider, useAuth } from './auth/AuthContext';
 import { OwnerSignIn, PasswordRecoveryModal } from './components/auth/AuthPanel';
@@ -7,6 +7,7 @@ import { PortfolioWorkspace } from './components/operator/PortfolioWorkspace';
 import { ResearchCompare } from './components/operator/ResearchCompare';
 import { LoadingBlock } from './components/ui/QueryState';
 import { ToastProvider } from './components/ui/ToastProvider';
+import { createCloseBook } from './lib/operatorStream';
 
 type Page = 'portfolio' | 'research';
 function readRoute() {
@@ -18,6 +19,7 @@ function readRoute() {
 
 function OperatorShell() {
   const auth = useAuth();
+  const closeBook = useMemo(createCloseBook, [auth.userId]);
   const [route, setRoute] = useState(readRoute);
   const operator = auth.ready && auth.isAdmin && auth.user != null && auth.me?.authenticated === true &&
     auth.me.authMode === 'supabase' && auth.me.userId === auth.user.id && !auth.roleUnavailable && !auth.serverRejectedSession;
@@ -55,7 +57,7 @@ function OperatorShell() {
       {route.page === 'research'
         ? <BacktestArchive key={route.magic ?? 'all'} initialSearch={route.magic === null ? '' : String(route.magic)} />
         : !auth.ready || (auth.user && auth.verifyingRole) ? <LoadingBlock label="正在验证运营者身份…" />
-        : operator && auth.userId ? <div className="op-stack"><PortfolioWorkspace key={auth.userId} userId={auth.userId} selected={route.magic}
+        : operator && auth.userId ? <div className="op-stack"><PortfolioWorkspace key={auth.userId} userId={auth.userId} closeBook={closeBook} selected={route.magic}
             choose={magic => navigate('portfolio', magic)} research={s => research(s.magic)} />
             {route.magic === null && <ResearchCompare open={research} />}</div>
         : <div className="op-stack">

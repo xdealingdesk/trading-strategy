@@ -11,6 +11,8 @@ const server = await createServer({ root, logLevel: 'error', optimizeDeps: { noD
 after(() => server.close());
 const { PortfolioView, rankStrategies } = await server.ssrLoadModule('/src/components/operator/PortfolioWorkspace.tsx');
 const { ResearchCompare } = await server.ssrLoadModule('/src/components/operator/ResearchCompare.tsx');
+const { closeTarget, createCloseBook, streamUrl, startOperatorStream, parseSnapshot, keepNewerReviews } = await server.ssrLoadModule('/src/lib/operatorStream.ts');
+const { setAccessTokenProvider } = await server.ssrLoadModule('/src/lib/http.ts');
 const ignore = () => {};
 const data = {
   asOfUtc: '2026-12-12T00:00:00Z', currency: 'USD', complete: false, accountsComplete: true, verifiedCount: 0, totalCount: 1,
@@ -125,4 +127,248 @@ test('sampled risk is distinct from EA self-report and stays blank for incomplet
   assert.match(detail, /最长采样间隔 4 分钟/);
   const invalid = renderPortfolio({ ...strategy, brokerVerified: false }, null, { drawdown });
   assert.doesNotMatch(invalid, /1\.21%|3\.45%|8\.44%/);
+});
+
+const streamBook = { ...data, strategies: [baseStrategy] };
+const tick = { magic: 6001, symbol: 'XAUUSD', bid: 3084.25, ask: 3084.47, digits: 2, timeUtc: data.asOfUtc, fresh: true };
+const snapshot = { type: 'snapshot', seq: 1, asOfUtc: data.asOfUtc, portfolio: streamBook, quotes: [tick] };
+
+test('WebSocket origin uses encrypted transport and rejects credentials in URLs', () => {
+  const base = 'https://desk.example';
+  assert.equal(streamUrl(base, 'https://api.example/api/operator/stream'), 'wss://api.example/api/operator/stream');
+  assert.equal(streamUrl('http://localhost:5173', '/api/operator/stream'), 'ws://localhost:5173/api/operator/stream');
+  for (const path of ['http://api.example/private', 'https://a:b@api.example', '/api/operator/stream?token=unsafe', '/api/operator/stream#unsafe'])
+    assert.throws(() => streamUrl(base, path));
+});
+
+test('invalid or foreign prices cannot replace or hide a valid position snapshot', () => {
+  for (const bad of [undefined, '', 'broken', '{}', '{"type":"snapshot","seq":99}', JSON.stringify({ ...snapshot, seq: -1 })])
+    assert.equal(parseSnapshot(bad), null);
+  const quotes = [tick, { ...tick, symbol: 'XAUUSD.' }, { ...tick, magic: 8001 }, { ...tick, ask: 10 },
+    { ...tick, bid: 0 }, { ...tick, timeUtc: 'invalid' }, { ...tick, fresh: 'false' }];
+  const parsed = parseSnapshot(JSON.stringify({ ...snapshot, quotes }));
+  assert.deepEqual(parsed.quotes, [tick]);
+  assert.deepEqual(parsed.portfolio, streamBook);
+  const newReview = { ...baseStrategy.review, version: 3, bindingId: 'book-1' };
+  const old = { ...data, strategies: [{ ...baseStrategy, review: newReview }] };
+  const next = { ...data, strategies: [{ ...baseStrategy, review: { ...newReview, version: 1 } }] };
+  assert.equal(keepNewerReviews(next, old).strategies[0].review.version, 3);
+  assert.equal(keepNewerReviews(streamBook, old).strategies[0].review.version, 1);
+});
+
+test('quote status is independent from connection status and holds lossless position IDs', () => {
+  function render(mode, fresh) {
+    return renderToStaticMarkup(React.createElement(PortfolioView, {
+      data: { ...data, strategies: [{ ...baseStrategy, accountPositions: [{ positionId: 9007199254740992,
+        positionTicket: '9007199254740993', symbol: 'XAUUSD', side: 'LONG', lots: 0.1 }] }] },
+      selected: 6001, choose: ignore, research: ignore, save: ignore, reload: ignore, stream: { mode, frame: { ...snapshot, quotes: [{ ...tick, fresh }] } },
+    }));
+  }
+  const valid = render('live', true);
+  assert.match(valid, /3084\.25/);
+  assert.match(valid, /3084\.47/);
+  assert.match(valid, /9007199254740993/);
+  assert.doesNotMatch(valid, /9007199254740992/);
+  assert.match(valid, /整户持仓 1 笔/);
+  assert.match(valid, /报价有效/);
+  const stale = render('live', false);
+  assert.match(stale, /报价已过期/);
+  const fallback = render('fallback', true);
+  assert.match(fallback, /推送中断/);
+  assert.doesNotMatch(fallback, /3084\.25|3084\.47|报价有效/);
+});
+
+test('auth before data, reconnect after silence, resync position deletions, refuse old socket frames and stop on revoked roles', async () => {
+  const oldSocket = globalThis.WebSocket;
+  const oldWindow = globalThis.window, oldDocument = globalThis.document;
+  const timers = new Map(), sockets = [], frames = [];
+  let fallback = 0, denied = 0, id = 0, token = 'fake-1';
+  class FakeSocket {
+    constructor(url) { this.url = url; sockets.push(this); }
+    send(message) { this.auth = JSON.parse(message); }
+    close() { this.closed = true; }
+    receive(message) { this.onmessage({ data: JSON.stringify(message) }); }
+  }
+  globalThis.WebSocket = FakeSocket;
+  globalThis.window = { location: { origin: 'https://desk.example' }, addEventListener: ignore, removeEventListener: ignore,
+    setTimeout(fn, delay) { timers.set(++id, { fn, delay }); return id; },
+    clearTimeout(key) { timers.delete(key); } };
+  globalThis.document = { addEventListener: ignore, removeEventListener: ignore };
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const fire = async (min, max) => {
+    assert.equal(timers.size, 1);
+    const [key, { fn, delay }] = Array.from(timers)[0];
+    assert.ok(delay >= min && delay <= max);
+    timers.delete(key);
+    fn();
+    await turn();
+  };
+  setAccessTokenProvider(() => token);
+  const { stop } = startOperatorStream({ snapshot: (frame, first) => frames.push([frame, first]), fallback: () => fallback++, denied: () => denied++ });
+  try {
+    await turn();
+    const first = sockets[0];
+    assert.doesNotMatch(first.url, /fake-1|[?#]/);
+    first.onopen();
+    assert.deepEqual(first.auth, { type: 'auth', token: 'fake-1' });
+    first.receive({ ...snapshot, seq: 5, portfolio: { ...data, strategies: [{ ...baseStrategy, positions: [{ positionId: 7 }] }] } });
+    first.receive({ ...snapshot, seq: 5 });
+    first.receive({ ...snapshot, seq: 4 });
+    assert.equal(frames.length, 1);
+    first.receive({ ...snapshot, seq: 6 });
+    assert.equal(frames[1][0].portfolio.strategies[0].positions.length, 0);
+    assert.equal(frames[1][1], false);
+    await fire(12000, 12000);
+    assert.equal(fallback, 1);
+    assert.equal(first.closed, true);
+    token = 'fake-2';
+    await fire(500, 750);
+    const second = sockets[1];
+    second.onopen();
+    assert.equal(second.auth.token, 'fake-2');
+    first.receive({ ...snapshot, seq: 88 });
+    second.receive(snapshot);
+    assert.equal(frames.length, 3);
+    assert.equal(frames[2][1], true);
+    second.onclose({ code: 4403 });
+    assert.equal(denied, 1);
+    assert.equal(timers.size, 0);
+    second.receive({ ...snapshot, seq: 2 });
+    assert.equal(frames.length, 3);
+  } finally {
+    stop();
+    setAccessTokenProvider(() => null);
+    globalThis.WebSocket = oldSocket;
+    globalThis.window = oldWindow;
+    globalThis.document = oldDocument;
+  }
+});
+
+function liveHolding() {
+  const now = new Date().toISOString();
+  const p = { positionTicket: '9007199254740993', login: baseStrategy.login, magicNumber: baseStrategy.magic,
+    symbol: baseStrategy.symbol, lots: 0.06, side: 'SHORT' };
+  const row = { ...baseStrategy, state: 'VERIFIED', brokerVerified: true, online: true, brokerAsOfUtc: now, heartbeatUtc: now, executionStatus: 'ACTIVE',
+    review: { ...baseStrategy.review, bindingId: 'verified-binding' }, positions: [p], accountPositions: [p] };
+  const frame = { ...snapshot, asOfUtc: now, portfolio: { ...data, asOfUtc: now, strategies: [row] },
+    closeEnabled: true, quotes: [{ ...tick, timeUtc: now }] };
+  const target = closeTarget(frame, row, p, Date.now());
+  return { p, row, frame, target };
+}
+
+test('ticket close needs fresh live permission, exact binding/side and an unambiguous broker ticket', () => {
+  const { p, row, frame, target } = liveHolding();
+  assert.equal(target.positionTicket, '9007199254740993');
+  const now = Date.now();
+  for (const invalid of [
+    { closeEnabled: false }, { closeEnabled: 'true' }, { closeEnabled: undefined }, { quotes: [] },
+    { quotes: [tick, tick] }, { quotes: [{ ...frame.quotes[0], fresh: false }] },
+    { quotes: [{ ...frame.quotes[0], timeUtc: new Date(now - 6000).toISOString() }] },
+    { asOfUtc: new Date(now - 6000).toISOString() },
+  ]) assert.equal(closeTarget({ ...frame, ...invalid }, row, p, now), null);
+  for (const bad of [{ online: false }, { brokerVerified: false }, { state: 'IDENTITY_MISMATCH' }, { positions: [p, p] },
+    { heartbeatUtc: null }, { executionStatus: 'ALGO_DISABLED' }, { accountPositions: [{ ...p, lots: 1 }] },
+    { accountVerified: false }, { review: null }, { brokerAsOfUtc: new Date(now - 11000).toISOString() }])
+    assert.equal(closeTarget(frame, { ...row, ...bad }, p, now), null);
+  for (const bad of [{ login: 1 }, { magicNumber: 0 }, { symbol: 'OTHER' }, { lots: 0 }, { side: 'BUY' }, { positionTicket: 10 },
+    { positionTicket: '18446744073709551616' }, { positionTicket: '1.0' }]) {
+    const badPosition = { ...p, ...bad };
+    assert.equal(closeTarget(frame, { ...row, positions: [badPosition] }, badPosition, now), null);
+  }
+  const render = (stream) => renderToStaticMarkup(React.createElement(PortfolioView, {
+    data: frame.portfolio, selected: row.magic, choose: ignore, research: ignore, save: ignore,
+    reload: ignore, stream, execute: { close: ignore, receipt: null, book: createCloseBook() },
+  }));
+  assert.match(render({ mode: 'live', frame }), />平仓<\/button>/);
+  assert.doesNotMatch(render({ mode: 'live', frame: { ...frame, closeEnabled: false } }), />平仓<\/button>/);
+  assert.doesNotMatch(render({ mode: 'fallback' }), />平仓<\/button>/);
+});
+
+test('close is sent only once with exact ticket, receipts correlated, and disconnect never replays orders', async () => {
+  const oldSocket = globalThis.WebSocket, oldWindow = globalThis.window, oldDocument = globalThis.document;
+  const sockets = [], receipts = [], frames = [], calls = [], timers = new Map();
+  let id = 0;
+  class FakeSocket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { sockets.push(this); }
+    send(data) { frames.push(JSON.parse(data)); }
+    close() { this.readyState = 3; }
+    receive(message) { this.onmessage({ data: JSON.stringify(message) }); }
+  }
+  globalThis.WebSocket = FakeSocket;
+  globalThis.window = { location: { origin: 'https://desk.example' }, addEventListener: ignore, removeEventListener: ignore,
+    setTimeout(fn, delay) { timers.set(++id, { fn, delay }); return id; },
+    clearTimeout(key) { timers.delete(key); } };
+  globalThis.document = { addEventListener: ignore, removeEventListener: ignore };
+  setAccessTokenProvider(renew => { calls.push(renew); return 'dummy'; });
+  const listener = { snapshot: ignore, receipt: r => receipts.push(r), fallback: ignore, renewing: ignore, denied: ignore };
+  const book = createCloseBook();
+  let stream = startOperatorStream(listener, book);
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const { frame, target, row, p } = liveHolding();
+  try {
+    await turn();
+    const socket = sockets[0];
+    socket.onopen();
+    assert.equal(stream.close(target), false);
+    socket.receive(frame);
+    assert.equal(stream.close({ ...target, lots: 0.05 }), false);
+    assert.equal(stream.close({ ...target, bindingId: 'old' }), false);
+    assert.equal(stream.close(target), true);
+    assert.equal(stream.close(target), false);
+    const command = frames[1];
+    assert.deepEqual(command, { type: 'close', requestId: command.requestId, magic: row.magic, bindingId: 'verified-binding',
+      positionTicket: p.positionTicket, lots: p.lots, side: p.side, issuedUtc: command.issuedUtc });
+    assert.match(command.requestId, /^[a-f0-9-]{36}$/i);
+    assert.ok(Number.isFinite(Date.parse(command.issuedUtc)));
+    const receipt = { type: 'execution', requestId: command.requestId, status: 'PENDING', reason: 'pending' };
+    socket.receive({ ...receipt, requestId: 'another', status: 'CLOSED' });
+    assert.equal(receipts.length, 1);
+    socket.receive(receipt);
+    assert.equal(receipts.at(-1).status, 'PENDING');
+    socket.receive({ ...receipt, status: 'REJECTED' });
+    assert.equal(receipts.at(-1).status, 'REJECTED');
+    assert.equal(stream.close(target), false);
+    const clock = Date.now;
+    try {
+      Date.now = () => clock() + 2500;
+      assert.equal(stream.close(target), true);
+    } finally { Date.now = clock; }
+    socket.onclose({ code: 4401 });
+    assert.equal(receipts.at(-1).status, 'UNKNOWN');
+    await turn();
+    assert.deepEqual(calls, [false, true]);
+    const replacement = sockets[1];
+    replacement.onopen();
+    replacement.receive(frame);
+    assert.equal(stream.close(target), false);
+    assert.equal(frames.filter(x => x.type === 'close').length, 2);
+    assert.equal(Array.from(timers.values()).some(x => x.delay === 15_000), false);
+    stream.stop();
+    stream = startOperatorStream(listener, book);
+    await turn();
+    sockets[2].onopen();
+    const partial = { ...p, lots: 0.04 };
+    sockets[2].receive({ ...frame, portfolio: { ...frame.portfolio, strategies: [{ ...row, positions: [partial], accountPositions: [partial] }] } });
+    assert.equal(stream.close({ ...target, lots: 0.04 }), false);
+    assert.equal(book.last.status, 'UNKNOWN');
+    assert.equal(frames.filter(x => x.type === 'close').length, 2);
+    const next = { ...partial, positionTicket: '97234' };
+    sockets[2].receive({ ...frame, seq: 2, portfolio: { ...frame.portfolio, strategies: [{ ...row, positions: [next], accountPositions: [next] }] } });
+    assert.equal(stream.close({ ...target, positionTicket: '97234', lots: 0.04 }), true);
+    const last = frames.at(-1);
+    const timeout = [...timers.values()].find(t => t.delay === 15_000);
+    timeout.fn();
+    assert.equal(book.last.status, 'UNKNOWN');
+    sockets[2].receive({ ...receipt, requestId: last.requestId, status: 'CLOSED', reason: 'verified' });
+    assert.equal(book.last.status, 'CLOSED');
+    assert.equal(frames.filter(x => x.type === 'close').length, 3);
+  } finally {
+    stream.stop();
+    setAccessTokenProvider(() => null);
+    globalThis.WebSocket = oldSocket;
+    globalThis.window = oldWindow;
+    globalThis.document = oldDocument;
+  }
 });

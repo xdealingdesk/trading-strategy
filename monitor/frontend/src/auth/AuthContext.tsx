@@ -66,17 +66,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // The token lives in a ref and is read at request time. It is not React state and not part of any
     // query key, so the hourly refresh neither re-renders views nor invalidates caches.
-    setAccessTokenProvider(async () => {
+    setAccessTokenProvider(async (forceRefresh) => {
       const session = sessionRef.current;
       if (!session) return null;
       const expiresAtMs = (session.expires_at ?? 0) * 1000;
-      if (expiresAtMs - Date.now() > TOKEN_REFRESH_MARGIN_MS || !client) return session.access_token;
+      if ((!forceRefresh && expiresAtMs - Date.now() > TOKEN_REFRESH_MARGIN_MS) || !client) return session.access_token;
       try {
-        const { data } = await client.auth.getSession(); // refreshes an expired session
-        sessionRef.current = data.session ?? null;
+        const { data } = forceRefresh ? await client.auth.refreshSession() : await client.auth.getSession();
+        if (sessionRef.current?.user.id !== session.user.id || data.session?.user.id !== session.user.id) return null;
         return data.session?.access_token ?? null;
       } catch {
-        return session.access_token;
+        return null;
       }
     });
 
@@ -84,6 +84,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let alive = true;
 
     const apply = (session: Session | null) => {
+      if (sessionRef.current && sessionRef.current.user.id !== session?.user.id) {
+        window.dispatchEvent(new Event('tx:session-ended'));
+        queryClient.removeQueries({ queryKey: [USER_SCOPE] });
+      }
       sessionRef.current = session;
       const next: AuthUser | null = session?.user
         ? { id: session.user.id, email: session.user.email ?? null }
@@ -161,6 +165,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const signOut = useCallback(async () => {
     const client = getAuthClient();
+    window.dispatchEvent(new Event('tx:session-ended'));
     try {
       // 'local': end this browser's session only, not the user's sessions on other devices.
       await client?.auth.signOut({ scope: 'local' });

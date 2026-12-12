@@ -150,6 +150,7 @@ export interface MqTradeRoundTripDto {
 
 export interface OpenPositionDto {
   positionId: number;
+  positionTicket?: string;
   login: number;
   magicNumber: number;
   symbol: string;

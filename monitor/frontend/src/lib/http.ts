@@ -38,7 +38,7 @@ export function errorMessage(err: unknown, fallback = '请求失败，请稍后�
 // The token is deliberately NOT part of any react-query key or React state that views depend on:
 // it rotates about once an hour and must never invalidate caches or restart connections.
 
-type TokenProvider = () => string | null | Promise<string | null>;
+type TokenProvider = (forceRefresh?: boolean) => string | null | Promise<string | null>;
 
 let tokenProvider: TokenProvider = () => null;
 
@@ -48,9 +48,9 @@ export function setAccessTokenProvider(provider: TokenProvider): void {
 }
 
 /** Current access token (refreshed by the auth layer when it is about to expire), or null when signed out. */
-export async function getAccessToken(): Promise<string | null> {
+export async function getAccessToken(forceRefresh = false): Promise<string | null> {
   try {
-    return (await tokenProvider()) || null;
+    return (await tokenProvider(forceRefresh)) || null;
   } catch {
     return null;
   }

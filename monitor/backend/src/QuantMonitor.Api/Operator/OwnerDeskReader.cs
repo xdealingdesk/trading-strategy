@@ -9,14 +9,45 @@ namespace QuantMonitor.Api.Operator;
 internal sealed class OwnerDeskReader(IOptions<MonitorOptions> settings, StrategyLibraryReader telemetry,
     LiveMt5ManagerDataSource manager, SnapshotRepository db, ILogger<OwnerDeskReader> logger)
 {
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private (object Revision, DateTimeOffset At, OwnerReading Reading)? _last;
+
     internal async Task<OwnerReading> ReadAsync(DateTimeOffset now, CancellationToken ct, IReadOnlyDictionary<string, ReviewNote>? reviews = null)
     {
         var desk = settings.Value.OwnerDesk;
-        var books = manager.OwnerBooks;
+        OwnerReading reading;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var books = manager.OwnerBooks;
+            // Concurrent REST/stream clients share one SQLite observation of this
+            // immutable Manager batch. Never cache a caller's notes or identity.
+            if (_last is { } last && ReferenceEquals(last.Revision, books) &&
+                now >= last.At && now - last.At < TimeSpan.FromSeconds(1))
+                reading = last.Reading;
+            else
+            {
+                reading = await ObserveAsync(desk, books, now, ct);
+                _last = (books, now, reading);
+            }
+        }
+        finally { _gate.Release(); }
+        if (reviews is null || reviews.Count == 0) return reading;
+        return reading with { Rows = reading.Rows.Select(row =>
+        {
+            var binding = desk.Strategies.Single(x => x.Magic == row.Magic);
+            var note = reviews.GetValueOrDefault(binding.ReviewKey(desk));
+            return note is null ? row : row with { Review = note with { BindingId = binding.Fingerprint(desk) } };
+        }).ToArray() };
+    }
+
+    private async Task<OwnerReading> ObserveAsync(OwnerDeskOptions desk, IReadOnlyDictionary<ulong, BrokerBook> books,
+        DateTimeOffset now, CancellationToken ct)
+    {
         var views = telemetry.Instances;
         var rows = desk.Strategies.Select(binding =>
         {
-            var review = reviews?.GetValueOrDefault(binding.ReviewKey(desk)) ?? ReviewNote.Empty;
+            var review = ReviewNote.Empty;
             try
             {
                 return OwnerPortfolio.Evaluate(desk, binding, views.FirstOrDefault(v => v.Magic == binding.Magic)?.Snapshot,

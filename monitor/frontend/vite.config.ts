@@ -92,6 +92,7 @@ export default defineConfig(({ mode }) => {
       proxy: {
         '/api': {
           target: 'http://localhost:5080',
+          ws: true,
           changeOrigin: true,
         },
         '/hub': {

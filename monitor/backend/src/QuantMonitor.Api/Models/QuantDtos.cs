@@ -181,7 +181,11 @@ public sealed record OpenPositionDto(
     double FloatingProfit,
     double Swap,
     long OpenTimeUnix,
-    string Comment);
+    string Comment)
+{
+    // JavaScript numbers cannot represent every MT5 ulong ticket.
+    public string PositionTicket => PositionId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+}
 
 public sealed record OhlcBarDto(
     long Time,          // Unix seconds (UTC), compatible directly with TradingView Lightweight Charts v5

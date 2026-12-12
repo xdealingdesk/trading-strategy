@@ -2,6 +2,9 @@
 #define TX_SINGLE_ENTRY_MQH
 
 #include <TradingX\TxCore.mqh>
+#ifdef TX_OWNER_CLOSE
+   #include <TradingX\TxOwnerClose.mqh>
+#endif
 
 datetime g_pilotTesterAttempt = 0;
 
@@ -19,7 +22,13 @@ bool PilotAccountOk()
 bool PilotReady()
 {
    if(!PilotAccountOk()) return false;
+#ifdef TX_OWNER_CLOSE
+   if(!g_txInitDone && !TxInit()) return false;
+   TxOwnerPoll();
+   return true;
+#else
    return g_txInitDone || TxInit();
+#endif
 }
 
 int PilotStart()
@@ -125,6 +134,10 @@ void PilotEnter(const int dir, double stop, double target, const double atr,
                 const double maxStopAtr, const double minRR, const datetime key, const string comment)
 {
    if(!PilotAccountOk() || TxCount()) return;
+#ifdef TX_OWNER_CLOSE
+   if(g_txOwnerCloseBar > 0 && iTime(_Symbol, _Period, 0) <= g_txOwnerCloseBar)
+      { PilotBlocked("owner close in this bar"); return; }
+#endif
    if(!TxCanEnter()) { PilotBlocked("risk, spread or session gate"); return; }
    if(PilotBrokerExposure()) { PilotBlocked("existing broker position or order"); return; }
    if(PilotLastAttempt() >= key) { PilotBlocked("entry already attempted for this signal/session"); return; }
@@ -180,7 +193,21 @@ void PilotEnter(const int dir, double stop, double target, const double atr,
    if(!TxOpen(dir, lots, stop, target, comment)) PilotBlocked("order rejected; signal/session reserved");
 }
 
+#ifdef TX_OWNER_CLOSE
+void OnTimer()
+{
+   if(!PilotReady()) return;
+   if(g_txOwnerTimer)
+   {
+      ulong ms = GetTickCount64();
+      if(ms < g_txOwnerCoreAt) return;
+      g_txOwnerCoreAt = ms + 5000;
+   }
+   TxOnTimer();
+}
+#else
 void OnTimer() { if(PilotReady()) TxOnTimer(); }
+#endif
 
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request,
                         const MqlTradeResult &result)

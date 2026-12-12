@@ -85,3 +85,39 @@ export interface OperatorPortfolio extends OperatorPerformance {
   totalCount: number;
   strategies: OperatorStrategy[];
 }
+
+export interface OperatorQuote {
+  magic: number;
+  symbol: string;
+  bid: number;
+  ask: number;
+  timeUtc: string;
+  fresh: boolean;
+  digits?: number | null;
+}
+
+export interface OperatorSnapshot {
+  type: 'snapshot';
+  seq: number;
+  asOfUtc: string;
+  portfolio: OperatorPortfolio;
+  quotes: OperatorQuote[];
+  closeEnabled?: boolean;
+}
+
+export interface CloseTarget {
+  magic: number;
+  login: number;
+  symbol: string;
+  bindingId: string;
+  positionTicket: string;
+  lots: number;
+  side: 'LONG' | 'SHORT';
+}
+
+export interface CloseReceipt {
+  requestId: string;
+  target: CloseTarget;
+  status: 'REJECTED' | 'PENDING' | 'CLOSED' | 'UNKNOWN';
+  reason: string;
+}

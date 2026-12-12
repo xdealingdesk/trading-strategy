@@ -1,12 +1,13 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Activity, ArrowLeft, ArrowRight, CheckCircle2, ChevronRight, CircleAlert, RefreshCw } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useAuth } from '../../auth/AuthContext';
 import { fmtLots, fmtNum, fmtPct, fmtPrice, fmtUsd, fmtUtcTimestamp, pnlClass } from '../../lib/format';
 import { ApiError, requestJson } from '../../lib/http';
+import { closeTarget, keepNewerReviews, startOperatorStream, targetKey, ticketKey, type CloseBook } from '../../lib/operatorStream';
 import { qk } from '../../lib/queryKeys';
 import { strategyCopyOf, strategyDisplayName } from '../../lib/strategyCatalog';
-import type { OperatorPerformance, OperatorPortfolio, OperatorReview, OperatorReviewEdit, OperatorStrategy } from '../../types/operator';
+import type { CloseReceipt, CloseTarget, OperatorPerformance, OperatorPortfolio, OperatorReview, OperatorReviewEdit, OperatorSnapshot, OperatorStrategy } from '../../types/operator';
 import { ReviewEditor } from './ReviewEditor';
 import { ErrorNotice, LoadingBlock } from '../ui/QueryState';
 
@@ -74,13 +75,64 @@ function yesNo(value: boolean | null, yes: string, no: string) {
   return value == null ? '未知' : value ? yes : no;
 }
 
+type Stream = { mode: 'connecting' | 'fallback' } | { mode: 'live'; frame: OperatorSnapshot };
+type Execution = { close: (target: CloseTarget) => boolean; receipt: CloseReceipt | null; book: CloseBook };
+
+function QuoteStrip({ rows, stream }: { rows: OperatorStrategy[]; stream: Stream }) {
+  const live = stream.mode === 'live';
+  return <section aria-label="报价与持仓" className="op-markets">
+    <div className="op-market-head">
+      <h2>报价与持仓</h2>
+      <span role="status" className={live ? 'is-live' : ''}>
+        <Activity size={14} aria-hidden />{live ? 'WebSocket 已连接' :
+          stream.mode === 'connecting' ? '连接推送中' : '推送中断 · 持仓快照每 10 秒刷新，正在重连'}
+      </span>
+    </div>
+    <div className="op-quotes">{rows.map(row => {
+      const q = live ? stream.frame.quotes.find(item => item.magic === row.magic && item.symbol === row.symbol) : null;
+      const positions = row.brokerVerified ? row.positions : row.accountVerified ? row.accountPositions : null;
+      return <div className="op-quote" key={row.magic}>
+        <div className="op-quote-line"><b>{row.symbol}</b>
+          <span className={q?.fresh ? 'is-live' : 'is-muted'}>{!q ? '报价暂缺' : q.fresh ? '报价有效' : '报价已过期'}</span>
+        </div>
+        <div className={`op-quote-prices${q?.fresh ? '' : ' is-muted'}`}>
+          <span>Bid <strong>{fmtPrice(q?.bid, q?.digits)}</strong></span>
+          <span>Ask <strong>{fmtPrice(q?.ask, q?.digits)}</strong></span>
+        </div>
+        <div className="op-quote-line"><span>{utc(q?.timeUtc ?? null)}{q && ' UTC'}</span>
+          <span>{positions ? `${row.brokerVerified ? '持仓' : '整户持仓'} ${positions.length} 笔` : '持仓待核对'}</span>
+        </div>
+      </div>;
+    })}</div>
+  </section>;
+}
+
+function TicketClose({ target, execute }: { target: CloseTarget; execute: Execution }) {
+  const [confirm, setConfirm] = useState(false);
+  const [error, setError] = useState(false);
+  if (execute.receipt?.status === 'PENDING' || execute.book.blocked.has(ticketKey(target)))
+    return <span className="op-small">请核对回报</span>;
+  return <div className="op-close">{confirm ? <div role="group" aria-label="确认全量平仓">
+    <p>账户 {target.login} · {target.symbol} {target.side === 'LONG' ? '多' : '空'} {fmtLots(target.lots)} 手</p>
+    <p>持仓 {target.positionTicket} 将按市价全部平仓。</p>
+    <div className="op-actions"><button type="button" className="op-link" onClick={() => setConfirm(false)}>取消</button>
+      <button type="button" className="op-close-commit" onClick={() => { setConfirm(false); setError(!execute.close(target)); }}>确认平仓</button></div>
+  </div> : <button type="button" className="op-link" onClick={() => { setError(false); setConfirm(true); }}>平仓</button>}
+    {error && <p role="alert">未发送，请重新核对持仓与报价。</p>}
+  </div>;
+}
+
+const receiptLabels = { REJECTED: '平仓被拒绝', UNKNOWN: '结果待核对', CLOSED: '已确认平仓', PENDING: '平仓处理中' };
+
 type SaveReview = (magic: number, edit: OperatorReviewEdit) => Promise<void>;
-function StrategyRecord({ s, onBack, onResearch, save, reload }: { s: OperatorStrategy; onBack: () => void; onResearch: (s: OperatorStrategy) => void; save: SaveReview; reload: () => void }) {
+function StrategyRecord({ s, stream, execute, onBack, onResearch, save, reload }: { s: OperatorStrategy; stream?: Stream; execute?: Execution; onBack: () => void; onResearch: (s: OperatorStrategy) => void; save: SaveReview; reload: () => void }) {
   const verified = s.brokerVerified === true;
   const source = strategyCopyOf(s.strategyId);
   const financial = (x: number | null) => money(verified ? x : null, s.currency, true);
   const positions = verified ? s.positions : s.accountVerified ? s.accountPositions : [];
   const trades = verified ? s.recentTrades : [];
+  const canExecute = stream?.mode === 'live' && stream.frame.closeEnabled === true && execute;
+  const targets = positions.map(p => stream?.mode === 'live' && canExecute ? closeTarget(stream.frame, s, p, Date.now()) : null);
   return <div className="op-stack">
     <button type="button" className="op-link justify-self-start" onClick={onBack}><ArrowLeft size={16} /> 组合总览</button>
     <header className="op-title-row">
@@ -88,6 +140,7 @@ function StrategyRecord({ s, onBack, onResearch, save, reload }: { s: OperatorSt
         {source && <p className="op-desc">{source.summary}</p>}</div><Badge state={s.state} />
     </header>
     {s.state !== 'VERIFIED' && <p className="op-notice" role="status">{s.reason || '等待账户绑定与柜台数据完成核对。'}</p>}
+    {stream && <QuoteStrip rows={[s]} stream={stream} />}
     <Performance data={{ ...s, balance: s.accountBalance, equity: s.accountEquity }} complete={verified} accountsComplete={s.accountVerified} />
     {s.review && <ReviewEditor key={s.review.bindingId} current={s.review} save={edit => save(s.magic, edit)} reload={reload} />}
     <div className="op-detail-grid">
@@ -98,7 +151,7 @@ function StrategyRecord({ s, onBack, onResearch, save, reload }: { s: OperatorSt
       </dl></section>
       <section className="op-panel"><h2>交易与风控</h2><dl>
         <KeyValue label="入场状态">{execution[s.executionStatus ?? ''] ?? '未知'}</KeyValue>
-        <KeyValue label="行情">{yesNo(s.quotesFresh, '有效', '报价过期')}</KeyValue>
+        <KeyValue label="EA 心跳中的行情">{yesNo(s.quotesFresh, '有效', '报价过期')}</KeyValue>
         <KeyValue label="日损锁">{yesNo(s.dayBlocked, '已锁定', '未触发')}</KeyValue>
         <KeyValue label="熔断">{yesNo(s.halted, '已触发', '未触发')}</KeyValue>
         <KeyValue label="EA 自报峰值">{money(verified && s.online ? s.eaDrawdown?.peakEquity ?? null : null, s.currency)}</KeyValue>
@@ -118,10 +171,12 @@ function StrategyRecord({ s, onBack, onResearch, save, reload }: { s: OperatorSt
         ? `${utc(s.rolling30DayFromUtc)} 至 ${utc(s.rolling30DayToUtc)}` : '—'}</KeyValue>
     </dl><p className="op-small">近 30 日按实际覆盖区间的柜台流水计算。绑定不足 30 日时从生效时刻起计；期间发生出入金时，简单收益率留空。</p></section>
     <section className="op-panel"><h2>{verified ? '策略持仓' : '柜台账户持仓'}</h2>{!verified && s.accountVerified && <p className="op-small mt-2">以下为整户柜台仓位，策略归属待核对。</p>}{positions.length > 0 ? <div className="op-scroll"><table className="op-table">
-      <thead><tr>{['持仓 ID','品种 / 方向','手数','开仓价','当前价','SL / TP','盈亏','库存费'].map(h => <th key={h}>{h}</th>)}</tr></thead>
-      <tbody>{positions.map(p => <tr key={p.positionId}><td>{p.positionId}</td><td>{p.symbol} · {p.side}</td>
+      <thead><tr>{['持仓票号','品种 / 方向','手数','开仓价','当前价','SL / TP','盈亏','库存费'].map(h => <th key={h}>{h}</th>)}
+        {canExecute && <th>操作</th>}</tr></thead>
+      <tbody>{positions.map((p, i) => <tr key={p.positionTicket ?? p.positionId}><td>{p.positionTicket ?? (Number.isSafeInteger(p.positionId) ? p.positionId : '—')}</td><td>{p.symbol} · {p.side}</td>
         <td>{fmtLots(p.lots)}</td><td>{fmtPrice(p.priceOpen)}</td><td>{fmtPrice(p.priceCurrent)}</td><td>{fmtPrice(p.stopLoss)} / {fmtPrice(p.takeProfit)}</td>
-        <td>{money(p.floatingProfit, s.currency, true)}</td><td>{money(p.swap, s.currency, true)}</td></tr>)}</tbody>
+        <td>{money(p.floatingProfit, s.currency, true)}</td><td>{money(p.swap, s.currency, true)}</td>
+        {canExecute && <td>{targets[i] ? <TicketClose key={targetKey(targets[i])} target={targets[i]} execute={canExecute} /> : '暂不可操作'}</td>}</tr>)}</tbody>
     </table></div> : <p className="op-empty">{s.accountVerified ? '柜台当前没有持仓。' : '待柜台核对后显示持仓。'}</p>}</section>
     <section className="op-panel"><h2>最近平仓</h2>{trades.length > 0 ? <div className="op-scroll"><table className="op-table">
       <thead><tr>{['退出成交','平仓 UTC','品种 / 方向','手数','毛损益','佣金','库存费','其他费用','净损益'].map(h => <th key={h}>{h}</th>)}</tr></thead>
@@ -149,14 +204,16 @@ export function rankStrategies(rows: OperatorStrategy[], by: Rank, descending: b
   });
 }
 
-export function PortfolioView({ data, selected, choose, research, save, reload }: {
+export function PortfolioView({ data, selected, choose, research, save, reload, stream, execute }: {
+  stream?: Stream;
+  execute?: Execution;
   save: SaveReview; reload: () => void;
   data: OperatorPortfolio; selected: number | null; choose: (m: number | null) => void; research: (s: OperatorStrategy) => void;
 }) {
   const [sort, setSort] = useState<{ by: Rank; desc: boolean }>({ by: 'totalPnl', desc: true });
   if (selected !== null) {
     const s = data.strategies.find(row => row.magic === selected);
-    return s ? <StrategyRecord s={s} save={save} reload={reload} onBack={() => choose(null)} onResearch={research} />
+    return s ? <StrategyRecord s={s} stream={stream} execute={execute} save={save} reload={reload} onBack={() => choose(null)} onResearch={research} />
       : <div className="op-panel"><p>该策略未列入当前生产组合。</p><button type="button" className="op-link mt-3" onClick={() => choose(null)}>返回总览</button></div>;
   }
   return <div className="op-stack">
@@ -165,6 +222,7 @@ export function PortfolioView({ data, selected, choose, research, save, reload }
     </header>
     <Performance data={data} complete={data.complete} accountsComplete={data.accountsComplete} />
     {!data.complete && <p className="op-notice" role="status">部分策略盈亏尚待核对，归属不完整的组合指标暂缺。</p>}
+    {stream && <QuoteStrip rows={data.strategies} stream={stream} />}
     <section className="op-panel"><h2>生产策略</h2>
       {data.strategies.length === 0 ? <p className="op-empty">当前没有生产绑定。</p> : <div className="op-scroll"><table className="op-table">
         <thead><tr><th>策略 / 品种</th><th>绑定账户</th>
@@ -190,30 +248,73 @@ export function PortfolioView({ data, selected, choose, research, save, reload }
   </div>;
 }
 
-export function PortfolioWorkspace({ userId, selected, choose, research }: { userId: string; selected: number | null; choose: (m: number | null) => void; research: (s: OperatorStrategy) => void }) {
+export function PortfolioWorkspace({ userId, selected, choose, research, closeBook }: {
+  userId: string; selected: number | null; choose: (m: number | null) => void;
+  research: (s: OperatorStrategy) => void; closeBook: CloseBook;
+}) {
   const client = useQueryClient();
   const { signOut } = useAuth();
   const [denied, setDenied] = useState(false);
+  const [stream, setStream] = useState<Stream>({ mode: 'connecting' });
+  const [receipt, setReceipt] = useState<CloseReceipt | null>(closeBook.last);
+  const live = useRef<ReturnType<typeof startOperatorStream> | null>(null);
   useEffect(() => {
-    if (denied) client.removeQueries({ queryKey: qk.operatorPortfolio(userId), exact: true });
-  }, [client, denied, userId]);
-  async function protect<T>(request: Promise<T>): Promise<T> {
+    // A half-open connection can outlive the five-second executable quote window.
+    if (stream.mode !== 'live') return;
+    const frame = stream.frame;
+    const next = Math.min(...frame.quotes.filter(q => q.fresh).map(q => Date.parse(q.timeUtc) + 5_000));
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => {
+      setStream(active => active !== stream ? active : { mode: 'live', frame: {
+        ...frame, quotes: frame.quotes.map(q =>
+          q.fresh && Date.parse(q.timeUtc) + 5_000 <= Date.now() ? { ...q, fresh: false } : q),
+      } });
+    }, Math.max(1, next - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [stream]);
+  useEffect(() => {
+    const key = qk.operatorPortfolio(userId);
+    if (denied) {
+      client.removeQueries({ queryKey: key, exact: true });
+      return;
+    }
+    const connection = startOperatorStream({
+      denied: () => setDenied(true),
+      renewing: () => {
+        void client.cancelQueries({ queryKey: key, exact: true });
+        setStream({ mode: 'connecting' });
+      },
+      fallback: () => setStream({ mode: 'fallback' }),
+      receipt: setReceipt,
+      snapshot(frame, first) {
+        // A prior REST request must not overwrite a newer streaming snapshot.
+        if (first) void client.cancelQueries({ queryKey: key, exact: true });
+        client.setQueryData<OperatorPortfolio>(key, old => keepNewerReviews(frame.portfolio, old));
+        setStream({ mode: 'live', frame });
+      },
+    }, closeBook);
+    live.current = connection;
+    return () => { connection.stop(); live.current = null; };
+  }, [client, denied, userId, closeBook]);
+  async function protect<T>(request: Promise<T>, signal?: AbortSignal): Promise<T> {
     try { return await request; }
     catch (error) {
-      if (error instanceof ApiError && [401, 403].includes(error.status)) setDenied(true);
+      if (!signal?.aborted && error instanceof ApiError && [401, 403].includes(error.status)) setDenied(true);
       throw error;
     }
   }
   const key = qk.operatorPortfolio(userId);
   const query = useQuery({
-    enabled: !denied, queryKey: key, queryFn: ({ signal }) => protect(requestJson<OperatorPortfolio>('/api/operator/portfolio', { signal, cache: 'no-store' })),
+    enabled: !denied && stream.mode === 'fallback', queryKey: key,
+    queryFn: async ({ signal }) => keepNewerReviews(await protect(requestJson<OperatorPortfolio>('/api/operator/portfolio', { signal, cache: 'no-store' }), signal),
+      client.getQueryData<OperatorPortfolio>(key)),
     refetchInterval: 10_000, refetchIntervalInBackground: false, gcTime: 0,
   });
   const save: SaveReview = async (magic, edit) => {
     const saved = await protect(requestJson<OperatorReview>(`/api/operator/strategies/${magic}/review`, { method: 'PUT', json: edit, cache: 'no-store' }));
     await client.cancelQueries({ queryKey: key });
     client.setQueryData<OperatorPortfolio>(key, old => old ? { ...old, strategies: old.strategies.map(s =>
-      s.magic === magic && s.review.bindingId === saved.bindingId ? { ...s, review: saved } : s) } : old);
+      s.magic === magic && s.review.bindingId === saved.bindingId && saved.version >= s.review.version ? { ...s, review: saved } : s) } : old);
     void client.invalidateQueries({ queryKey: key });
   };
   if (denied) return <section className="op-panel" role="alert"><h2>运营权限已失效</h2>
@@ -223,8 +324,12 @@ export function PortfolioWorkspace({ userId, selected, choose, research }: { use
     return <ErrorNotice title="生产数据暂不可用" error={query.error} onRetry={() => void query.refetch()} />;
   return <>
     {query.isError && <p className="op-notice" role="alert">刷新失败，以下是上次成功读取的快照。</p>}
-    <PortfolioView data={query.data} selected={selected} choose={choose} research={research} save={save} reload={() => void query.refetch()} />
+    {receipt && <div className="op-notice mb-4" role="status"><b>{receiptLabels[receipt.status]}</b> · 账户 {receipt.target.login} · 持仓 {receipt.target.positionTicket}
+      <p>{receipt.reason}</p><small>请求编号 {receipt.requestId}</small></div>}
+    <PortfolioView data={query.data} stream={stream} selected={selected} choose={choose} research={research} save={save}
+      execute={{ close: target => live.current?.close(target) ?? false, receipt, book: closeBook }}
+      reload={() => { if (stream.mode !== 'live') void query.refetch(); }} />
     <div className="op-updated"><span>组合柜台快照 UTC · {utc(query.data.brokerAsOfUtc)}　读取 UTC · {utc(query.data.asOfUtc)}</span>
-      <button type="button" className="op-link" disabled={query.isFetching} onClick={() => void query.refetch()}><RefreshCw size={13} />{query.isFetching ? '刷新中' : '刷新'}</button></div>
+      {stream.mode !== 'live' && <button type="button" className="op-link" disabled={query.isFetching} onClick={() => void query.refetch()}><RefreshCw size={13} />{query.isFetching ? '刷新中' : '刷新'}</button>}</div>
   </>;
 }

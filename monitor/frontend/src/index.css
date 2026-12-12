@@ -132,6 +132,22 @@
 .op-account { margin-left: auto; }
 .op-main { padding-block: 38px 64px; }
 .op-stack { display: grid; gap: 20px; }
+.op-markets { min-width: 0; }
+.op-market-head, .op-quote-line, .op-quote-prices { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px 14px; }
+.op-market-head { margin-bottom: 10px; }
+.op-market-head [role=status] { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #efd498; }
+.op-markets .is-live { color: #a5dbb7; }
+.op-quotes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(265px, 100%), 1fr)); gap: 12px; }
+.op-quote { border: 1px solid #2c3931; border-radius: 12px; padding: 15px 17px; background: #18201b; color: #acbbb0; font-size: 12px; font-variant-numeric: tabular-nums; }
+.op-quote-line b { color: #eef5ee; font-size: 15px; }
+.op-quote-prices { margin: 12px 0; }
+.op-quote-prices strong { font-size: 18px; margin-left: 4px; color: #f2f6f3; font-weight: 550; }
+.op-quote-line .is-muted { color: #efca8f; }
+.op-quote-prices.is-muted strong { color: #acbbb0; }
+.op-close p { white-space: normal; width: min(70vw, 280px); line-height: 1.7; color: #f1d6ba; }
+.op-close .op-actions { justify-content: end; margin-top: 6px; }
+.op-close-commit { background: #ffad93; color: #3e1607; padding: 8px 13px; border-radius: 6px; font-weight: 600; }
+.op-close-commit:hover { background: #ffcab9; }
 .op-title-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .op-overline { display: flex; gap: 8px; align-items: center; font-size: 11px; font-weight: 600; letter-spacing: .07em; color: #a3c5af; margin-bottom: 8px; }
 .op-main h1 { font-size: clamp(27px, 3.3vw, 46px); line-height: 1.2; font-weight: 650; letter-spacing: -.06em; }

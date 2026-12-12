@@ -8,6 +8,8 @@ namespace QuantMonitor.Api.Operator;
 
 public sealed class OwnerDeskOptions
 {
+    // Explicit per-binding private terminal directories. No implicit access from a market-data subscription.
+    public Dictionary<string, string> CloseInboxes { get; set; } = [];
     public bool Enabled { get; set; }
     public string Server { get; set; } = "";
     public string Group { get; set; } = "";

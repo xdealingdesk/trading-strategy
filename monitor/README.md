@@ -4,6 +4,7 @@
 
 ## 数据与身份
 
+- 私有组合页和 [C++20 客户端](../native/TradingX.Stream/README.md)订阅 `wss://<API 主机>/api/operator/stream`。首帧使用运营者 Supabase access token。服务端按精确账户组读取行情，发布全量组合、持仓与报价，详情见[推送与执行手册](../docs/operations/owner-stream.md)。连接正常时停用组合 REST 轮询，断线后最多每 10 秒获取一次只读快照。
 - 专户绑定配置见 [appsettings.Operator.json](backend/deploy/appsettings.Operator.json)。每个绑定包含 server、group、login、Magic、策略、品种、周期、生效时间与可验证的初始资金流水。绑定和资金口径改变时，需要新一轮对账。
 - 真实资金流水、账户余额和净值来自只读 MT5 Manager 适配器。EA 心跳提供当前策略身份、Algo 权限、熔断与入场状态。对账使用独立数据来源，休市时核对账户新鲜度与心跳时间。
 - `GET /api/operator/portfolio` 返回运营组合。`PUT /api/operator/strategies/{magic}/review` 必须带上读取时的 `review.bindingId` 与版本。任一不符返回 409。策略笔记分绑定、分运营者保存。原有专户的 `LegacyReviewFingerprint` 仅在完整绑定完全匹配时沿用旧笔记，新增绑定省略该字段。

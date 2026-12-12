@@ -56,9 +56,10 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         IReadOnlyList<OpenPositionDto> OpenPositions,
         int Leverage);
 
-    private volatile IReadOnlyDictionary<ulong, BrokerBook> _ownerBooks = new Dictionary<ulong, BrokerBook>();
-    internal IReadOnlyDictionary<ulong, BrokerBook> OwnerBooks =>
-        _connected ? _ownerBooks : System.Collections.Immutable.ImmutableDictionary<ulong, BrokerBook>.Empty;
+    private readonly OwnerMarketStream _ownerStream;
+    internal IReadOnlyDictionary<ulong, BrokerBook> OwnerBooks => _ownerStream.Books;
+    internal IReadOnlyList<OwnerQuote> ReadOwnerQuotes(DateTimeOffset now) => _ownerStream.Read(now);
+    internal Task OwnerStreamChanged => _ownerStream.Changed;
     private volatile Dictionary<string, CachedStrategyBundle> _bundles = new(StringComparer.OrdinalIgnoreCase);
     private volatile List<string> _brokerSymbols = [];
     private readonly ConcurrentDictionary<string, string> _brokerToArenaSymbol = new(StringComparer.OrdinalIgnoreCase);
@@ -93,8 +94,10 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
     private TickEventSink? _tickSink;
     private DealEventSink? _dealSink;
     private PositionEventSink? _positionSink;
-    private volatile bool _dealDirtyFlag = true;
-    private volatile bool _positionDirtyFlag = true;
+    // A callback arriving while an SDK read is in progress belongs to the next read.
+    // Clearing a single dirty flag at the end of the read would lose that callback.
+    private long _dealVersion = 1, _positionVersion = 1;
+    private long _appliedDealVersion, _appliedPositionVersion;
 #endif
 
     public string Mode => "Live";
@@ -108,6 +111,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         ILogger<LiveMt5ManagerDataSource> logger)
     {
         _options = options.Value;
+        _ownerStream = new OwnerMarketStream(_options.OwnerDesk);
         _quoteSink = quoteSink;
         _drawdowns = drawdowns;
         _logger = logger;
@@ -416,7 +420,27 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         _lastQuoteFlushUtc = now;
     }
 
-    private async Task RunSyncCycleAsync(CancellationToken ct)
+    internal async Task RunOwnerUpdatesAsync(CancellationToken ct)
+    {
+        if (!_options.OwnerDesk.Enabled || !_options.IsLiveMode) return;
+        while (!ct.IsCancellationRequested)
+        {
+            await _ownerStream.WaitForRefreshAsync(ct);
+            await RunSyncCycleAsync(ct, ownerEvent: true);
+            // Coalesce high-frequency trade and valuation events into a single pending refresh.
+            await Task.Delay(100, ct);
+        }
+    }
+
+    private void Disconnected()
+    {
+        _connected = false;
+        _initialSyncComplete = false;
+        _serverUtcOffset = null;
+        _ownerStream.Disconnect();
+    }
+
+    private async Task RunSyncCycleAsync(CancellationToken ct, bool ownerEvent = false)
     {
 #if !MT5_MANAGER_SDK
         _connected = false;
@@ -424,7 +448,9 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         await Task.CompletedTask;
         return;
 #else
-        if (!await _apiLock.WaitAsync(0, ct))
+        if (ownerEvent)
+            await _apiLock.WaitAsync(ct);
+        else if (!await _apiLock.WaitAsync(0, ct))
         {
             // Sync already running; skip overlapping cycle cleanly
             return;
@@ -432,18 +458,23 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
         try
         {
-            if (!EnsureConnectedUnlocked())
+            if (ownerEvent)
             {
-                return;
+                if (!_connected || _manager is null) return;
+                ReadGroupTicksUnlocked(polled: false);
+                if (_initialSyncComplete && _appliedDealVersion == Volatile.Read(ref _dealVersion)
+                    && RefreshOwnerMarksUnlocked())
+                    return;
             }
+            else if (!EnsureConnectedUnlocked()) return;
 
             PullSnapshotIncrementalUnlocked();
-            PollTicksFallbackUnlocked();
+            if (!ownerEvent) PollTicksFallbackUnlocked();
         }
         catch (Exception ex)
         {
             _lastError = ex.Message;
-            _connected = false;
+            Disconnected();
             _logger.LogError(ex, "MT5 Manager read-only refresh failed.");
         }
         finally
@@ -505,12 +536,24 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
     }
 
 #if MT5_MANAGER_SDK
+    private void Connected()
+    {
+        if (_connected || _disposed) return;
+        _initialSyncComplete = false;
+        Interlocked.Increment(ref _dealVersion);
+        Interlocked.Increment(ref _positionVersion);
+        if (_options.OwnerDesk.Enabled) _ownerStream.Connect();
+        _connected = true;
+    }
+
     private bool EnsureConnectedUnlocked()
     {
         if (_connected && _manager is not null && _manager.TimeServer() > 0)
         {
             return true;
         }
+
+        if (_connected) Disconnected();
 
         // Cooldown between reconnect attempts so a dropped network doesn't spin CPU
         if (DateTimeOffset.UtcNow - _lastConnectAttemptUtc < TimeSpan.FromSeconds(10))
@@ -523,7 +566,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         if (string.IsNullOrWhiteSpace(cfg.Server) || cfg.Login == 0 || string.IsNullOrWhiteSpace(cfg.Password))
         {
             _lastError = "MT5 Manager credentials (Monitor:Mt5Manager:Server/Login/Password) are not configured.";
-            _connected = false;
+            Disconnected();
             return false;
         }
 
@@ -560,12 +603,20 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
                 return false;
             }
 
-            _managerSink ??= new ManagerEventSink(
-                onConnect: () => _connected = true,
-                onDisconnect: () => _connected = false);
+            _managerSink ??= new ManagerEventSink(Connected, Disconnected);
             _tickSink ??= new TickEventSink(HandleIncomingTick);
-            _dealSink ??= new DealEventSink(() => _dealDirtyFlag = true);
-            _positionSink ??= new PositionEventSink(() => _positionDirtyFlag = true);
+            _dealSink ??= new DealEventSink(login =>
+            {
+                if (_options.OwnerDesk.Enabled && login != 0 && !_ownerStream.Owns(login)) return;
+                Interlocked.Increment(ref _dealVersion);
+                if (_options.OwnerDesk.Enabled) _ownerStream.RequestRefresh();
+            });
+            _positionSink ??= new PositionEventSink(login =>
+            {
+                if (_options.OwnerDesk.Enabled && login != 0 && !_ownerStream.Owns(login)) return;
+                Interlocked.Increment(ref _positionVersion);
+                if (_options.OwnerDesk.Enabled) _ownerStream.RequestRefresh();
+            });
 
             _managerSink.RegisterSink();
             _tickSink.RegisterSink();
@@ -595,16 +646,12 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         if (connRes != MTRetCode.MT_RET_OK)
         {
             _lastError = $"MT5 Manager Connect({cfg.Server}, login={cfg.Login}) failed: {connRes}";
-            _connected = false;
+            Disconnected();
             return false;
         }
 
-        _connected = true;
+        if (!_connected) Connected();
         _lastError = null;
-        // Deal / position events may have been missed while disconnected: re-read both (the delta pull starts at the
-        // last sync) before the next snapshot.
-        _dealDirtyFlag = true;
-        _positionDirtyFlag = true;
         _manager.SelectedAddAll();
         RefreshSymbolMapUnlocked();
         PollTicksFallbackUnlocked();
@@ -631,7 +678,10 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
                     {
                         var n = sym.Symbol();
                         if (!string.IsNullOrWhiteSpace(n))
+                        {
                             names.Add(n);
+                            _ownerStream.SetDigits(n, sym.Digits());
+                        }
                     }
                 }
             }
@@ -664,9 +714,32 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         }
     }
 
+    // TickSubscribe supplies a symbol-level trigger. Always read the group's bid and ask
+    // from the native Manager pump, since a symbol-level quote may lack the group markup.
+    private void ReadGroupTicksUnlocked(bool polled)
+    {
+        var session = _ownerStream.Current;
+        if (_manager is null || session is null || ServerUtcOffsetSeconds is not int offset) return;
+        foreach (var symbol in _ownerStream.Symbols)
+        {
+            if (_manager.TickLast(symbol, _options.OwnerDesk.Group, out var tick) != MTRetCode.MT_RET_OK) continue;
+            var now = DateTimeOffset.UtcNow;
+            _ownerStream.Accept(session, symbol, tick.bid, tick.ask, tick.datetime, tick.datetime_msc, offset, now, polled);
+            if (_ownerStream.FirstQuoteForLog(session, symbol, now) is { } first)
+                _logger.LogInformation(new EventId(4142, "OwnerQuote"),
+                    "Manager group quote {Symbol}: timeUtc={TimeUtc:O} ageMs={AgeMs:F0} fresh={Fresh} digits={Digits}.",
+                    first.Symbol, first.TimeUtc, (now - first.TimeUtc).TotalMilliseconds, first.Fresh, first.Digits);
+        }
+    }
+
     private void PollTicksFallbackUnlocked()
     {
-        if (_manager is null || _arenaToBrokerSymbol.IsEmpty) return;
+        if (_manager is null) return;
+        if (_options.OwnerDesk.Enabled)
+        {
+            ReadGroupTicksUnlocked(polled: true);
+            return;
+        }
         foreach (var (arenaSym, brokerSym) in _arenaToBrokerSymbol)
         {
             var res = _manager.TickLast(brokerSym, out var tick);
@@ -684,12 +757,116 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
     private void HandleIncomingTick(string symbol, MTTickShort tick)
     {
-        if (string.IsNullOrWhiteSpace(symbol) || tick.bid <= 0 || tick.ask <= 0) return;
+        if (string.IsNullOrWhiteSpace(symbol)) return;
+        if (_options.OwnerDesk.Enabled)
+        {
+            _ownerStream.TickChanged(symbol);
+            return;
+        }
+        if (tick.bid <= 0 || tick.ask <= 0) return;
         if (_brokerToArenaSymbol.TryGetValue(symbol, out var arenaSym))
         {
             _latestTicks[arenaSym] = (tick.bid, tick.ask, DateTimeOffset.UtcNow);
             FlushQuotesToArenaIfDue(force: false);
         }
+    }
+
+    // Fast path for intraday marks and opening/closing positions. Only read Manager's pumped
+    // account and position caches. History, cash flow and analytical bundles stay on the slow path.
+    private bool RefreshOwnerMarksUnlocked()
+    {
+        var session = _ownerStream.Current;
+        if (_manager is null || session is null) return true;
+        var previous = session.Books;
+        if (previous.Count == 0) return false;
+        if (!session.HasPositions && Volatile.Read(ref _positionVersion) == _appliedPositionVersion) return true;
+
+        var at = DateTimeOffset.UtcNow;
+        var logins = previous.Keys.ToArray();
+        var positions = ReadPositionsUnlocked(logins, true, out var complete);
+        var refreshed = new Dictionary<ulong, BrokerBook>();
+        var accounts = _manager.UserCreateAccountArray();
+        try
+        {
+            if (_manager.UserAccountGetByLogins(logins, accounts) == MTRetCode.MT_RET_OK)
+            {
+                for (uint i = 0; i < accounts.Total(); ++i)
+                {
+                    var account = accounts.Next(i);
+                    if (account is null || !previous.TryGetValue(account.Login(), out var book)) continue;
+                    refreshed[book.Login] = book with
+                    {
+                        AsOfUtc = at, Balance = account.Balance(), Equity = account.Equity(),
+                        Positions = positions.Where(p => p.Login == book.Login).ToArray(),
+                        AccountSnapshotComplete = complete, Complete = complete && book.Complete
+                    };
+                }
+            }
+        }
+        finally
+        {
+            accounts?.Release();
+        }
+        if (!complete || refreshed.Count != previous.Count) return false;
+        _ownerStream.SetBooks(session, refreshed);
+        return true;
+    }
+
+    private List<OpenPositionDto> ReadPositionsUnlocked(ulong[] logins, bool cacheOnly, out bool positionsComplete)
+    {
+        if (_manager is null) throw new InvalidOperationException("Manager is offline.");
+        var allPositions = new List<OpenPositionDto>();
+        positionsComplete = false;
+        var posArray = _manager.PositionCreateArray();
+        try
+        {
+            var pRes = _manager.PositionGetByLogins(logins, posArray);
+            if (pRes != MTRetCode.MT_RET_OK && pRes != MTRetCode.MT_RET_OK_NONE)
+            {
+                if (cacheOnly) return [];
+                posArray.Clear();
+                pRes = _manager.PositionRequestByLogins(logins, posArray);
+            }
+
+            if (pRes == MTRetCode.MT_RET_OK || pRes == MTRetCode.MT_RET_OK_NONE)
+            {
+                positionsComplete = true;
+                var total = posArray.Total();
+                for (uint i = 0; i < total; i++)
+                {
+                    var p = posArray.Next(i);
+                    if (p is null) { positionsComplete = false; continue; }
+
+                    var side = (CIMTPosition.EnPositionAction)p.Action() == CIMTPosition.EnPositionAction.POSITION_BUY
+                        ? "LONG"
+                        : "SHORT";
+                    var volExt = p.VolumeExt();
+                    var lots = volExt > 0 ? volExt / 100_000_000.0 : p.Volume() / 10_000.0;
+
+                    allPositions.Add(new OpenPositionDto(
+                        PositionId: p.Position(),
+                        Login: p.Login(),
+                        MagicNumber: p.ExpertID(),
+                        Symbol: p.Symbol() ?? string.Empty,
+                        Side: side,
+                        Lots: Math.Round(lots, 4),
+                        PriceOpen: p.PriceOpen(),
+                        PriceCurrent: p.PriceCurrent(),
+                        StopLoss: p.PriceSL(),
+                        TakeProfit: p.PriceTP(),
+                        FloatingProfit: Math.Round(p.Profit(), 2),
+                        Swap: Math.Round(p.Storage(), 2),
+                        OpenTimeUnix: ToUtc(p.TimeCreate()),
+                        Comment: p.Comment() ?? string.Empty));
+                }
+            }
+        }
+        finally
+        {
+            posArray?.Release();
+        }
+
+        return allPositions;
     }
 
     private void PullSnapshotIncrementalUnlocked()
@@ -699,10 +876,15 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         var cfg = _options.Mt5Manager;
         var nowUtc = DateTimeOffset.UtcNow;
 
-        // Skip heavy 144-account bundle recomputation unless deals/positions changed or 10s elapsed
+        var session = _ownerStream.Current;
+        var deals = Volatile.Read(ref _dealVersion);
+        var positions = Volatile.Read(ref _positionVersion);
+        var dealDirty = deals != _appliedDealVersion;
+        var positionDirty = positions != _appliedPositionVersion;
+        // Skip heavy bundle recomputation unless deals/positions changed or 10s elapsed.
         if (_initialSyncComplete
-            && !_dealDirtyFlag
-            && !_positionDirtyFlag
+            && !dealDirty
+            && !positionDirty
             && (nowUtc - _lastBundleRebuildUtc) < TimeSpan.FromSeconds(10))
         {
             return;
@@ -784,14 +966,14 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         if (logins.Length == 0)
         {
             _bundles = new Dictionary<string, CachedStrategyBundle>(StringComparer.OrdinalIgnoreCase);
-            _ownerBooks = new Dictionary<ulong, BrokerBook>();
+            _ownerStream.SetBooks(session, new Dictionary<ulong, BrokerBook>());
             return;
         }
 
         // 2. Authoritative account snapshots: use RAM-pumped cache every tick, full RPC every 15s or on dirty event
         var needAccountRpc = !_initialSyncComplete
-                             || _dealDirtyFlag
-                             || _positionDirtyFlag
+                             || dealDirty
+                             || positionDirty
                              || (nowUtc - _lastAccountRpcUtc) > TimeSpan.FromSeconds(15);
         var accountsByLogin = new Dictionary<ulong, (double Balance, double Equity, double Floating)>(_cachedAccountsByLogin);
         var freshAccountLogins = new HashSet<ulong>();   // read this round; the rest are cached values
@@ -832,7 +1014,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         // 3. Deal History: Full pull ONCE on cold boot (and every 15 min), incremental 10-min delta on DealEventSink!
         var needFullDealPull = !_initialSyncComplete
                                || (nowUtc - _lastFullDealSyncUtc) > TimeSpan.FromMinutes(15);
-        var needDeltaDealPull = !needFullDealPull && _dealDirtyFlag;
+        var needDeltaDealPull = !needFullDealPull && dealDirty;
 
         if (needFullDealPull || needDeltaDealPull)
         {
@@ -873,7 +1055,7 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
 
                     _lastDealPullFailed = false;
                     _lastDealSyncServerUnix = srvUnix > 0 ? srvUnix : nowUtc.ToUnixTimeSeconds();
-                    _dealDirtyFlag = false;
+                    _appliedDealVersion = deals;
                     _logger.LogInformation(
                         "MT5 Manager synced {Count} deals ({Mode}, logins={Logins}, cachedTotal={Total}).",
                         total, needFullDealPull ? "FULL" : "DELTA", logins.Length, _dealsByTicket.Count);
@@ -891,56 +1073,8 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         }
 
         // 4. RAM-pumped Open Positions (microseconds!)
-        var allPositions = new List<OpenPositionDto>();
-        var positionsComplete = false;
-        var posArray = _manager.PositionCreateArray();
-        try
-        {
-            var pRes = _manager.PositionGetByLogins(logins, posArray);
-            if (pRes != MTRetCode.MT_RET_OK && pRes != MTRetCode.MT_RET_OK_NONE)
-            {
-                posArray.Clear();
-                pRes = _manager.PositionRequestByLogins(logins, posArray);
-            }
-
-            if (pRes == MTRetCode.MT_RET_OK || pRes == MTRetCode.MT_RET_OK_NONE)
-            {
-                positionsComplete = true;
-                var total = posArray.Total();
-                for (uint i = 0; i < total; i++)
-                {
-                    var p = posArray.Next(i);
-                    if (p is null) continue;
-
-                    var side = (CIMTPosition.EnPositionAction)p.Action() == CIMTPosition.EnPositionAction.POSITION_BUY
-                        ? "LONG"
-                        : "SHORT";
-                    var volExt = p.VolumeExt();
-                    var lots = volExt > 0 ? volExt / 100_000_000.0 : p.Volume() / 10_000.0;
-
-                    allPositions.Add(new OpenPositionDto(
-                        PositionId: p.Position(),
-                        Login: p.Login(),
-                        MagicNumber: p.ExpertID(),
-                        Symbol: p.Symbol() ?? string.Empty,
-                        Side: side,
-                        Lots: Math.Round(lots, 4),
-                        PriceOpen: p.PriceOpen(),
-                        PriceCurrent: p.PriceCurrent(),
-                        StopLoss: p.PriceSL(),
-                        TakeProfit: p.PriceTP(),
-                        FloatingProfit: Math.Round(p.Profit(), 2),
-                        Swap: Math.Round(p.Storage(), 2),
-                        OpenTimeUnix: ToUtc(p.TimeCreate()),
-                        Comment: p.Comment() ?? string.Empty));
-                }
-            }
-            _positionDirtyFlag = false;
-        }
-        finally
-        {
-            posArray?.Release();
-        }
+        var allPositions = ReadPositionsUnlocked(logins, false, out var positionsComplete);
+        if (positionsComplete) _appliedPositionVersion = positions;
 
         // 5. Group cached deals & positions into per-strategy analytical bundles
         var dealsByLogin = _dealsByTicket.Values
@@ -1096,7 +1230,8 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
             }
         }
 
-        _ownerBooks = ownerBooks;
+        if (_options.OwnerDesk.Enabled && (session is null || session != _ownerStream.Current)) return;
+        _ownerStream.SetBooks(session, ownerBooks);
         _bundles = nextBundles;
         _initialSyncComplete = true;
         _lastBundleRebuildUtc = DateTimeOffset.UtcNow;
@@ -1175,18 +1310,20 @@ public sealed class LiveMt5ManagerDataSource : IMt5MonitorDataSource, IMarketCan
         public override void OnTick(string symbol, MTTickShort tick) => onTick(symbol, tick);
     }
 
-    private sealed class DealEventSink(Action onEvent) : CIMTDealSink
+    private sealed class DealEventSink(Action<ulong> onEvent) : CIMTDealSink
     {
-        public override void OnDealAdd(CIMTDeal deal) => onEvent();
-        public override void OnDealUpdate(CIMTDeal deal) => onEvent();
-        public override void OnDealDelete(CIMTDeal deal) => onEvent();
+        public override void OnDealAdd(CIMTDeal deal) => onEvent(deal.Login());
+        public override void OnDealUpdate(CIMTDeal deal) => onEvent(deal.Login());
+        public override void OnDealDelete(CIMTDeal deal) => onEvent(deal.Login());
     }
 
-    private sealed class PositionEventSink(Action onEvent) : CIMTPositionSink
+    private sealed class PositionEventSink(Action<ulong> onEvent) : CIMTPositionSink
     {
-        public override void OnPositionAdd(CIMTPosition position) => onEvent();
-        public override void OnPositionUpdate(CIMTPosition position) => onEvent();
-        public override void OnPositionDelete(CIMTPosition position) => onEvent();
+        public override void OnPositionAdd(CIMTPosition position) => onEvent(position.Login());
+        public override void OnPositionUpdate(CIMTPosition position) => onEvent(position.Login());
+        public override void OnPositionDelete(CIMTPosition position) => onEvent(position.Login());
+        public override void OnPositionClean(ulong login) => onEvent(login);
+        public override void OnPositionSync() => onEvent(0);
     }
 #endif
 

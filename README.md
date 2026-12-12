@@ -15,6 +15,7 @@
 
 ## 代码与数据流
 
+- [实时行情、持仓与执行权限](docs/operations/owner-stream.md)说明 MT5 Manager 事件、运营者 WebSocket、[C++20 接入库](native/TradingX.Stream/README.md)与 EA 的职责。当前三个生产账户由原 EA 执行策略，远程手动平仓能力默认关闭。
 - [MT5 生产绑定](mql5/deploy/accounts.json)登记专户、登录服务器、终端、策略和 watchdog。[策略参数](mql5/deploy/forward-candidates.json)和[基准参数](mql5/deploy/benchmark.json)分别进入执行和研究流程。报价专用 EA 独立运行。[MT5 开发与回测](mql5/README.md) · [生产运行手册](docs/operations/owner-cash.md)
 - [监控服务与网站](monitor/README.md)采用 ASP.NET Core、SQLite、React 和 TypeScript。EA 心跳描述运行状态。MT5 Manager 提供柜台成交、账户、资金变动和持仓。网页保存运营记录，EA 交易入口位于专户终端。
 - [交易执行](mql5/Experts/TradingX)通过共有 TxCore 处理 sizing、风控、交易回报和重启。研究与验收使用 MT5 Strategy Tester。
