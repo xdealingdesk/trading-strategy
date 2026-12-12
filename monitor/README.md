@@ -23,8 +23,13 @@ API endpoints:
 - `GET /api/strategies/{id}/deals`
 - `GET /api/strategies/{id}/trades`
 - `GET /api/strategies/{id}/candles?tf=M30&bars=360`
+- `GET /api/library/status` and `GET /api/library/strategies/{magic}` report EA heartbeat and TxCore entry checks separately. SHADOW uses virtual fills. LIVE on a designated test account uses the broker's order path with test funds.
+- `GET /api/library/backtests` returns the MT5 Tester archive grouped by magic, EA, instrument and timeframe, including research EAs without a forward terminal. The website exposes it under **策略库 → EA 回测档案**. The archive reports invalid row counts and exposes recorded EX5/inputs hashes and leverage. Legacy reports without a closing mark retain a null equity return.
+- An optional sibling `tx_research_coverage.json` supplies confirmed missing inputs under `coverageGaps`. Schema 1 contains an `items` array with magic, strategyId, ea, symbol, timeframe, status (`MISSING_DATA`), from, to and reason. Gaps are searchable independently of tested returns.
 - `GET /api/portfolio/compare?ids=id1,id2,...`
 - WebSocket / SignalR Hub: `/hub/strategies`
+
+Library position and fill data come from the current EA journal identity (magic, symbol, strategy ID and execution mode). An individual partial close can have its own exit deal. The displayed fill tail is bounded; the trailing 30-day realized sum includes all matching exits in the window. The broker contract value is consumed as USD only when the feed supplies USD account currency. Journal files currently omit account login on individual rows. A deployment that assigns an existing magic and execution mode to another account must archive its old journal files or assign a new magic to preserve account attribution.
 
 ### Production Deployment on AWS London Windows Server 2025 (Live MT5 Manager Mode)
 1. Place official MetaQuotes x64 SDK DLLs (gitignored) into `monitor/backend/libs/mt5/`:

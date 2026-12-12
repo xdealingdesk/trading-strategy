@@ -63,10 +63,25 @@ string TX_DealReasonStr(long reason)
    return "BROKER";
 }
 
+bool TX_PublishSnapshot(const string name, const string body)
+{
+   string tmp = StringFormat("%s.%I64d.%I64u.tmp", name, ChartID(), GetMicrosecondCount());
+   int h = FileOpen(tmp, FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_ANSI, '\t', CP_UTF8);
+   if(h == INVALID_HANDLE) return false;
+   ResetLastError();
+   bool written = FileWriteString(h, body) > 0;
+   FileFlush(h);
+   FileClose(h);
+   if(written && GetLastError() == 0 && FileMove(tmp, FILE_COMMON, name, FILE_COMMON|FILE_REWRITE)) return true;
+   FileDelete(tmp, FILE_COMMON);
+   return false;
+}
+
 void TX_ExportAccountAndMarketSnapshot(string strategyName, string strategyTag, string timeframeLabel, ulong magicFilter, bool exportGlobalQuotes)
 {
    long login = AccountInfoInteger(ACCOUNT_LOGIN);
-   if(login <= 0) return;
+   if(login <= 0 || !TerminalInfoInteger(TERMINAL_CONNECTED) || MQLInfoInteger(MQL_TESTER)) return;
+   long serverOffset = 900 * (long)MathRound(((long)TimeTradeServer() - (long)TimeGMT()) / 900.0);
 
    string name     = TX_JsonEscape(AccountInfoString(ACCOUNT_NAME));
    string company  = TX_JsonEscape(AccountInfoString(ACCOUNT_COMPANY));
@@ -91,6 +106,7 @@ void TX_ExportAccountAndMarketSnapshot(string strategyName, string strategyTag, 
 
    string json = "{";
    json += "\"updatedUtc\":" + IntegerToString((long)TimeGMT()) + ",";
+   json += "\"serverGmtOffsetSec\":" + IntegerToString(serverOffset) + ",";
    json += "\"login\":" + IntegerToString(login) + ",";
    json += "\"accountName\":\"" + name + "\",";
    json += "\"company\":\"" + company + "\",";
@@ -208,12 +224,7 @@ void TX_ExportAccountAndMarketSnapshot(string strategyName, string strategyTag, 
    json += "]}";
 
    string outName = "tradingx_account_" + IntegerToString(login) + ".json";
-   int fh = FileOpen(outName, FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_ANSI);
-   if(fh != INVALID_HANDLE)
-   {
-      FileWriteString(fh, json);
-      FileClose(fh);
-   }
+   TX_PublishSnapshot(outName, json);
 
    // Optionally export live Golden River Bid/Ask quotes for all 9 CFD markets
    if(exportGlobalQuotes)
@@ -231,23 +242,19 @@ void TX_ExportAccountAndMarketSnapshot(string strategyName, string strategyTag, 
          if(StringLen(brokerSym) == 0) continue;
 
          MqlTick tick;
-         if(!SymbolInfoTick(brokerSym, tick) || tick.bid <= 0 || tick.ask <= 0) continue;
+         if(!SymbolInfoTick(brokerSym, tick) || tick.time <= 0 || tick.bid <= 0 || tick.ask < tick.bid) continue;
          int qd = (int)SymbolInfoInteger(brokerSym, SYMBOL_DIGITS);
          if(qd <= 0) qd = 2;
          if(!firstQ) qJson += ",";
          firstQ = false;
          qJson += "\"" + baseSyms[i] + "\":{\"brokerSymbol\":\"" + TX_JsonEscape(brokerSym)
                 + "\",\"bid\":" + DoubleToString(tick.bid, qd)
-                + ",\"ask\":" + DoubleToString(tick.ask, qd) + "}";
+                + ",\"ask\":" + DoubleToString(tick.ask, qd)
+                + ",\"t\":" + IntegerToString((long)tick.time - serverOffset) + "}";
       }
       qJson += "}}";
 
-      int qh = FileOpen("tradingx_live_quotes.json", FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_ANSI);
-      if(qh != INVALID_HANDLE)
-      {
-         FileWriteString(qh, qJson);
-         FileClose(qh);
-      }
+      TX_PublishSnapshot("tx_export_quotes_" + IntegerToString(login) + ".json", qJson);
    }
 }
 

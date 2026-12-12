@@ -10,6 +10,15 @@ import { qk } from '../lib/queryKeys';
 const STRATEGIES_MS = 10_000;
 const SIGNALS_MS = 5_000;
 
+export function useLibraryArchive() {
+  return useQuery({
+    queryKey: qk.libraryArchive(),
+    queryFn: ({ signal }) => libraryApi.getArchive(signal),
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
+}
+
 export function useLibraryStatus() {
   return useQuery({
     queryKey: qk.libraryStatus(),

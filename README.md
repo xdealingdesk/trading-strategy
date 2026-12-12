@@ -3,11 +3,11 @@
 Source for the Trading X CFD strategy product: TradingView **Pine Script v6** research scripts, **MQL5 Expert
 Advisors** on one shared framework (TxCore) that do all the trading on MetaTrader 5 (AWS London, `eu-west-2`), a
 **C# monitor** (API + React site) that publishes their records, and a TradingView webhook **bridge** for
-strategies that exist only on TradingView.
+local signal previews.
 
 **One execution stack (decided 2026-12-12):** every strategy that places orders runs as an MQL5 EA on TxCore, and
-services are C#. Python remains only for the TradingView bridge and for quant research scripts. No strategy
-executes in two places: the bridge refuses the magic numbers that belong to EAs.
+services are C#. The Python bridge reads quotes and keeps its preview ledger in SQLite. Demo and live broker
+execution modes are rejected at startup. Published historical results come from MT5 Strategy Tester.
 
 ---
 
@@ -23,7 +23,7 @@ Each runs on its own MT5 account and terminal, in **SHADOW first**; only a perso
 most 0.25 lot, daily loss breaker 3 %, drawdown kill switch 30 %, broker-side stops.
 
 The EA and its Pine script decide alike: on the bar that has just closed, with the same formulas, the same
-same-bar rule (a bar that closes a position never opens one) and the same no-overnight schedule. Times are on
+bar rule (a bar that closes a position never opens one) and the same no-overnight schedule. Times are on
 the session clock, New York + 5 h: UTC in US winter and one hour earlier in UTC during US daylight saving, so
 nothing crosses the 17:00 New York rollover in summer.
 
@@ -36,22 +36,13 @@ nothing crosses the 17:00 New York rollover in summer.
 
 Holiday early closes are not handled. Details and the remaining EA/Pine differences: [mql5/README.md](mql5/README.md).
 
-### Historical Pine backtest (before the 2026-12-12 fixes)
+Current GR broker EA results are in the [native S1/S2 tester record](docs/review/evidence/2026-12-12-gold-native-tester.json).
 
-> **Not current.** Recorded on `OANDA:XAUUSD` (`2025-01-01` to `2026-12-10`, `use_bar_magnifier = true`, fixed
-> `0.10` lot on `$10,000`, `$0.40/oz` estimated spread + slippage) with the scripts as they were before the
-> 2026-12-12 changes (US daylight-saving schedule, Friday times, S2 cutoffs, same-bar rule). The numbers no longer
-> describe the current scripts and must be re-run. Pine results do not transfer to the MT5 EAs without broker-data
-> verification. In S2 the "Vol-Adjusted Multiplier" is `medVol / curVol` (not an ML forecast) and the
-> "Direction Score" is a rule-weighted technical score.
+### EA performance evidence
 
-| Strategy | Timeframe | MT5 Magic | Trades (2Y) | Win Rate | Avg W/L | Profit Factor | 2Y Net Profit | Max DD | Long / Short PF |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| S1 Traditional (`SuperTrend 14,3 + EMA50/200`) | 30m | `20262101` | 196 | 47.96% | 1.39 | 1.285 | +$6,177 | 19.9% | 1.188 / 1.434 |
-| S1 Traditional (Alt) | 15m | `20262101` | 386 | 44.04% | 1.60 | 1.260 | +$10,287 | 26.9% | 1.298 / 1.226 |
-| S2 XHS 4-Engine (`Vol-Mult + SMC + QuantKa + Rule Score`) | 1H | `20262102` | 644 | 46.74% | 1.49 | 1.311 | +$21,734 | 16.8% | 1.199 / 1.424 |
+[Full strategy, product and infrastructure review](docs/review/2026-12-12-ea-platform-upgrade.md) · [EA broker tester ledger](docs/review/evidence/2026-12-12-broker-tester.csv)
 
----
+The broker-data backtest archive uses MT5 Strategy Tester. For S1/S2, see the [native EA test results](docs/operations/gold-s1-s2-ea.md). Pine files document the research rules. Earlier OANDA/Pine runs used different trading costs, trading hours and execution timing.
 
 ## 2. Strategy library and forward pilots
 
@@ -61,7 +52,7 @@ Holiday early closes are not handled. Details and the remaining EA/Pine differen
 - **Forward pilots**: three EAs, each on its own test account
   ([deploy/forward-candidates.json](mql5/deploy/forward-candidates.json),
   [operations](docs/operations/golden-river-forward.md), [research](docs/operations/forward-candidate-research.md)).
-- Pine-only research baselines (not executed): `gold_supertrend_ema_regime`, `gold_nous_orderflow_strategy`,
+- Research EA catalog ([research.json](mql5/deploy/research.json)): `gold_supertrend_ema_regime`, `gold_nous_orderflow_strategy`,
   `gold_macro_cross_asset_hedge`; `gold_pro_cockpit_indicator` is an indicator.
 
 ---
@@ -80,9 +71,9 @@ trading-strategy/
 ├── monitor/                               # surveillance product (see monitor/README.md)
 │   ├── backend/                           # C# .NET 10 API: MT5 Manager API (read-only), SignalR, SQLite
 │   └── frontend/                          # React 19 + Vite site (Netlify)
-├── bridge/                                # TradingView webhook/WebSocket -> MT5 bridge (Python), TradingView-only strategies
+├── bridge/                                # TradingView webhook/WebSocket previews with read-only MT5 quotes
 │   ├── config/bridge_config.example.json  # sanitized template (no S1/S2 mappings; EA magics are refused)
-│   ├── src/tradingx_bridge/               # Starlette hub, risk kernel, MT5 executor, event store
+│   ├── src/tradingx_bridge/               # Starlette hub, risk kernel, quote reader, preview ledger
 │   ├── scripts/                           # run_tv_mt5_bridge.py, ws_mt5_client.py
 │   └── tests/
 └── docs/                                  # reviews (docs/review) and runbooks (docs/operations)

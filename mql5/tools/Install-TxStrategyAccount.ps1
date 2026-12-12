@@ -11,7 +11,8 @@
     1. checks: runs as SYSTEM; every deploy manifest valid; approved EX5 hash; the broker start config exists,
        only SYSTEM and Administrators can read it, and its login and server equal the binding (its password is
        read by Start-TxHost.ps1 into a restricted launch file, never printed); terminal present; no other
-       terminal reports this magic; no LIVE -> SHADOW switch while the EA holds real positions;
+       terminal reports this magic; a mode change requires a fresh matching EA ledger with both risk locks clear,
+       an empty SHADOW/EA book, and a connected account-wide broker query with zero positions and pending orders;
     2. stops the terminal with a watchdog hold, copies the EX5 into MQL5\Experts\TradingX-Approved (a plain
        folder, so a library rebuild through the TradingX junction cannot swap the running binary), writes a
        one-chart profile and starts the terminal;
@@ -19,7 +20,8 @@
        unlock and algo-trading flags must match the requested mode;
     4. registers the per-account watchdog task (Watch-TxHost.ps1 with login, server, magic and strategy id) and
        records the binding in <terminal>\tx_binding.json (no secrets);
-    5. on any failure leaves the terminal stopped with a hold.
+    5. leaves preflight refusals running; on a shutdown-state conflict restores the source profile. Failures
+       after the target installation starts leave the terminal stopped with a hold.
 
   SHADOW (default): InpRunMode=1, InpAllowLiveTrading=false, InpAllowedAccount=<login>, EA algo trading off,
   terminal algo trading off: no order can leave the terminal.
@@ -60,6 +62,8 @@ $ErrorActionPreference = 'Stop'
 # resolved here: $PSScriptRoot is empty in param() defaults under "powershell.exe -File" (Windows PowerShell 5.1)
 if (-not $Manifest) { $Manifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy\accounts.json' }
 . (Join-Path $PSScriptRoot 'TxSafety.ps1')
+. (Join-Path $PSScriptRoot 'TxModeSwitch.ps1')
+. (Join-Path $PSScriptRoot 'Assert-TxBrokerFlat.ps1')
 $dryRun = [bool]$WhatIfPreference
 $ExpectedHash = $ExpectedHash.ToUpperInvariant()
 $problems = New-Object System.Collections.Generic.List[string]
@@ -108,6 +112,12 @@ $dest = Join-Path $expertDir "$($b.Ea).ex5"
 $markerPath = Join-Path $terminal 'tx_binding.json'
 $symbol = $b.Symbol + $b.SymbolSuffix
 $hbPath = Join-Path $TelemetryDir "tx_strategy_$($b.Magic).json"
+$statePath = Join-Path $TelemetryDir "tx_state_$($b.Magic).txt"
+$installMutex = [Threading.Mutex]::new($false, "Global\TradingX_InstallAccount_$Login")
+$ownsMutex = $false
+try {
+try { $ownsMutex = $installMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+if (-not $ownsMutex) { throw "An installation for account $Login is already in progress." }
 
 #--- 3. environment checks ---------------------------------------------------------------------------------------
 $cfgFound = Test-Path -LiteralPath $BaseConfig -PathType Leaf
@@ -135,20 +145,30 @@ while ($walk -and $walk.Length -gt $terminal.Length) {
 $current = $null
 $currentAge = [double]::PositiveInfinity
 if (Test-Path -LiteralPath $hbPath) {
-    try { $current = Read-TxJson -Path $hbPath; $currentAge = ([datetime]::UtcNow - (Get-Item -LiteralPath $hbPath).LastWriteTimeUtc).TotalMinutes } catch { }
+    try { $current = Read-TxJson -Path $hbPath; $currentAge = ([datetime]::UtcNow - (Get-Item -LiteralPath $hbPath).LastWriteTimeUtc).TotalMinutes }
+    catch { Assert-TxCheck $false 'Existing strategy heartbeat is unreadable.' }
 }
 if ($current) {
     $sameAccount = ([long]$current.login -eq $Login) -and ("$($current.server)" -eq $b.Server)
     Assert-TxCheck ($sameAccount -or $currentAge -gt 10) ("Magic {0} reports from login {1} on '{2}' ({3:N0} min ago): another terminal runs this magic." -f $b.Magic, $current.login, $current.server, $currentAge)
-    $openPositions = 0
-    if ($current.positions) { $openPositions = @($current.positions).Count }
-    if (-not $Live -and $sameAccount -and "$($current.run_mode)" -eq 'LIVE' -and $openPositions -gt 0) {
-        Assert-TxCheck $false ("The EA is LIVE with $openPositions open position(s) on login ${Login}: close them before switching to SHADOW " +
-            '(SHADOW leaves real positions unmanaged), or stop the terminal with Stop-TxHost.ps1 -Hold.')
-    }
 }
 $marker = $null
-if (Test-Path -LiteralPath $markerPath) { try { $marker = Read-TxJson -Path $markerPath } catch { } }
+if (Test-Path -LiteralPath $markerPath) {
+    try { $marker = Read-TxJson -Path $markerPath } catch { Assert-TxCheck $false 'Existing binding marker is unreadable.' }
+}
+$stateLines = @()
+if (Test-Path -LiteralPath $statePath) { $stateLines = [IO.File]::ReadAllLines($statePath) }
+$hasInstall = (Test-Path -LiteralPath (Join-Path $terminal "MQL5\Profiles\Charts\$($b.Profile)")) -or
+    (Test-Path -LiteralPath $markerPath) -or (Test-Path -LiteralPath $statePath)
+$sourceMode = $null
+try { $sourceMode = Get-TxInstalledMode $marker $current $stateLines $hasInstall } catch { Assert-TxCheck $false $_.Exception.Message }
+$switching = $sourceMode -and $sourceMode -cne $mode
+if ($switching) {
+    try {
+        Assert-TxSwitchLedger $b $marker $current $stateLines $sourceMode (Get-Item -LiteralPath $hbPath).LastWriteTimeUtc ([datetime]::UtcNow)
+        Assert-TxBrokerFlat -TerminalDir $terminal -Login $Login -Server $b.Server
+    } catch { Assert-TxCheck $false $_.Exception.Message }
+}
 if ($Live) {
     $shadowOk = $marker -and ([long]$marker.login -eq $Login) -and ([long]$marker.magic -eq $b.Magic) -and ("$($marker.ea)" -ceq $b.Ea) -and
         ("$($marker.hash)" -eq $ExpectedHash) -and ($marker.verified -eq $true) -and ("$($marker.mode)" -in @('SHADOW', 'LIVE'))
@@ -196,9 +216,35 @@ $stop = Join-Path $PSScriptRoot 'Stop-TxHost.ps1'
 $start = Join-Path $PSScriptRoot 'Start-TxHost.ps1'
 $taskTool = Join-Path $PSScriptRoot 'Install-TxHostTask.ps1'
 $hold = Join-Path $terminal 'tx_host.hold'
+$stopAt = [datetime]::UtcNow
+$stopLog = @(& powershell.exe @ps $stop -TerminalDir $terminal -Hold)
+$stopCode = $LASTEXITCODE
+$stopLog | ForEach-Object { Write-Output "stop: $_" }
+if ($switching) {
+    # Catch a fill or risk trip between preflight and exit, before touching the source chart, binary or task.
+    try {
+        if ($stopCode -ne 0 -or @($stopLog -match '^PID \d+: graceful ').Count -ne 1 -or @($stopLog -match '^PID ').Count -ne 1) {
+            throw 'The source terminal did not close gracefully.'
+        }
+        $hbFile = Get-Item -LiteralPath $hbPath
+        $stateFile = Get-Item -LiteralPath $statePath
+        if ($hbFile.LastWriteTimeUtc -lt $stopAt -or $stateFile.LastWriteTimeUtc -lt $stopAt -or $stateFile.Length -eq 0) {
+            throw 'The source EA did not flush both its final heartbeat and state during shutdown.'
+        }
+        Assert-TxSwitchLedger $b $marker (Read-TxJson $hbPath) ([IO.File]::ReadAllLines($statePath)) $sourceMode $hbFile.LastWriteTimeUtc ([datetime]::UtcNow)
+    } catch {
+        $why = $_.Exception.Message
+        $restoreArgs = @('-TerminalDir', $terminal, '-BaseConfig', $BaseConfig, '-ProfileName', $b.Profile)
+        if ($sourceMode -ceq 'LIVE' -and $current.terminal_algo_allowed -eq $true) { $restoreArgs += '-AllowAlgoTrading' }
+        & powershell.exe @ps $start @restoreArgs | ForEach-Object { Write-Output "restore $sourceMode process: $_" }
+        $restored = $LASTEXITCODE -eq 0
+        $audit['phase'] = 'refused'; $audit['detail'] = "Source $sourceMode profile retained, restart request succeeded=$restored. $why"
+        Write-TxAudit -Record $audit -Path $AuditLog
+        throw $audit['detail']
+    }
+}
 try {
-    & powershell.exe @ps $stop -TerminalDir $terminal -Hold | ForEach-Object { Write-Output "stop: $_" }
-    if ($LASTEXITCODE -ne 0) { throw 'Could not stop the dedicated terminal.' }
+    if ($stopCode -ne 0) { throw 'Could not stop the dedicated terminal.' }
     New-Item -ItemType Directory -Force -Path $expertDir | Out-Null
     if ([System.IO.Path]::GetFullPath($Binary) -ine [System.IO.Path]::GetFullPath($dest)) { Copy-Item -LiteralPath $Binary -Destination $dest -Force }
     if ((Get-TxSha256 -Path $dest) -ne $ExpectedHash) { throw 'Installed EX5 hash mismatch.' }
@@ -272,3 +318,7 @@ catch {
     throw
 }
 exit 0
+} finally {
+    if ($ownsMutex) { $installMutex.ReleaseMutex() }
+    $installMutex.Dispose()
+}

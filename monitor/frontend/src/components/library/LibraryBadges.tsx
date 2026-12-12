@@ -2,6 +2,7 @@ import React from 'react';
 import { TriangleAlert, WifiOff } from 'lucide-react';
 import { biasMeta, fmtIsoAgo, riskMeta, stageMeta } from '../../lib/libraryMeta';
 import { familyLabel } from '../../lib/strategyCatalog';
+import type { LibraryStrategyDto } from '../../types/library';
 
 const PILL = 'inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] leading-none font-extrabold';
 
@@ -66,7 +67,7 @@ export const OnlineBadge: React.FC<{ online: boolean; updatedUtc: string; nowMs:
   online ? (
     <span className={`${PILL} tx-pill-green`} title={`最后更新 ${fmtIsoAgo(updatedUtc, nowMs)}`}>
       <span className="h-1.5 w-1.5 rounded-full bg-[#86D99F]" aria-hidden />
-      在线
+      心跳在线
     </span>
   ) : (
     <span className={`${PILL} bg-[#2A2C33] text-[#A3ABAD]`} title={`遥测数据超时未更新，最后更新 ${fmtIsoAgo(updatedUtc, nowMs)}`}>
@@ -78,6 +79,43 @@ export const OnlineBadge: React.FC<{ online: boolean; updatedUtc: string; nowMs:
 export const FamilyBadge: React.FC<{ family: string }> = ({ family }) => (
   <span className={`${PILL} bg-[#1F2128] text-[#AEB6C2]`}>{familyLabel(family)}</span>
 );
+
+export const ENTRY_CHECKS: Record<string, string> = {
+  CHECKS_PASSED: '基础入场检查通过',
+  STALE: '等待有效心跳',
+  UNKNOWN: '入场条件未完整上报',
+  HALTED: '回撤熔断',
+  DAILY_LOSS: '日亏限开',
+  ALGO_DISABLED: '自动交易权限关闭',
+  OUTSIDE_WINDOW: '入场时段外',
+  STALE_QUOTE: '等待新报价',
+};
+
+export const EntryCheck: React.FC<{ strategy: LibraryStrategyDto; detailed?: boolean }> = ({ strategy, detailed }) => {
+  const check = strategy.execution;
+  const status = check?.status ?? 'UNKNOWN';
+  const flag = (v: boolean | null | undefined, yes: string, no: string) => v == null ? '未上报' : v ? yes : no;
+  const tests = [
+    ['行情', flag(check?.quotesFresh, '新鲜', '陈旧')],
+    ['策略框架时段', flag(check?.entryWindowOpen, '允许', '窗口外')],
+    ['日亏限制', flag(check?.dayBlocked, '已触发', '未触发')],
+  ];
+  if (strategy.runMode === 'LIVE') {
+    tests.push(['终端权限', flag(check?.terminalAlgoAllowed, '开启', '关闭')], ['EA 权限', flag(check?.eaAlgoAllowed, '开启', '关闭')]);
+  }
+  const label = ENTRY_CHECKS[status] ?? ENTRY_CHECKS.UNKNOWN;
+  return detailed ? (
+    <section className="mt-3 border-t border-[#23252C] pt-3" aria-label="EA 入场条件">
+      <h3 className="text-[11px] font-bold text-[#C4CCCC]">EA 入场条件 · {label}</h3>
+      <dl className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#A3ABAD]">
+        {tests.map(([name, value]) => <div className="flex gap-1" key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
+        {check?.coreVersion && <div className="flex gap-1"><dt>TxCore</dt><dd>{check.coreVersion}</dd></div>}
+      </dl>
+    </section>
+  ) : (
+    <span className={`${PILL} ${['HALTED', 'DAILY_LOSS', 'ALGO_DISABLED'].includes(status) ? 'tx-pill-yellow' : 'bg-[#23252B] text-[#C4CCCC]'}`}>{label}</span>
+  );
+};
 
 export const BiasLabel: React.FC<{ bias: string }> = ({ bias }) => {
   const meta = biasMeta(bias);

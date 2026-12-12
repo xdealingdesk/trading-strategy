@@ -11,6 +11,7 @@ public static class LibraryEndpoints
         var lib = app.MapGroup("/api/library").RequireAuthorization(TxAuth.PublicArenaReadPolicy);
 
         lib.MapGet("/status", (StrategyLibraryReader reader) => Results.Ok(reader.GetStatus()));
+        lib.MapGet("/backtests", (StrategyLibraryReader reader) => Results.Ok(reader.GetArchive()));
 
         lib.MapGet("/strategies", (StrategyLibraryReader reader) => Results.Ok(reader.GetStrategies()));
 

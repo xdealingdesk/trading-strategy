@@ -5,7 +5,7 @@ import { drawdownClass, fmtDrawdownPct, fmtProfitFactor, positionSideLabel } fro
 import { strategyCopyOf, strategyDisplayName } from '../../lib/strategyCatalog';
 import type { LibraryStrategyDto } from '../../types/library';
 import { BacktestSummary } from './LibraryBacktests';
-import { BiasLabel, FamilyBadge, OnlineBadge, RiskBadge, SimulationBadge, StageMeter } from './LibraryBadges';
+import { BiasLabel, EntryCheck, FamilyBadge, OnlineBadge, RiskBadge, SimulationBadge, StageMeter } from './LibraryBadges';
 
 const Metric: React.FC<{ label: string; value: string; className?: string; title?: string }> = ({
   label,
@@ -62,6 +62,7 @@ export const StrategyCard: React.FC<StrategyCardProps> = ({ strategy: s, nowMs, 
         <RiskBadge risk={s.riskClass} />
         <SimulationBadge isSimulated={s.isSimulated} runMode={s.runMode} accountKind={s.accountKind} />
         <OnlineBadge online={s.online} updatedUtc={s.updatedUtc} nowMs={nowMs} />
+        <EntryCheck strategy={s} />
       </div>
 
       {extreme && (
@@ -108,7 +109,7 @@ export const StrategyCard: React.FC<StrategyCardProps> = ({ strategy: s, nowMs, 
         />
         <Metric label="交易笔数" value={fmtNum(s.totalTrades)} />
         <Metric label="胜率" value={s.totalTrades > 0 ? fmtPct(s.winRatePct, false) : '—'} />
-        <Metric label="盈亏比" value={fmtProfitFactor(s.profitFactor, s.totalTrades)} />
+        <Metric label="盈亏比" value={fmtProfitFactor(s.profitFactor, s.totalTrades, s.hasGrossLoss, s.hasGrossProfit)} />
         <Metric label="最大回撤" value={fmtDrawdownPct(s.maxDrawdownPct)} className={drawdownClass(s.maxDrawdownPct)} />
         <Metric label="浮动盈亏" value={fmtUsd(s.position?.floatingPnl ?? 0, true)} className={pnlClass(s.position?.floatingPnl)} />
       </div>

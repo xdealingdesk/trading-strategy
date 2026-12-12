@@ -23,7 +23,7 @@ def normalize_origin(origin: str) -> str:
     return origin.strip().rstrip("/").lower()
 
 
-ExecutionMode = Literal["shadow", "demo", "live"]
+ExecutionMode = Literal["shadow"]
 SignalAction = Literal[
     "ENTER_LONG",
     "ENTER_SHORT",
@@ -76,8 +76,6 @@ class BridgeConfig(BaseModel):
     port: int = Field(8788, ge=1024, le=65535)
     webhook_secret: str = Field(..., min_length=32)   # the only gate on every endpoint: 32+ random characters
     execution_mode: ExecutionMode = "shadow"
-    confirm_live_account: int | None = None
-    allowed_demo_accounts: list[int] = Field(default_factory=lambda: [10000011, 10000012])
     mt5_terminal_path: str | None = None
     mt5_portable: bool = False
     default_broker_symbol: str = "XAUUSD"

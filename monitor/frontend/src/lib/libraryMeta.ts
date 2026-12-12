@@ -115,9 +115,9 @@ export function backtestModelLabel(model: string | null | undefined): string {
 export function backtestEngineLabel(engine: string | null | undefined): string {
   switch ((engine ?? '').toUpperCase()) {
     case 'TESTER':
-      return '历史回测引擎';
+      return 'MT5 Tester · 测试器撮合';
     case 'TESTER_SHADOW':
-      return '历史回测引擎 · 影子模式';
+      return 'MT5 Tester · EA 虚拟成交';
     default:
       return engine || '—';
   }
@@ -140,13 +140,11 @@ export function fmtIsoLocal(iso: string | null | undefined, withSeconds = false)
   return withSeconds ? `${base}:${pad(d.getSeconds())}` : base;
 }
 
-/** Viewer's local date "YYYY-MM-DD". */
+/** Keep the tester calendar date stable in all viewer timezones. */
 export function fmtIsoDate(iso: string | null | undefined): string {
   const ms = isoToMs(iso);
   if (ms === null) return '—';
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return new Date(ms).toISOString().slice(0, 10);
 }
 
 /** "3 分钟前" */
@@ -156,9 +154,11 @@ export function fmtIsoAgo(iso: string | null | undefined, nowMs: number = Date.n
 }
 
 /** Profit factor is meaningless without closed trades. */
-export function fmtProfitFactor(pf: number | null | undefined, trades: number): string {
-  if (!trades || typeof pf !== 'number' || !Number.isFinite(pf) || pf <= 0) return '—';
-  return pf >= 99 ? '∞' : pf.toFixed(2);
+export function fmtProfitFactor(pf: number | null | undefined, trades: number, hasLoss?: boolean | null, hasProfit?: boolean | null): string {
+  if (!trades || typeof pf !== 'number' || !Number.isFinite(pf) || pf < 0) return '—';
+  if (hasLoss === false) return hasProfit ? '∞' : '—';
+  if (pf === 0 && hasLoss !== true) return '—';
+  return pf.toFixed(2);
 }
 
 /** Drawdown as a loss figure ("-7.06%"), 0 / unknown as a dash-free neutral value. */

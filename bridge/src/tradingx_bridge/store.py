@@ -192,7 +192,7 @@ class BridgeStore:
         self,
         strategy_id: str,
         exit_price: float,
-        contract_size: float,
+        pnl_usd: float,
         exit_reason: str,
     ) -> dict[str, Any] | None:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -200,8 +200,6 @@ class BridgeStore:
             pos = self.get_shadow_position(strategy_id)
             if pos is None:
                 return None
-            direction = 1.0 if pos["side"] == "BUY" else -1.0
-            pnl_usd = round(direction * (exit_price - pos["entry_price"]) * pos["lot"] * contract_size, 2)
             self._conn.execute(
                 """
                 INSERT INTO shadow_trades

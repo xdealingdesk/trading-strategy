@@ -107,7 +107,7 @@ Get-EventLog -LogName Application -Source TradingX -Newest 20 -ErrorAction Silen
 & "$tools\Install-TxForwardAccount.ps1" -Login $login -ExpertName $ea -ExpectedHash $approvedHash
 ```
 
-不带开关装成 SHADOW。脚本核对 manifest、EX5 哈希、启动配置的权限和 login/server、Magic 是否被别的终端占用；然后停机（带 hold），把 EX5 复制到终端的 `MQL5\Experts\TradingX-Approved`，生成单 EA profile，启动后核对心跳里的账号、server、Magic、策略 id、品种、周期、运行模式和两级 Algo 权限；最后注册任务并写 `tx_binding.json`。任何一步失败，终端保持停机并带 hold。
+不带开关装成 SHADOW。脚本核对 manifest、EX5 哈希、启动配置的权限、login/server 和 Magic 归属，通过后暂停 watchdog，停机安装 EX5 和单 EA profile。启动后核对账号、server、Magic、策略 ID、品种、周期、运行模式和 Algo 权限，再注册任务并写 `tx_binding.json`。写入新版本以后安装失败时，本户停机并保留 hold。
 
 SHADOW 验证通过、复核影子记录后，由人工切 LIVE：
 
@@ -116,7 +116,11 @@ SHADOW 验证通过、复核影子记录后，由人工切 LIVE：
     -Live -AllowLiveTrading -ConfirmTestGroup 'GR\Test\STP_TEST' -ApprovedBy '<审批人>' -Reason '<工单或说明>'
 ```
 
-三户已于 12-12 按上述流程装成 SHADOW，`tx_binding.json` 里有验证通过的记录，可以直接执行上面的 LIVE 命令（先加 `-WhatIf`）。另两户把 `$login`、`$magic`、`$ea`、`$id`、`$approvedHash` 换成表中对应的值。复核报告（`docs/review/2026-12-12-fix-verification.md`）指出 LIVE→SHADOW→LIVE 会清掉 TxCore 的熔断状态，切换前先确认风控状态。
+三户在 12-12 完成 SHADOW 安装。TxCore 1.4.2 按 Magic 共用状态文件，切换模式后重新从零建立该模式的风险记录。运维切换必须走主库的安装器，先用 `-WhatIf` 读取实际检查结果。切换窗口内暂停外部人工下单和其他交易客户端，这些客户端能在 broker 查询结束后独立改变账户敞口。
+
+- 安装器在更改终端前核对绑定、当前模式、Magic、策略 ID、品种、周期，要求心跳文件与 EA 的 `updated_utc` 都在最近 120 秒；休市时由 EA timer 写出的心跳有效。`halted`、`day_blocked`、SHADOW 或 LIVE 持仓、保存账本中的未平仓记录都会阻止切换。
+- 安装器经本户正在运行的 portable MT5，用只读 Python API 确认已连接且账户全户无持仓、无挂单，包括其他 Magic 和人工单。查询不完整、身份不符或拒绝时继续沿用原运行态。
+- 终端正常退出后，安装器再次核对退出时写入的心跳与状态文件。出现新仓位、触发风控或未确认写盘时，安装器保留原 profile，按原模式请求重启并在 `tx_account_audit.jsonl` 记录结果。此时应核实原 EA 的恢复心跳，再处理敞口或风险事件。
 
 ## Watchdog
 

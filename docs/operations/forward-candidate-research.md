@@ -14,7 +14,7 @@
 
 ## 复查口径
 
-- 每个测试窗口独立从 USD 10,000 开始，MT5 Strategy Tester 使用 GoldenRiverHolding-Trade 的带点号品种、USD 和 1:500。采用测试器订单撮合，测试器资金与前向账户资金分别核对。
+- 每个测试窗口独立从 USD 10,000 开始，MT5 Strategy Tester 使用 GoldenRiverHolding-Trade 的带点号品种与 USD。2026-12-12 复核了伦敦服务器上的 11 份 final141 原始 HTML（三个候选各三个窗口、EMA 对照两个窗口），实际杠杆全部为 **1:100**。旧 runner 传入的裸值 500 未被 MT5 应用。三户前向测试账户本身为 1:500。新版 runner 写入完整比例并核对终端报告；新版测试见[全库复核](../review/2026-12-12-ea-platform-upgrade.md)。
 - 2025 全年和 2026 年 1–11 月采用 1-minute OHLC。12 月 1–10 日另跑 real-tick 模式作成交复核。只有券商实际储存的 tick 才能提供历史买卖报价，MetaTrader 遇到缺失或与分钟 bar 冲突的数据可生成替代 tick。[MetaTrader tick 生成规则](https://www.metatrader5.com/en/terminal/help/algotrading/tick_generation)
 - 每个窗口从终端 HTML 提取净收益、历史质量、成交量、佣金与仓息，和 EA 汇总逐项核对净收益及期末头寸。成交数按退出成交计，包含部分平仓。盈利能力以净收益和回撤评估；很少或零成交的区间不计算具有解释力的胜率或 PF。
 - 额外成本压力测试保持成交序列固定，在报告净收益上另外扣除每往返手 USD 7，以及开、平两腿各自的成交不利偏移。每腿黄金按 USD 0.10/盎司、EURUSD 按 0.3 pip、NAS100 按 0.8 指数点。此项用于量化成本容忍度，实际前向偏移由 broker deal 决定。

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using QuantMonitor.Api.Models;
 
 namespace QuantMonitor.Api.Library;
 
@@ -10,6 +11,12 @@ namespace QuantMonitor.Api.Library;
 
 public sealed class TxStrategyFile
 {
+    public string? CoreVersion { get; set; }
+    public bool? QuotesFresh { get; set; }
+    public bool? TerminalAlgoAllowed { get; set; }
+    public bool? EaAlgoAllowed { get; set; }
+    public bool? DayBlocked { get; set; }
+    public bool? EntryWindowOpen { get; set; }
     public long Magic { get; set; }
     public string? StrategyId { get; set; }
     public string? StrategyName { get; set; }
@@ -40,6 +47,8 @@ public sealed class TxStrategyFile
     public int TotalTrades { get; set; }
     public double WinRatePct { get; set; }
     public double ProfitFactor { get; set; }
+    public double? GrossLoss { get; set; }
+    public double? GrossProfit { get; set; }
     public double DrawdownPct { get; set; }
     public double MaxDrawdownPct { get; set; }
     public TxLastSignal? LastSignal { get; set; }
@@ -102,9 +111,10 @@ public sealed class TxMarketSymbol
 public sealed record TxBacktestResult(
     long Magic, string Label, string From, string To, string Engine,
     int Trades, int Wins, double NetPnl, double ProfitFactor, double MaxDrawdownPct, bool Halted,
-    string Model, double Deposit, double? EndFloatingPnl);
+    string Model, double Deposit, double? EndFloatingPnl, string Symbol, string Timeframe,
+    string? ExpertSha256, string? InputsSha256, int? Leverage, string Ea, string StrategyId);
 
-public sealed record TxBacktestsFile(string Model, double Deposit, IReadOnlyList<TxBacktestResult> Results);
+public sealed record TxBacktestsFile(string Model, double Deposit, IReadOnlyList<TxBacktestResult> Results, int RejectedRows = 0);
 
 /// <summary>One row of tx_signals_&lt;magic&gt;.csv.</summary>
 public sealed record TxSignalRow(
@@ -123,6 +133,21 @@ public sealed record TxTradeRow(
 
 public static class TelemetryParser
 {
+    private sealed record CoverageFile(int Schema, LibraryCoverageGapDto[]? Items);
+    private static readonly JsonSerializerOptions CoverageJson = new(JsonSerializerDefaults.Web);
+
+    public static IReadOnlyList<LibraryCoverageGapDto> ParseCoverageGaps(byte[] data)
+    {
+        var file = JsonSerializer.Deserialize<CoverageFile>(StripBom(data), CoverageJson);
+        if (file is not { Schema: 1, Items: not null }) throw new JsonException("Invalid research coverage archive.");
+        return file.Items.Where(r => r is not null && r.Magic > 0 && r.Status == "MISSING_DATA" &&
+            !string.IsNullOrWhiteSpace(r.StrategyId) && !string.IsNullOrWhiteSpace(r.Ea) &&
+            !string.IsNullOrWhiteSpace(r.Symbol) && !string.IsNullOrWhiteSpace(r.Timeframe) && !string.IsNullOrWhiteSpace(r.Reason) &&
+            DateOnly.TryParseExact(r.From, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var from) &&
+            DateOnly.TryParseExact(r.To, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var to) && from < to)
+            .DistinctBy(r => (r.Magic, r.StrategyId, r.Ea, r.Symbol, r.Timeframe, r.From, r.To)).OrderBy(r => r.Magic).ToList();
+    }
+
     private static readonly JsonSerializerOptions SnakeCase = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -144,32 +169,45 @@ public static class TelemetryParser
     {
         using var doc = JsonDocument.Parse(StripBom(utf8).ToArray());
         var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("results", out var rows) ||
+            rows.ValueKind is not (JsonValueKind.Array or JsonValueKind.Object)) throw new JsonException("Invalid backtest archive.");
         var model = Str(root, "model");
         var deposit = Num(root, "deposit");
         var results = new List<TxBacktestResult>();
-        if (root.TryGetProperty("results", out var arr))
+        var items = rows.ValueKind == JsonValueKind.Array ? rows.EnumerateArray().ToList() : [rows];
+        foreach (var r in items)
         {
-            var items = arr.ValueKind == JsonValueKind.Array ? arr.EnumerateArray().ToList()
-                : arr.ValueKind == JsonValueKind.Object ? [arr] : [];
-            foreach (var r in items)
-            {
-                var magic = (long)Num(r, "magic");
-                if (magic <= 0) continue;
-                results.Add(new TxBacktestResult(
-                    magic, Str(r, "label"), Str(r, "from"), Str(r, "to"), Str(r, "engine"),
-                    (int)Num(r, "trades"), (int)Num(r, "wins"), Num(r, "netPnl"), Num(r, "profitFactor"),
-                    Num(r, "maxDrawdownPct"), r.TryGetProperty("halted", out var h) && h.ValueKind == JsonValueKind.True,
-                    r.TryGetProperty("model", out _) ? Str(r, "model") : model,
-                    OptionalNum(r, "deposit") ?? deposit, OptionalNum(r, "endFloatingPnl")));
-            }
+            if (r.ValueKind != JsonValueKind.Object) continue;
+            var engine = Str(r, "engine");
+            var from = ParseUtc(Str(r, "from"));
+            var to = ParseUtc(Str(r, "to"));
+            if (!long.TryParse(Str(r, "magic"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var magic) || magic <= 0
+                || engine is not ("TESTER" or "TESTER_SHADOW") || from is null || to is null || from >= to
+                || !int.TryParse(Str(r, "trades"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var trades) || trades < 0
+                || !int.TryParse(Str(r, "wins"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var wins) || wins < 0 || wins > trades
+                || OptionalNum(r, "netPnl") is not double net || OptionalNum(r, "profitFactor") is not double pf || pf < 0
+                || OptionalNum(r, "maxDrawdownPct") is not double drawdown) continue;
+            results.Add(new TxBacktestResult(
+                magic, Str(r, "label"), Str(r, "from"), Str(r, "to"), engine, trades, wins, net, pf,
+                drawdown, r.TryGetProperty("halted", out var h) && h.ValueKind == JsonValueKind.True,
+                r.TryGetProperty("model", out _) ? Str(r, "model") : model,
+                OptionalNum(r, "deposit") ?? deposit, OptionalNum(r, "endFloatingPnl"), Str(r, "symbol"), Str(r, "timeframe"),
+                Hash(r, "expertSha256"), Hash(r, "inputsSha256"), int.TryParse(Str(r, "leverage"), out var lev) && lev > 0 ? lev : null,
+                Str(r, "ea"), Str(r, "strategyId")));
         }
 
-        return new TxBacktestsFile(model, deposit, results);
+        return new TxBacktestsFile(model, deposit, results, items.Count - results.Count);
 
         static string Str(JsonElement e, string name) =>
             e.TryGetProperty(name, out var v) ? v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : v.ToString() : "";
 
         static double Num(JsonElement e, string name) => OptionalNum(e, name) ?? 0;
+
+        static string? Hash(JsonElement e, string name)
+        {
+            var value = Str(e, name);
+            return value.Length == 64 && value.All(char.IsAsciiHexDigit) ? value : null;
+        }
 
         static double? OptionalNum(JsonElement e, string name)
         {

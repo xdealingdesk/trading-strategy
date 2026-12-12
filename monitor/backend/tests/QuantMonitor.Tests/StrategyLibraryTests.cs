@@ -251,12 +251,183 @@ public sealed class StrategyLibraryTests
     {
         using var f = new LibraryFixture();
         var data = new { deposit = 10000, model = "1-minute OHLC", results = new[] { new {
-            magic = 20263010, deposit = 2000, model = "Every tick", netPnl = 50, endFloatingPnl = floating } } };
+            magic = 20263010, deposit = 2000, model = "Every tick", netPnl = 50, endFloatingPnl = floating,
+            engine = "TESTER", from = "2026-01-01", to = "2026-02-01", trades = 2, wins = 1, profitFactor = 2.0, maxDrawdownPct = 1.5 } } };
         File.WriteAllText(Path.Combine(f.Dir, "tx_backtests.json"), JsonSerializer.Serialize(data));
         f.Reader.PollOnce();
         var result = Assert.Single(f.Reader.GetStrategy(20263010)!.Strategy.Backtests);
         Assert.Equal(("Every tick", (double?)floating, (double?)change, (double?)percent),
             (result.Model, result.EndFloatingPnl, result.EquityChangePnl, result.EquityReturnPct));
+    }
+
+    [Fact]
+    public void RotatedSignalHistoryOutsideDisplayTailNeverBecomesNew()
+    {
+        using var f = new LibraryFixture();
+        var path = Path.Combine(f.Dir, "tx_signals_20263010.csv");
+        string Signal(int n) => $"2026-12-11T14:14:00Z,{n},tx-ema,20263010,XAUUSD.,SHADOW,OPEN_LONG,2650,0.10,2600,2700,entry,{n}\n";
+        var history = string.Concat(Enumerable.Range(1, 505).Select(Signal));
+        File.WriteAllText(path, SignalsHeader + "\n" + history);
+        Assert.All(f.Reader.PollOnce().Signals, s => Assert.True(s.History));
+        File.Delete(path);
+        f.Reader.PollOnce();
+        File.WriteAllText(path, SignalsHeader + "\n" + history + Signal(506));
+        var fresh = Assert.Single(f.Reader.PollOnce().Signals, s => !s.History);
+        Assert.Equal(506, fresh.Row.Seq);
+        Assert.Empty(f.Reader.PollOnce().Signals);
+    }
+
+    [Fact]
+    public void SwitchingToBrokerModeSeparatesRealizedCurveFromShadowAndForeignRows()
+    {
+        using var f = new LibraryFixture();
+        f.Reader.PollOnce();
+        const long magic = 20263010;
+        var path = Path.Combine(f.Dir, $"tx_strategy_{magic}.json");
+        File.WriteAllText(path, File.ReadAllText(path).Replace("\"SHADOW\"", "\"LIVE\""));
+        var row = $"2026-12-11T14:00:00Z,tx-ema,{magic},XAUUSD.,LIVE,22,LONG,1,2026-12-11T13:00:00Z,100,110,90,110,10,-2,0,8,TP\n";
+        f.Append($"tx_trades_{magic}.csv", row + row.Replace("20263010", "99999999") + row.Replace("XAUUSD.", "EURUSD."));
+        f.Reader.PollOnce();
+        var view = f.Reader.GetStrategy(magic)!;
+        Assert.Empty(view.Signals);
+        Assert.Equal(8, Assert.Single(view.Trades).Net);
+        Assert.Equal(new double[] { 10000, 10008 }, view.EquityCurve.Select(p => p.Equity));
+        Assert.Equal("UNKNOWN", view.Strategy.Execution!.Status);
+    }
+
+    [Fact]
+    public void UsdContractRequiresExplicitCurrencyAndPresentFeed()
+    {
+        using var f = new LibraryFixture();
+        var path = Path.Combine(f.Dir, "tx_market_symbols.json");
+        var original = File.ReadAllText(path);
+        foreach (var currency in new[] { "USD", "EUR", "" })
+        {
+            File.WriteAllText(path, original.Replace("\"USD\"", $"\"{currency}\""));
+            File.SetLastWriteTimeUtc(path, File.GetLastWriteTimeUtc(path).AddMinutes(1 + currency.Length));
+            f.Reader.PollOnce();
+            Assert.Equal(currency == "USD", f.Reader.ValuePerUnitUsd("XAUUSD.") > 0);
+            Assert.Equal(currency == "USD", f.Reader.Instances.Single(i => i.Magic == 20263010).ValuePerUnitUsd > 0);
+        }
+        File.WriteAllText(path, original);
+        f.Reader.PollOnce();
+        File.Delete(path);
+        f.Reader.PollOnce();
+        Assert.Null(f.Reader.ValuePerUnitUsd("XAUUSD."));
+        Assert.Null(f.Reader.ServerGmtOffsetSeconds);
+    }
+
+    [Fact]
+    public void RollingNetIncludesEveryEligibleExitEvenWhenTheJournalDisplayTailIsFull()
+    {
+        using var f = new LibraryFixture();
+        const long magic = 20263010;
+        var path = Path.Combine(f.Dir, $"tx_trades_{magic}.csv");
+        var rows = Enumerable.Range(1, 1010).Select(i =>
+            $"2026-12-10T14:00:00Z,tx-ema,{magic},XAUUSD.,SHADOW,{i},LONG,1,2026-12-10T13:00:00Z,100,101,90,110,1,0,0,1,TP");
+        File.WriteAllLines(path, new[] { TelemetryParser.TradesHeader }.Concat(rows));
+        var view = f.Reader.PollOnce().Instances.Single(i => i.Magic == magic);
+        Assert.Equal(1000, view.Trades.Count);
+        Assert.Equal(1010, view.RealizedNet30d);
+        f.Time.Advance(TimeSpan.FromDays(31));
+        Assert.Equal(0, f.Reader.PollOnce().Instances.Single(i => i.Magic == magic).RealizedNet30d);
+    }
+
+    [Fact]
+    public void MissingNetOrForeignInstrumentDoesNotPublishAFlatBacktest()
+    {
+        using var f = new LibraryFixture();
+        var path = Path.Combine(f.Dir, "tx_backtests.json");
+        var text = File.ReadAllText(path).Replace("\"netPnl\"", "\"missing\"");
+        File.WriteAllText(path, text);
+        f.Reader.PollOnce();
+        Assert.Empty(f.Reader.GetStrategy(20263010)!.Strategy.Backtests);
+        Assert.Equal(2, f.Reader.GetArchive().RejectedRows);
+        File.WriteAllText(path, text.Replace("\"missing\"", "\"netPnl\"").Replace("XAUUSD", "EURUSD"));
+        f.Reader.PollOnce();
+        Assert.Empty(f.Reader.GetStrategy(20263010)!.Strategy.Backtests);
+        File.Delete(Path.Combine(f.Dir, "tx_strategy_20263010.json"));
+        f.Reader.PollOnce();
+        var archive = Assert.Single(f.Reader.GetArchive().Groups);
+        Assert.Equal(("EURUSD", "H1", "TX_EmaCross_EA", 2), (archive.Symbol, archive.Timeframe, archive.Ea, archive.Runs.Count));
+        Assert.Null(f.Reader.GetStrategy(archive.Magic));
+    }
+
+    [Theory]
+    [InlineData("LIVE", false, true, true, false, "ALGO_DISABLED")]
+    [InlineData("SHADOW", false, true, true, false, "CHECKS_PASSED")]
+    [InlineData("LIVE", true, false, true, false, "STALE_QUOTE")]
+    [InlineData("LIVE", true, true, false, false, "OUTSIDE_WINDOW")]
+    [InlineData("LIVE", true, true, true, true, "DAILY_LOSS")]
+    public void EntryCheckIsSeparateFromHeartbeatAndDependsOnOrderPath(string mode, bool algo, bool fresh, bool window, bool blocked, string expected)
+    {
+        using var f = new LibraryFixture();
+        var path = Path.Combine(f.Dir, "tx_strategy_20263010.json");
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        json["run_mode"] = mode;
+        json["quotes_fresh"] = fresh;
+        json["entry_window_open"] = window;
+        json["day_blocked"] = blocked;
+        json["terminal_algo_allowed"] = algo;
+        json["ea_algo_allowed"] = algo;
+        File.WriteAllText(path, json.ToJsonString());
+        f.Reader.PollOnce();
+        var strategy = f.Reader.GetStrategy(20263010)!.Strategy;
+        Assert.True(strategy.Online);
+        Assert.Equal(expected, strategy.Execution!.Status);
+    }
+
+    [Fact]
+    public void SamePeriodRetainsAllBuildsAndDoesNotAttachAnotherStrategyId()
+    {
+        using var f = new LibraryFixture();
+        object Run(string id, string? hash, int? leverage) => new {
+            magic = 20263010, ea = "TX_EmaCross_EA", symbol = "XAUUSD", timeframe = "H1", strategyId = id,
+            expertSha256 = hash, inputsSha256 = hash, leverage, from = "2025-01-01", to = "2026-01-01",
+            engine = "TESTER", trades = 1, wins = 1, netPnl = 20, profitFactor = 0, maxDrawdownPct = 1,
+        };
+        var a = new string('a', 64);
+        var b = new string('b', 64);
+        var doc = new { results = new[] { Run("", null, null), Run("tx-ema", a, 100), Run("tx-ema", b, 500), Run("other", a, 200) } };
+        File.WriteAllText(Path.Combine(f.Dir, "tx_backtests.json"), JsonSerializer.Serialize(doc));
+        f.Reader.PollOnce();
+        var rows = f.Reader.GetStrategy(20263010)!.Strategy.Backtests;
+        Assert.Equal(new[]{a, b}, rows.Select(r => r.ExpertSha256));
+        var groups = f.Reader.GetArchive().Groups;
+        Assert.Equal(3, groups.Count);
+        Assert.Equal(4, groups.Sum(g => g.Runs.Count));
+        Assert.Null(Assert.Single(groups.Single(g => g.StrategyId == "").Runs).ExpertSha256);
+
+        File.WriteAllText(Path.Combine(f.Dir, "tx_backtests.json"), JsonSerializer.Serialize(new { results = doc.results.Take(3) }));
+        f.Reader.PollOnce();
+        var combined = Assert.Single(f.Reader.GetArchive().Groups);
+        Assert.Equal("tx-ema", combined.StrategyId);
+        Assert.Equal(new[] { "", "tx-ema", "tx-ema" }, combined.Runs.Select(r => r.StrategyId));
+        Assert.Equal(new int?[] { null, 100, 500 }, f.Reader.GetStrategy(20263010)!.Strategy.Backtests.Select(r => r.Leverage));
+    }
+
+    [Fact]
+    public void CoverageGapsNeverCreatePerformanceOrForwardInstances()
+    {
+        using var f = new LibraryFixture();
+        f.Reader.PollOnce();
+        var baseline = f.Reader.GetArchive().Groups.Sum(g => g.Runs.Count);
+        Assert.Empty(f.Reader.GetArchive().CoverageGaps);
+        var path = Path.Combine(f.Dir, "tx_research_coverage.json");
+        var ok = new { magic = 20263320, strategyId = "test", ea = "research", symbol = "XAUUSD", timeframe = "H4",
+            status = "MISSING_DATA", reason = "missing historical release timestamps", from = "2025-01-01", to = "2026-12-01" };
+        File.WriteAllText(path, JsonSerializer.Serialize(new { schema = 1, items = new[]{ok, ok, ok with { status = "SUCCESS" }, ok with { from = "bad" }} }));
+        f.Reader.PollOnce();
+        var archive = f.Reader.GetArchive();
+        Assert.Equal(ok.reason, Assert.Single(archive.CoverageGaps).Reason);
+        Assert.Equal(baseline, archive.Groups.Sum(g => g.Runs.Count));
+        Assert.Null(f.Reader.GetStrategy(ok.magic));
+        File.WriteAllText(path, "{");
+        f.Reader.PollOnce();
+        Assert.Single(f.Reader.GetArchive().CoverageGaps);
+        File.Delete(path);
+        f.Reader.PollOnce();
+        Assert.Empty(f.Reader.GetArchive().CoverageGaps);
     }
 
     [Fact]

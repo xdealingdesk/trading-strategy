@@ -1,5 +1,6 @@
 import { requestJson } from './http';
 import type {
+  LibraryArchiveDto,
   LibrarySignalDto,
   LibraryStatusDto,
   LibraryStrategyDetailDto,
@@ -8,6 +9,7 @@ import type {
 
 /** Strategy library REST API (contract v1). Same authentication as the other arena routes (lib/http.ts). */
 export const libraryApi = {
+  getArchive: (signal?: AbortSignal) => requestJson<LibraryArchiveDto>('/api/library/backtests', { signal }),
   getStatus: (signal?: AbortSignal) => requestJson<LibraryStatusDto>('/api/library/status', { signal }),
 
   /** Sorted by magic. */

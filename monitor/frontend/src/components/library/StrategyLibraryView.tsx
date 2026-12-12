@@ -10,6 +10,8 @@ import { EmptyState, ErrorNotice, LoadingBlock } from '../ui/QueryState';
 import { LibrarySignalTape } from './LibrarySignalTape';
 import { StrategyCard } from './StrategyCard';
 import { StrategyDetail } from './StrategyDetail';
+import { ENTRY_CHECKS } from './LibraryBadges';
+import { BacktestArchive } from './BacktestArchive';
 
 type SortKey = 'magic' | 'return' | 'pf' | 'drawdown' | 'score';
 
@@ -48,9 +50,11 @@ interface Filters {
   risk: string;
   symbol: string;
   stage: string;
+  funding: string;
+  entry: string;
 }
 
-const NO_FILTERS: Filters = { family: '', risk: '', symbol: '', stage: '' };
+const NO_FILTERS: Filters = { family: '', risk: '', symbol: '', stage: '', funding: '', entry: '' };
 
 /** "Now" for relative times, refreshed every 15 s. */
 function useNowMs(intervalMs = 15_000): number {
@@ -71,6 +75,7 @@ const SELECT =
  */
 export const StrategyLibraryView: React.FC = () => {
   const [selectedMagic, setSelectedMagic] = useState<number | null>(null);
+  const [archive, setArchive] = useState(false);
   const nowMs = useNowMs();
 
   const openDetail = useCallback((magic: number) => {
@@ -82,7 +87,19 @@ export const StrategyLibraryView: React.FC = () => {
   if (selectedMagic !== null) {
     return <StrategyDetail magic={selectedMagic} nowMs={nowMs} onBack={closeDetail} />;
   }
-  return <LibraryOverview nowMs={nowMs} onOpen={openDetail} />;
+  return (
+    <div className="space-y-3">
+      <nav aria-label="策略库视图" className="flex items-center gap-1">
+        {[{ archive: false, label: '前向运行' }, { archive: true, label: 'EA 回测档案' }].map((tab) => (
+          <button type="button" key={tab.label} onClick={() => setArchive(tab.archive)} aria-pressed={archive === tab.archive}
+            className={`rounded-lg px-3 py-2 text-xs font-bold ${archive === tab.archive ? 'bg-[#234334] text-[#A2ECBD]' : 'bg-[#1C1E23] text-[#A3ABAD]'}`}>
+            {tab.label}
+          </button>
+        ))}
+      </nav>
+      {archive ? <BacktestArchive /> : <LibraryOverview nowMs={nowMs} onOpen={openDetail} />}
+    </div>
+  );
 };
 
 const LibraryOverview: React.FC<{ nowMs: number; onOpen: (magic: number) => void }> = ({ nowMs, onOpen }) => {
@@ -119,7 +136,9 @@ const LibraryOverview: React.FC<{ nowMs: number; onOpen: (magic: number) => void
           (!filters.family || (s.family ?? '').toUpperCase() === filters.family) &&
           (!filters.risk || (s.riskClass ?? '').toUpperCase() === filters.risk) &&
           (!filters.symbol || s.symbol === filters.symbol) &&
-          (!filters.stage || (s.stage ?? '').toUpperCase() === filters.stage),
+          (!filters.stage || (s.stage ?? '').toUpperCase() === filters.stage) &&
+          (!filters.funding || (s.accountKind || 'UNVERIFIED') === filters.funding) &&
+          (!filters.entry || (s.execution?.status ?? 'UNKNOWN') === filters.entry),
       )
       .slice()
       .sort((a, b) => {
@@ -192,6 +211,17 @@ const LibraryOverview: React.FC<{ nowMs: number; onOpen: (magic: number) => void
         {/* ---------- filters & sort ---------- */}
         <div className="tx-panel flex flex-wrap items-center gap-2 rounded-xl px-3 py-2">
           <SlidersHorizontal className="h-3.5 w-3.5 text-[#757E80]" aria-hidden />
+          <select value={filters.funding} onChange={setFilter('funding')} aria-label="按成交来源筛选" className={SELECT}>
+            <option value="">全部成交来源</option>
+            <option value="SHADOW_STRATEGY">EA 虚拟成交</option>
+            <option value="TEST_STRATEGY">测试资金券商成交</option>
+            <option value="LIVE_STRATEGY">真实资金券商成交</option>
+            <option value="UNVERIFIED">资金性质待核实</option>
+          </select>
+          <select value={filters.entry} onChange={setFilter('entry')} aria-label="按入场条件筛选" className={SELECT}>
+            <option value="">全部入场条件</option>
+            {Object.entries(ENTRY_CHECKS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
           <select value={filters.family} onChange={setFilter('family')} aria-label="按策略类型筛选" className={SELECT}>
             <option value="">全部类型</option>
             {options.families.map((f) => (

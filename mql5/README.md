@@ -111,11 +111,19 @@ spread spike, so without it every such signal was lost. Exits are not delayed; t
 
 All scripts take `-TerminalDir`, the folder of a **portable** MT5 terminal (`terminal64.exe`, `MetaEditor64.exe`).
 
+Use a separate MT5 terminal with read-only broker credentials for testing. The runner discovers every strategy
+instance under `deploy/`, including research EAs, and skips the market feed. Catalog jobs use the MT5 order
+simulator. An explicit `-ExtraInputs @{ InpRunMode=1 }` requests the TxCore shadow ledger for comparison.
+The tester uses each instance's allocated capital as the deposit; an explicit `-Deposit` sets both amounts.
+Use distinct `-Port` values for parallel labs. The CSV records broker symbol, magic, model, effective inputs
+fingerprint and EX5 SHA-256. A completed run must match a fresh MT5 report before publication. Missing
+mandatory data yields `MISSING_DATA`; failed and mismatched runs are excluded from the export.
+
 ```powershell
 # compile everything (junctions the repo into the terminal's MQL5 tree)
 .\tools\Build-TxLibrary.ps1 -TerminalDir D:\mt5\MyTerminal
 
-# backtest the whole manifest, or one EA / magic (-Filter), results in build\backtests.csv
+# backtest all deploy strategy manifests, or select one via -Manifest or one EA / magic via -Filter
 .\tools\Invoke-TxBacktest.ps1 -TerminalDir D:\mt5\MyTerminal -BaseConfig D:\mt5\MyTerminal\config\startup.ini -SymbolSuffix '.'
 
 # write a chart profile with every manifest instance attached, then start the terminal on it
@@ -134,7 +142,7 @@ Two terminals share one compiled library (both junction `C:\MT5-Quant\TradingX\m
 | Folder | Role |
 |---|---|
 | `C:\MT5-Quant\TX-Host` | the **host**: runs the chart profile `TradingX` around the clock, every strategy in SHADOW |
-| `C:\MT5-Quant\S2-XHS` | the **lab**: compiling and Strategy Tester runs; also holds the start config with the login |
+| `C:\MT5-Quant\S2-XHS` | dedicated forward terminal for S2 (500091), with the approved executable in `TradingX-Approved` |
 
 Strategies that trade (or are meant to) get a **dedicated account and portable terminal**, one EA each: S1 and S2
 (`C:\MT5-Quant\S1-Trad`, `C:\MT5-Quant\S2-XHS`) and the three forward pilots. Their bindings live in
@@ -201,6 +209,10 @@ Money per price move: use `value_per_unit` (account currency per 1.0 of price fo
 Hang Seng CFDs disagrees with the contract by a factor of ten. The framework sizes positions the same way.
 
 ## Backtesting notes
+
+Create an isolated portable lab with `tools/New-TxTesterLab.ps1 -SourceTerminal <distribution> -Destination <new-folder>`. Build the EAs there and supply an investor login to the tester. Use `-Leverage 500` for the GR study. The runner emits the MT5 ratio `1:500` and validates the native report before publishing. The optional legacy account exporter writes its quotes to `tx_export_quotes_<login>.json`. The market-feed EA owns the shared product quote file.
+
+With `-Model 4`, the native HTML must identify real ticks. Add `-RequireFullRealTicks` for a 100% real-tick study. To publish input coverage for research, run `tools/Export-TxResearchCoverage.ps1 -Csv <all research CSV paths> -TelemetryDir <telemetry folder>` with every study window, including successful controls. The product lists missing inputs in its historical archive.
 
 - `Invoke-TxBacktest.ps1` prints one row per job; the `Mode` column says which engine produced it:
   `TESTER` (orders filled by the Strategy Tester) or `TESTER_SHADOW` (the framework's own shadow ledger,

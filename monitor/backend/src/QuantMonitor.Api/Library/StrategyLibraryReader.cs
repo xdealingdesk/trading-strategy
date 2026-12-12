@@ -22,7 +22,8 @@ public sealed record LibraryInstanceView(
     double? ValuePerUnitUsd,
     DateTimeOffset StageSinceUtc,
     IReadOnlyList<TxSignalRow> Signals,   // oldest first, bounded
-    IReadOnlyList<TxTradeRow> Trades)     // oldest first, bounded
+    IReadOnlyList<TxTradeRow> Trades,     // oldest first, bounded
+    double RealizedNet30d)
 {
     public string Name => string.IsNullOrWhiteSpace(Snapshot.StrategyName) ? Snapshot.StrategyId ?? $"Strategy {Magic}" : Snapshot.StrategyName!;
 
@@ -58,6 +59,7 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
 {
     private const string MarketSymbolsFile = "tx_market_symbols.json";
     private const string BacktestsFile = "tx_backtests.json";
+    private const string CoverageFile = "tx_research_coverage.json";
 
     private sealed class Instance(long magic, string dir)
     {
@@ -70,7 +72,10 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
         public readonly List<TxSignalRow> SignalRows = [];
         public readonly List<(TxTradeRow Row, double CumulativeNet)> TradeRows = [];
         public double CumulativeNet;
+        public readonly SortedDictionary<DateTimeOffset, double> WindowNetByTime = [];
+        public double WindowNet;
         public bool SignalsLoaded;
+        public (DateTimeOffset Utc, long Seq) SignalHighWater;
         public string? Stage;
         public DateTimeOffset StageSince;
     }
@@ -88,7 +93,10 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
     private int? _serverGmtOffset;
     private (long, DateTime) _marketStamp;
     private (long, DateTime) _backtestStamp;
+    private (long, DateTime) _coverageStamp;
+    private IReadOnlyList<LibraryCoverageGapDto> _coverageGaps = [];
     private TxBacktestsFile _backtests = new("", 0, []);
+    private IReadOnlyList<LibraryBacktestGroupDto> _reportGroups = [];
     private volatile IReadOnlyList<LibraryInstanceView> _views = [];
 
     public StrategyLibraryReader(
@@ -180,6 +188,7 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
             {
                 ReadMarketSymbols(Path.Combine(dir, MarketSymbolsFile));
                 ReadBacktests(Path.Combine(dir, BacktestsFile));
+                ReadCoverage(Path.Combine(dir, CoverageFile));
 
                 var seen = new HashSet<long>();
                 foreach (var file in Directory.EnumerateFiles(dir, "tx_strategy_*.json", SearchOption.TopDirectoryOnly))
@@ -188,11 +197,19 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
                     if (!match.Success || !long.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var magic)) continue;
 
                     if (!_instances.TryGetValue(magic, out var instance)) _instances[magic] = instance = new Instance(magic, dir);
+                    var previous = instance.Snapshot;
                     ReadSnapshot(instance, file, now);
                     if (instance.Snapshot is null) continue;
+                    if (previous is not null && LedgerIdentity(previous) != LedgerIdentity(instance.Snapshot))
+                    {
+                        // A mode or strategy change re-reads the matching ledger as history, never as new copy events.
+                        instance = new Instance(magic, dir) { Snapshot = instance.Snapshot, JsonStamp = instance.JsonStamp,
+                            JsonMtimeUtc = instance.JsonMtimeUtc, Stage = instance.Stage, StageSince = instance.StageSince };
+                        _instances[magic] = instance;
+                    }
 
                     seen.Add(magic);
-                    ReadTrades(instance);
+                    ReadTrades(instance, now);
                     ReadSignals(instance, raw, now);
                 }
 
@@ -270,22 +287,36 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
         _logger.LogDebug("Strategy library: telemetry of {Magic} not readable right now; keeping the last good snapshot.", instance.Magic);
     }
 
-    private void ReadTrades(Instance instance)
+    private void ReadTrades(Instance instance, DateTimeOffset now)
     {
         var lines = instance.Trades.ReadNewLines(out var restarted);
         if (restarted)
         {
             instance.TradeRows.Clear();
             instance.CumulativeNet = 0;
+            instance.WindowNetByTime.Clear();
+            instance.WindowNet = 0;
         }
 
+        var cutoff = now.AddDays(-ArenaReturns.WindowDays);
+        foreach (var expired in instance.WindowNetByTime.TakeWhile(p => p.Key < cutoff).ToArray())
+        {
+            instance.WindowNet -= expired.Value;
+            instance.WindowNetByTime.Remove(expired.Key);
+        }
         if (lines is null || lines.Count == 0 || instance.Trades.Header is null) return;
         var header = TelemetryParser.HeaderIndex(instance.Trades.Header);
         foreach (var line in lines)
         {
-            if (TelemetryParser.ParseTrade(header, line) is not { } row) continue;
+            if (TelemetryParser.ParseTrade(header, line) is not { } row ||
+                !MatchesLedger(instance, row.Magic, row.StrategyId, row.Symbol, row.Mode)) continue;
             instance.CumulativeNet += row.Net;
             instance.TradeRows.Add((row, instance.CumulativeNet));
+            if (row.ExitUtc >= cutoff)
+            {
+                instance.WindowNetByTime[row.ExitUtc] = instance.WindowNetByTime.GetValueOrDefault(row.ExitUtc) + row.Net;
+                instance.WindowNet += row.Net;
+            }
         }
 
         var max = Math.Max(10, _options.MaxTradesPerStrategy);
@@ -297,11 +328,8 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
         var lines = instance.Signals.ReadNewLines(out var restarted);
         if (lines is null) return;   // not readable right now: nothing is decided until it is
 
-        HashSet<(long, DateTimeOffset, string, long?)>? before = null;
         if (restarted)
         {
-            // The file was replaced: rows that were already known are not new.
-            before = instance.SignalRows.Select(r => (r.Seq, r.Utc, r.Action, r.Ticket)).ToHashSet();
             instance.SignalRows.Clear();
         }
 
@@ -313,15 +341,26 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
         var header = TelemetryParser.HeaderIndex(instance.Signals.Header);
         foreach (var line in lines)
         {
-            if (TelemetryParser.ParseSignal(header, line) is not { } row) continue;
+            if (TelemetryParser.ParseSignal(header, line) is not { } row ||
+                !MatchesLedger(instance, row.Magic, row.StrategyId, row.Symbol, row.Mode)) continue;
             instance.SignalRows.Add(row);
-            var known = before?.Contains((row.Seq, row.Utc, row.Action, row.Ticket)) == true;
+            var cursor = (row.Utc, row.Seq);
+            var known = cursor.CompareTo(instance.SignalHighWater) <= 0;
+            if (!known) instance.SignalHighWater = cursor;
             output.Add((instance, row, history || known));
         }
 
         var max = Math.Max(10, _options.MaxSignalsPerStrategy);
         if (instance.SignalRows.Count > max) instance.SignalRows.RemoveRange(0, instance.SignalRows.Count - max);
     }
+
+    private static (long Login, string? Id, string? Symbol, string? Mode) LedgerIdentity(TxStrategyFile s) =>
+        (s.Login, s.StrategyId, s.Symbol, s.RunMode);
+
+    private static bool MatchesLedger(Instance instance, long magic, string strategyId, string symbol, string mode) =>
+        instance.Magic == magic && string.Equals(instance.Snapshot!.StrategyId, strategyId, StringComparison.Ordinal) &&
+        string.Equals(instance.Snapshot.Symbol, symbol, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(instance.Snapshot.RunMode, mode, StringComparison.OrdinalIgnoreCase);
 
     private void ReadMarketSymbols(string path)
     {
@@ -332,7 +371,12 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
             var bytes = TelemetryParser.ReadShared(path);
             if (bytes is null)
             {
-                _marketStamp = stamp;
+                _symbolsByName.Clear();
+                _symbolsByCanonical.Clear();
+                _accountCurrency = null;
+                _serverGmtOffset = null;
+                // Retry a transient sharing failure even if the file's stamp did not change.
+                _marketStamp = stamp.Item1 < 0 ? stamp : default;
                 return;
             }
 
@@ -366,12 +410,33 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
         try
         {
             var bytes = TelemetryParser.ReadShared(path);
+            if (bytes is null && stamp.Item1 >= 0) return;  // Sharing violation: keep last good data and retry.
             _backtests = bytes is null ? new TxBacktestsFile("", 0, []) : TelemetryParser.ParseBacktests(bytes);
+            _reportGroups = GroupBacktests(_backtests.Results);
+            if (_backtests.RejectedRows > 0)
+                _logger.LogWarning("Excluded {Count} invalid rows from the MT5 backtest archive.", _backtests.RejectedRows);
             _backtestStamp = stamp;
         }
         catch (System.Text.Json.JsonException)
         {
             // keep the last good file
+        }
+    }
+
+    private void ReadCoverage(string path)
+    {
+        var stamp = Stamp(path);
+        if (_coverageStamp == stamp) return;
+        if (stamp.Item1 < 0) { _coverageGaps = []; _coverageStamp = stamp; return; }
+        if (TelemetryParser.ReadShared(path) is not { } bytes) return;
+        try
+        {
+            _coverageGaps = TelemetryParser.ParseCoverageGaps(bytes);
+            _coverageStamp = stamp;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            // A malformed or partially replaced optional file cannot affect reports or forward instances.
         }
     }
 
@@ -409,7 +474,7 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
         if (string.IsNullOrWhiteSpace(brokerOrCanonicalSymbol)) return null;
         lock (_sync)
         {
-            if (!string.IsNullOrWhiteSpace(_accountCurrency) && !string.Equals(_accountCurrency, "USD", StringComparison.OrdinalIgnoreCase)) return null;
+            if (!string.Equals(_accountCurrency, "USD", StringComparison.OrdinalIgnoreCase)) return null;
             return ContractOf(brokerOrCanonicalSymbol)?.ValuePerUnit is double v && v > 0 && double.IsFinite(v) ? v : null;
         }
     }
@@ -426,9 +491,10 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
         var arena = _catalog.ResolveArenaSymbol(canonical);
         if (arena is not null && !_catalog.TryGetListed(arena, out _)) arena = null;
         var updated = TelemetryParser.ParseUtc(snap.UpdatedUtc) ?? new DateTimeOffset(i.JsonMtimeUtc, TimeSpan.Zero);
-        var online = now - updated <= TimeSpan.FromSeconds(Math.Max(5, _options.StaleSeconds));
-        var usd = string.IsNullOrWhiteSpace(_accountCurrency) || string.Equals(_accountCurrency, "USD", StringComparison.OrdinalIgnoreCase);
-        double? vpu = usd && ContractOf(broker)?.ValuePerUnit is double v && v > 0 && double.IsFinite(v) ? v : null;
+        var age = now - updated;
+        var freshnessWindow = TimeSpan.FromSeconds(Math.Max(5, _options.StaleSeconds));
+        var online = age >= -freshnessWindow && age <= freshnessWindow;
+        var vpu = ValuePerUnitUsd(broker);
 
         return new LibraryInstanceView(
             Magic: i.Magic,
@@ -444,18 +510,23 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
             ValuePerUnitUsd: vpu,
             StageSinceUtc: i.StageSince == default ? updated : i.StageSince,
             Signals: i.SignalRows.ToList(),
-            Trades: i.TradeRows.Select(t => t.Row).ToList());
+            Trades: i.TradeRows.Select(t => t.Row).ToList(), RealizedNet30d: i.WindowNet);
     }
 
     private static double? RealizedNetOf(Instance instance, TxSignalRow row)
     {
         if (row.IsOpen || row.Ticket is null) return null;
+        double? net = null;
         for (var k = instance.TradeRows.Count - 1; k >= 0; k--)
         {
-            if (instance.TradeRows[k].Row.Ticket == row.Ticket) return instance.TradeRows[k].Row.Net;
+            var close = instance.TradeRows[k].Row;
+            if (close.Ticket != row.Ticket || close.ExitUtc != row.Utc || close.ExitPrice != row.Price ||
+                close.Lots != row.Lots || close.Side != (row.IsLong ? "LONG" : "SHORT")) continue;
+            if (net.HasValue) return null;  // Two indistinguishable partial fills need a broker deal ID.
+            net = close.Net;
         }
 
-        return null;
+        return net;
     }
 
     public LibraryStatusDto GetStatus()
@@ -468,6 +539,25 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
     public IReadOnlyList<LibraryStrategyDto> GetStrategies()
     {
         lock (_sync) return _views.Select(ToDto).ToList();
+    }
+
+    public LibraryArchiveDto GetArchive()
+    {
+        lock (_sync) return new LibraryArchiveDto(_backtests.RejectedRows, _reportGroups, _coverageGaps);
+    }
+
+    private static List<LibraryBacktestGroupDto> GroupBacktests(IEnumerable<TxBacktestResult> reports)
+    {
+        var groups = new List<LibraryBacktestGroupDto>();
+        foreach (var bucket in reports.GroupBy(r => (r.Magic, r.Ea, r.Symbol, r.Timeframe)))
+        {
+            var ids = bucket.Select(b => b.StrategyId).Where(id => id.Length > 0).Distinct().Take(2).ToArray();
+            var legacyGroup = ids.Length == 1 ? ids[0] : string.Empty;
+            foreach (var g in bucket.GroupBy(b => b.StrategyId.Length == 0 ? legacyGroup : b.StrategyId))
+                groups.Add(new(bucket.Key.Magic, bucket.Key.Ea, g.Key, bucket.Key.Symbol, bucket.Key.Timeframe,
+                    g.OrderByDescending(b => TelemetryParser.ParseUtc(b.To)).Select(BacktestDto).ToList()));
+        }
+        return groups.OrderBy(g => g.Magic).ThenBy(g => g.Symbol).ThenBy(g => g.Ea).ThenBy(g => g.StrategyId).ToList();
     }
 
     public LibraryStrategyDetailDto? GetStrategy(long magic)
@@ -559,19 +649,46 @@ public sealed partial class StrategyLibraryReader : BackgroundService, IBrokerCo
             MaxDrawdownPct: s.MaxDrawdownPct,
             LastSignal: last,
             TraderId: v.TraderId,
-            Backtests: _backtests.Results
-                .Where(b => b.Magic == v.Magic)
-                .Select(b => new LibraryBacktestDto(
-                    b.Label, DateOrRaw(b.From), DateOrRaw(b.To), b.Engine, b.Model, b.Trades,
-                    b.Trades > 0 ? Math.Round(b.Wins * 100.0 / b.Trades, 2) : 0, b.NetPnl,
-                    b.Deposit > 0 ? Math.Round(b.NetPnl / b.Deposit * 100.0, 2) : null,
-                    b.ProfitFactor, b.MaxDrawdownPct, b.Halted, b.EndFloatingPnl,
-                    b.EndFloatingPnl is double floating ? Math.Round(b.NetPnl + floating, 2) : null,
-                    b.Deposit > 0 && b.EndFloatingPnl is double f ? Math.Round((b.NetPnl + f) / b.Deposit * 100.0, 2) : null,
-                    b.Deposit > 0 ? b.Deposit : null))
-                .ToList(),
+            Backtests: ForwardReports(v),
             Copyable: v.ArenaSymbol is not null,
-            CopyBlockedReason: v.ArenaSymbol is null ? $"{v.Symbol} 暂未纳入模拟盘可交易品种列表。" : null);
+            CopyBlockedReason: v.ArenaSymbol is null ? $"{v.Symbol} 暂未纳入模拟盘可交易品种列表。" : null,
+            Execution: new LibraryExecutionDto(EntryCheck(v), s.CoreVersion, s.QuotesFresh, s.EntryWindowOpen,
+                s.DayBlocked, s.TerminalAlgoAllowed, s.EaAlgoAllowed),
+            HasGrossLoss: s.GrossLoss is double loss ? loss > 0 : null,
+            HasGrossProfit: s.GrossProfit is double profit ? profit > 0 : null);
+    }
+
+    private IReadOnlyList<LibraryBacktestDto> ForwardReports(LibraryInstanceView v)
+    {
+        var candidates = _reportGroups.Where(g => g.Magic == v.Magic &&
+            (g.Timeframe.Length == 0 || string.Equals(g.Timeframe, v.Snapshot.Timeframe, StringComparison.OrdinalIgnoreCase)) &&
+            (g.Symbol.Length == 0 || string.Equals(g.Symbol, v.Symbol, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(CanonicalOf(g.Symbol), CanonicalOf(v.BrokerSymbol), StringComparison.OrdinalIgnoreCase))).ToList();
+        return candidates.Where(g => g.StrategyId == v.Snapshot.StrategyId || (g.StrategyId.Length == 0 && candidates.Count == 1))
+            .SelectMany(g => g.Runs).OrderBy(b => TelemetryParser.ParseUtc(b.ToUtc)).ToList();
+    }
+
+    private static LibraryBacktestDto BacktestDto(TxBacktestResult b) => new(
+        b.Label, DateOrRaw(b.From), DateOrRaw(b.To), b.Engine, b.Model, b.Trades,
+        b.Trades > 0 ? Math.Round(b.Wins * 100.0 / b.Trades, 2) : 0, b.NetPnl,
+        b.Deposit > 0 ? Math.Round(b.NetPnl / b.Deposit * 100.0, 2) : null, b.ProfitFactor, b.MaxDrawdownPct,
+        b.Halted, b.EndFloatingPnl, b.EndFloatingPnl is double f ? Math.Round(b.NetPnl + f, 2) : null,
+        b.Deposit > 0 && b.EndFloatingPnl is double end ? Math.Round((b.NetPnl + end) / b.Deposit * 100.0, 2) : null,
+        b.Deposit > 0 ? b.Deposit : null, b.ExpertSha256, b.InputsSha256, b.Leverage, b.StrategyId);
+
+    // These are the observable TxCore gates. Strategy-specific filters and broker acceptance are evaluated later.
+    private static string EntryCheck(LibraryInstanceView v)
+    {
+        var s = v.Snapshot;
+        if (!v.Online) return "STALE";
+        if (s.Halted) return "HALTED";
+        if (s.DayBlocked == true) return "DAILY_LOSS";
+        if (v.RunMode == "LIVE" && (s.TerminalAlgoAllowed == false || s.EaAlgoAllowed == false)) return "ALGO_DISABLED";
+        if (s.EntryWindowOpen == false) return "OUTSIDE_WINDOW";
+        if (s.QuotesFresh == false) return "STALE_QUOTE";
+        if (v.RunMode is not ("LIVE" or "SHADOW") || s.DayBlocked is null || s.EntryWindowOpen is null || s.QuotesFresh is null ||
+            (v.RunMode == "LIVE" && (s.TerminalAlgoAllowed is null || s.EaAlgoAllowed is null))) return "UNKNOWN";
+        return "CHECKS_PASSED";
     }
 
     private LibrarySignalDto ToSignalDto(LibraryInstanceView v, TxSignalRow r) =>

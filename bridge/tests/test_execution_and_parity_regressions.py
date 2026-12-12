@@ -84,85 +84,17 @@ class FakeDemoBackend:
             swap_short=0.0,
         )
 
-    def list_managed_positions(self, magics: set[int]) -> list[dict[str, Any]]:
-        if not magics:
-            return list(self.positions)
-        return [p for p in self.positions if p["magic"] in magics]
-
-    def daily_realized_pnl(self, magics: set[int], now_utc: datetime) -> float:
-        return 0.0
-
-    def send_market_open(
-        self,
-        symbol: str,
-        side: str,
-        lot: float,
-        sl: float,
-        tp: float,
-        magic: int,
-        comment: str,
-        deviation: int,
-    ) -> dict[str, Any]:
-        # Mirror MT5Backend strict SL/TP validation
-        if symbol not in self.known_symbols:
-            return {"ok": False, "error": f"Symbol '{symbol}' not found", "code": "REJECTED_UNKNOWN_SYMBOL"}
-        price = self.ask if side == "BUY" else self.bid
-        if sl is not None and sl > 0:
-            if (side == "BUY" and sl >= price) or (side == "SELL" and sl <= price):
-                return {"ok": False, "error": "Invalid SL side", "code": "REJECTED_INVALID_SL"}
-        self.open_calls.append({"symbol": symbol, "side": side, "lot": lot, "sl": sl, "tp": tp, "magic": magic})
-        ticket = 7000 + len(self.open_calls)
-        self.positions.append(
-            {
-                "ticket": ticket,
-                "symbol": symbol,
-                "magic": magic,
-                "side": side,
-                "lot": lot,
-                "entry_price": price,
-                "sl": sl or 0.0,
-                "tp": tp or 0.0,
-                "profit": 0.0,
-                "swap": 0.0,
-            }
-        )
-        return {
-            "ok": True,
-            "ticket": ticket,
-            "fill_price": price,
-            "requested_lot": lot,
-            "filled_lot": lot,
-            "remaining_lot": 0.0,
-        }
-
-    def close_positions_by_magic(
-        self,
-        magic: int,
-        side_filter: str | None = None,
-        deviation: int = 30,
-        comment: str = "close",
-    ) -> dict[str, Any]:
-        self.close_calls.append({"magic": magic, "side_filter": side_filter, "comment": comment})
-        if self.fail_next_close:
-            self.fail_next_close = False
-            return {"ok": False, "closed": 0, "error": "broker requote / reject"}
-        remaining = []
-        closed = 0
-        for p in self.positions:
-            if p["magic"] == magic and (side_filter is None or p["side"] == side_filter):
-                closed += 1
-            else:
-                remaining.append(p)
-        self.positions = remaining
-        return {"ok": True, "closed": closed, "pnl_usd": 0.0, "fill_price": self.bid}
+    def preview_profit_usd(self, position: dict[str, Any], mark: float) -> float:
+        direction = 1 if position["side"] == "BUY" else -1
+        return round(direction * (mark - position["entry_price"]) * position["lot"] * 100, 2)
 
     def shutdown(self) -> None:
         return None
 
 
-def _make_demo_router(tmp_path: Path, backend: FakeDemoBackend, *, strategy_symbol: str = "XAUUSD") -> ExecutionRouter:
+def _make_preview_router(tmp_path: Path, backend: FakeDemoBackend, *, strategy_symbol: str = "XAUUSD") -> ExecutionRouter:
     cfg = BridgeConfig(
-        execution_mode="demo",
+        execution_mode="shadow",
         webhook_secret="secret-123456-0123456789abcdef012345",
         default_broker_symbol=strategy_symbol,
         allowed_demo_accounts=[1001],
@@ -205,7 +137,7 @@ def test_e2_bridge_refuses_cross_symbol_fallback_and_invalid_sl(tmp_path: Path):
 
     # 2. BUY signal with SL=99 when ask already fell to 98 -> MUST reject (0 naked orders sent!)
     backend = FakeDemoBackend(bid=97.8, ask=98.0, known_symbols={"XAUUSD"})
-    router = _make_demo_router(tmp_path, backend)
+    router = _make_preview_router(tmp_path, backend)
     now = datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc)
     sig = TradingViewSignal(
         event_id="ev-invalid-sl",
@@ -227,10 +159,8 @@ def test_e2_bridge_refuses_cross_symbol_fallback_and_invalid_sl(tmp_path: Path):
 
 def test_e3_bridge_stale_reversal_preserves_position_and_failed_close_retries(tmp_path: Path):
     backend = FakeDemoBackend(bid=100.0, ask=100.2)
-    backend.positions.append(
-        {"ticket": 55, "symbol": "XAUUSD", "magic": TV_MAGIC, "side": "SELL", "lot": 0.10, "entry_price": 101.0, "sl": 0, "tp": 0, "profit": 10.0, "swap": 0.0}
-    )
-    router = _make_demo_router(tmp_path, backend)
+    router = _make_preview_router(tmp_path, backend)
+    router.store.open_shadow_position("TV1", TV_MAGIC, "XAUUSD", "SELL", 0.1, 101, 105, 0, "test")
     now = datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc)
 
     # 1. Stale ENTER_LONG while SHORT is open -> MUST reject BEFORE closing the SHORT!
@@ -248,27 +178,10 @@ def test_e3_bridge_stale_reversal_preserves_position_and_failed_close_retries(tm
     res_stale = router.process_signal(stale_sig, now_utc=now)
     assert res_stale.status == "REJECTED_STALE"
     assert len(backend.close_calls) == 0
-    assert len(backend.positions) == 1  # SHORT untouched!
+    assert router.store.get_shadow_position("TV1")["side"] == "SELL"
 
-    # 2. Fresh reversal when broker rejects close of SHORT -> MUST NOT open BUY!
-    backend.fail_next_close = True
-    rev_sig = TradingViewSignal(
-        event_id="ev-rev-fail-close",
-        strategy_id="TV1",
-        action="ENTER_LONG",
-        symbol="XAUUSD",
-        price=100.2,
-        sl=95.0,
-        bar_time_ms=int(now.timestamp() * 1000),
-    )
-    res_rev = router.process_signal(rev_sig, now_utc=now)
-    assert not res_rev.ok
-    assert res_rev.status == "ERROR_REVERSE_CLOSE_FAILED"
-    assert len(backend.open_calls) == 0
-    assert len(backend.positions) == 1
-
-    # 3. Failed CLOSE_SHORT redelivered with SAME event_id -> MUST retry instead of returning ok=True DUPLICATE_IGNORED!
-    backend.fail_next_close = True
+    # A quote outage must preserve the preview position. Retry the same close when a quote is available.
+    backend.known_symbols.clear()
     close_sig = TradingViewSignal(
         event_id="ev-close-retry-1",
         strategy_id="TV1",
@@ -278,12 +191,13 @@ def test_e3_bridge_stale_reversal_preserves_position_and_failed_close_retries(tm
     )
     r1 = router.process_signal(close_sig, now_utc=now)
     assert not r1.ok
-    assert len(backend.positions) == 1
+    assert router.store.get_shadow_position("TV1") is not None
+    backend.known_symbols.add("XAUUSD")
 
     r2 = router.process_signal(close_sig, now_utc=now)
     assert r2.ok
-    assert r2.status == "EXECUTED_CLOSE"
-    assert len(backend.positions) == 0
+    assert r2.status == "SHADOW_CLOSED"
+    assert router.store.get_shadow_position("TV1") is None
 
 
 # ======================== Bridge /api/state Auth (no loopback or proxy exemption) ========================

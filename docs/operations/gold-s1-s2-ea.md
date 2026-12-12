@@ -9,6 +9,18 @@ S1、S2 原来由 Python live runner（Windows 服务 `TradingXStrategyRunner`�
 
 Server 为 `GoldenRiverHolding-Trade`，组为 `GR\Test\STP_TEST`。绑定写在 `mql5\deploy\accounts.json`，EA 参数写在 `mql5\deploy\gold-strategies.json`。策略 id 必须等于 EA 源码里的 `TX_STRATEGY_ID`；EA 源码入库后先跑一次 `Test-TxDeployManifest.ps1`，不一致会报错。
 
+## GR 原生 EA 回测
+
+[高确信] 用本机独立 MT5 Strategy Tester、GR 投资者只读登录、XAUUSD.、USD 10,000、1:500 和部署清单的默认仓位规则逐窗重跑。每窗权益重新从 10,000 开始。六份 MT5 HTML 的 EA 身份、品种、Magic、日期、币种、杠杆、初始资金及账户净损益已与 CSV 对账。回撤列采用 EA 跟踪的最大权益回撤。EX5 与有效输入的 SHA-256 保存在[六次测试记录](../review/evidence/2026-12-12-gold-native-tester.json)。
+
+| 窗口与模型 | S1 平仓数 / 净损益 USD / 回撤 | S2 平仓数 / 净损益 USD / 回撤 |
+| --- | ---: | ---: |
+| 2025 全年，M1 OHLC | 102 / −11.68 / 20.34% | 343 / +6,071.11 / 14.34% |
+| 2026 年 1–11 月，M1 OHLC | 83 / +4,778.00 / 13.39% | 286 / +10,640.30 / 21.68% |
+| 2026 年 12 月 1–10 日，100% 真实 tick | 3 / +135.00 / 6.78% | 7 / −1,961.88 / 20.91% |
+
+[高确信] S1 在 2025 年承担 20.34% 回撤后接近盈亏平衡。S2 的两段 OHLC 样本均有盈利，12 月逐笔窗口连续七笔亏损，净损失占测试初始资金的 19.62%。年度结果和短期逐笔结果使用不同窗口与报价模型，无法仅凭差异归因于 tick 模型。现有记录不足以据此批准提高风险额度或转入真实资金执行。
+
 ## 当前状态（2026-12-12 02:58 UTC）
 
 - 两户已按下文流程装成 SHADOW（500090 于 02:43:30 UTC，500091 于 02:43:47 UTC，事件 4111）。心跳为 SHADOW、core 1.4.2，`real_account_unlocked`、`ea_algo_allowed` 为 false；watchdog 状态 OK；空仓，0 笔成交。
@@ -165,5 +177,5 @@ New-Service -Name 'TradingXStrategyRunner' -BinaryPathName $r.service_path -Star
 
 ## 注意
 
-- `C:\MT5-Quant\S2-XHS` 同时是实验终端：`Invoke-TxBacktest.ps1` 要求它停机，这会停掉 S2 EA。S2 上线后应把回测迁到单独的终端目录。编译不受影响，因为运行中的 EA 用的是 `TradingX-Approved` 里的副本。
+- `C:\MT5-Quant\S2-XHS` 承载 500091 的 S2 前向实例。`Invoke-TxBacktest.ps1` 会拒绝绑定账户的目录和已启动的终端。用 `New-TxTesterLab.ps1` 建立独立目录，并在该目录中运行 Strategy Tester。
 - 账户锁的双重保证：TxCore 的 `InpAllowedAccount` 只比对 login，工具另外在安装时和 watchdog 中比对 server。

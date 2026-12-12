@@ -28,7 +28,7 @@ import type {
 import { useWorkspace } from '../../workspace/WorkspaceContext';
 import { EmptyState, ErrorNotice, LoadingBlock } from '../ui/QueryState';
 import { BacktestTable } from './LibraryBacktests';
-import { BiasLabel, FamilyBadge, OnlineBadge, RiskBadge, SimulationBadge, StageMeter } from './LibraryBadges';
+import { BiasLabel, EntryCheck, FamilyBadge, OnlineBadge, RiskBadge, SimulationBadge, StageMeter } from './LibraryBadges';
 import { LibraryEquityChart } from './LibraryEquityChart';
 
 const TH = 'px-2 py-1.5 font-medium whitespace-nowrap';
@@ -334,6 +334,7 @@ const DetailBody: React.FC<{ detail: LibraryStrategyDetailDto; nowMs: number; re
           </div>
         </div>
 
+        <EntryCheck strategy={s} detailed />
         {!s.online && (
           <p className="mt-3 flex items-center gap-1.5 rounded-lg bg-[#1C1E23] px-3 py-1.5 text-[11px] text-[#A3ABAD]">
             <WifiOff className="h-3.5 w-3.5 shrink-0" aria-hidden />
@@ -417,7 +418,7 @@ const DetailBody: React.FC<{ detail: LibraryStrategyDetailDto; nowMs: number; re
         />
         <Stat
           label="胜率 / 盈亏比"
-          value={`${s.totalTrades > 0 ? fmtPct(s.winRatePct, false) : '—'} / ${fmtProfitFactor(s.profitFactor, s.totalTrades)}`}
+          value={`${s.totalTrades > 0 ? fmtPct(s.winRatePct, false) : '—'} / ${fmtProfitFactor(s.profitFactor, s.totalTrades, s.hasGrossLoss, s.hasGrossProfit)}`}
           sub={`共 ${fmtNum(s.totalTrades)} 笔已平仓`}
         />
         <Stat

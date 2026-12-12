@@ -1,11 +1,12 @@
-"""Thread-safe MetaTrader 5 Execution Gateway with Shadow / Demo / Live safety locks."""
+"""Read-only MT5 market data and local TradingView signal previews."""
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from tradingx_bridge.models import BridgeConfig, ExecutionResult, StrategySpec, TradingViewSignal
@@ -79,26 +80,7 @@ class MarketSnapshot:
 
 class MT5BackendProtocol(Protocol):
     def get_snapshot(self, symbol: str) -> MarketSnapshot: ...
-    def list_managed_positions(self, magics: set[int]) -> list[dict[str, Any]]: ...
-    def daily_realized_pnl(self, magics: set[int], now_utc: datetime) -> float: ...
-    def send_market_open(
-        self,
-        symbol: str,
-        side: str,
-        lot: float,
-        sl: float,
-        tp: float,
-        magic: int,
-        comment: str,
-        deviation: int,
-    ) -> dict[str, Any]: ...
-    def close_positions_by_magic(
-        self,
-        magic: int,
-        side_filter: str | None,
-        deviation: int,
-        comment: str,
-    ) -> dict[str, Any]: ...
+    def preview_profit_usd(self, position: dict[str, Any], mark: float) -> float | None: ...
     def shutdown(self) -> None: ...
 
 
@@ -143,15 +125,6 @@ class LiveMT5Backend:
                 mt5.symbol_select(sym, True)
             return sym
         return None
-
-    @staticmethod
-    def _pick_filling_mode(si: Any) -> int:
-        fm = int(getattr(si, "filling_mode", 0))
-        if fm & 1:
-            return int(mt5.ORDER_FILLING_FOK)
-        if fm & 2:
-            return int(mt5.ORDER_FILLING_IOC)
-        return int(mt5.ORDER_FILLING_RETURN)
 
     def get_snapshot(self, symbol: str) -> MarketSnapshot:
         with self._lock:
@@ -209,240 +182,16 @@ class LiveMT5Backend:
                 error=None if (ti and ai and resolved and si) else (f"Symbol '{symbol}' not available on broker" if resolved is None else str(mt5.last_error())),
             )
 
-    def list_managed_positions(self, magics: set[int]) -> list[dict[str, Any]]:
+    def preview_profit_usd(self, position: dict[str, Any], mark: float) -> float | None:
+        """Use the contract's MT5 calculation and quote-currency conversion; the ledger is denominated in USD."""
         with self._lock:
             ok, _ = self._ensure_connected()
-            if not ok:
-                return []
-            raw = mt5.positions_get() or []
-            out: list[dict[str, Any]] = []
-            for p in raw:
-                if int(p.magic) not in magics:
-                    continue
-                out.append(
-                    {
-                        "ticket": int(p.ticket),
-                        "magic": int(p.magic),
-                        "symbol": str(p.symbol),
-                        "side": "BUY" if int(p.type) == 0 else "SELL",
-                        "lot": float(p.volume),
-                        "entry_price": float(p.price_open),
-                        "current_price": float(p.price_current),
-                        "sl": float(p.sl),
-                        "tp": float(p.tp),
-                        "profit": round(float(p.profit), 2),
-                        "swap": round(float(p.swap), 2),
-                        "comment": str(p.comment),
-                    }
-                )
-            return out
-
-    def daily_realized_pnl(self, magics: set[int], now_utc: datetime) -> float:
-        with self._lock:
-            ok, _ = self._ensure_connected()
-            if not ok:
-                return 0.0
-            day_start = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc)
-            deals = mt5.history_deals_get(day_start, now_utc + timedelta(minutes=5)) or []
-            total = 0.0
-            for d in deals:
-                if int(d.magic) in magics and int(d.entry) in (1, 2):
-                    total += float(d.profit) + float(d.swap) + float(d.commission)
-            return round(total, 2)
-
-    def send_market_open(
-        self,
-        symbol: str,
-        side: str,
-        lot: float,
-        sl: float,
-        tp: float,
-        magic: int,
-        comment: str,
-        deviation: int,
-    ) -> dict[str, Any]:
-        with self._lock:
-            ok, err = self._ensure_connected()
-            if not ok:
-                return {"ok": False, "error": err}
-            resolved = self._resolve_mt5_symbol(symbol)
-            if resolved is None:
-                return {"ok": False, "code": "REJECTED_UNKNOWN_SYMBOL", "error": f"Symbol '{symbol}' not found on broker (refusing cross-symbol fallback)"}
-            si = mt5.symbol_info(resolved)
-            tick = mt5.symbol_info_tick(resolved)
-            if si is None or tick is None:
-                return {"ok": False, "code": "REJECTED_UNKNOWN_SYMBOL", "error": f"Symbol/tick unavailable for {resolved}"}
-
-            digits = int(si.digits)
-            point = float(getattr(si, "point", 0.0) or 0.0)
-            stops_dist = int(getattr(si, "trade_stops_level", 0) or 0) * point
-            price = float(tick.ask) if side == "BUY" else float(tick.bid)
-            close_ref = float(tick.bid) if side == "BUY" else float(tick.ask)
-            order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
-            req: dict[str, Any] = {
-                "action": mt5.TRADE_ACTION_DEAL,
-                "symbol": resolved,
-                "volume": float(lot),
-                "type": order_type,
-                "price": price,
-                "deviation": deviation,
-                "magic": magic,
-                "comment": comment[:31],
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": self._pick_filling_mode(si),
-            }
-            # E2: NEVER silently drop a requested SL/TP and send a naked order!
-            if sl and sl > 0:
-                valid_sl = (
-                    (side == "BUY" and sl < close_ref and (close_ref - sl) >= stops_dist - 1e-9)
-                    or (side == "SELL" and sl > close_ref and (sl - close_ref) >= stops_dist - 1e-9)
-                )
-                if not valid_sl:
-                    return {
-                        "ok": False,
-                        "code": "REJECTED_INVALID_SL",
-                        "error": f"Requested SL={sl} is invalid for {side} at bid={tick.bid}/ask={tick.ask} (minDist={stops_dist}); refusing naked order",
-                    }
-                req["sl"] = round(sl, digits)
-            if tp and tp > 0:
-                valid_tp = (
-                    (side == "BUY" and tp > close_ref and (tp - close_ref) >= stops_dist - 1e-9)
-                    or (side == "SELL" and tp < close_ref and (close_ref - tp) >= stops_dist - 1e-9)
-                )
-                if not valid_tp:
-                    return {
-                        "ok": False,
-                        "code": "REJECTED_INVALID_TP",
-                        "error": f"Requested TP={tp} is invalid for {side} at bid={tick.bid}/ask={tick.ask} (minDist={stops_dist})",
-                    }
-                req["tp"] = round(tp, digits)
-
-            res = mt5.order_send(req)
-            rc = int(getattr(res, "retcode", -1)) if res is not None else None
-            done_codes = (mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
-            if res is None or rc not in done_codes:
-                return {
-                    "ok": False,
-                    "retcode": rc,
-                    "requested_lot": float(lot),
-                    "filled_lot": 0.0,
-                    "remaining_lot": float(lot),
-                    "error": f"order_send failed: retcode={rc} comment={getattr(res, 'comment', None)}",
-                }
-            filled = float(getattr(res, "volume", lot) or 0.0)
-            if filled <= 0.0 and rc == mt5.TRADE_RETCODE_DONE:
-                filled = float(lot)
-            remaining = round(max(0.0, float(lot) - filled), 4)
-            return {
-                "ok": filled > 0.0,
-                "partial": rc != mt5.TRADE_RETCODE_DONE or remaining > 1e-6,
-                "ticket": int(res.order),
-                "deal": int(res.deal),
-                "requested_lot": float(lot),
-                "filled_lot": round(filled, 4),
-                "remaining_lot": remaining,
-                "fill_price": float(res.price),
-                "sl": req.get("sl", 0.0),
-                "tp": req.get("tp", 0.0),
-                "symbol": resolved,
-            }
-
-    def close_positions_by_magic(
-        self,
-        magic: int,
-        side_filter: str | None,
-        deviation: int,
-        comment: str,
-    ) -> dict[str, Any]:
-        with self._lock:
-            ok, err = self._ensure_connected()
-            if not ok:
-                return {"ok": False, "closed": 0, "error": err}
-            raw = mt5.positions_get()
-            if raw is None:
-                return {"ok": False, "closed": 0, "error": f"positions_get failed: {mt5.last_error()}"}
-            targets = []
-            for p in raw:
-                if int(p.magic) != magic:
-                    continue
-                p_side = "BUY" if int(p.type) == 0 else "SELL"
-                if side_filter and p_side != side_filter:
-                    continue
-                targets.append((p, p_side))
-
-            if not targets:
-                return {
-                    "ok": True,
-                    "closed": 0,
-                    "requested_lot": 0.0,
-                    "filled_lot": 0.0,
-                    "remaining_lot": 0.0,
-                    "pnl_usd": 0.0,
-                    "fill_price": None,
-                }
-
-            closed = 0
-            requested_lot = 0.0
-            filled_lot = 0.0
-            total_pnl = 0.0
-            last_price: float | None = None
-            errors: list[str] = []
-            partial_retcode = getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)
-            for p, p_side in targets:
-                pos_vol = float(p.volume)
-                requested_lot += pos_vol
-                si = mt5.symbol_info(p.symbol)
-                tick = mt5.symbol_info_tick(p.symbol)
-                if si is None or tick is None:
-                    errors.append(f"tick unavailable for {p.symbol}")
-                    continue
-                close_type = mt5.ORDER_TYPE_SELL if p_side == "BUY" else mt5.ORDER_TYPE_BUY
-                close_price = float(tick.bid) if p_side == "BUY" else float(tick.ask)
-                req = {
-                    "action": mt5.TRADE_ACTION_DEAL,
-                    "symbol": str(p.symbol),
-                    "position": int(p.ticket),
-                    "volume": pos_vol,
-                    "type": close_type,
-                    "price": close_price,
-                    "deviation": deviation,
-                    "magic": magic,
-                    "comment": comment[:31],
-                    "type_time": mt5.ORDER_TIME_GTC,
-                    "type_filling": self._pick_filling_mode(si),
-                }
-                res = mt5.order_send(req)
-                rc = int(getattr(res, "retcode", -1)) if res is not None else -1
-                if res is None or rc not in (mt5.TRADE_RETCODE_DONE, partial_retcode):
-                    errors.append(
-                        f"ticket {p.ticket} close failed: retcode={getattr(res, 'retcode', None)} comment={getattr(res, 'comment', None)}"
-                    )
-                    continue
-                res_vol = float(getattr(res, "volume", 0.0) or 0.0)
-                if res_vol <= 0.0 and rc == mt5.TRADE_RETCODE_DONE:
-                    res_vol = pos_vol
-                filled_lot += res_vol
-                last_price = float(getattr(res, "price", 0.0) or close_price)
-                if rc == partial_retcode or res_vol < pos_vol - 1e-6:
-                    rem = max(0.0, pos_vol - res_vol)
-                    errors.append(
-                        f"ticket {p.ticket} partially closed: filled={res_vol:.4f} of {pos_vol:.4f} (remaining={rem:.4f})"
-                    )
-                else:
-                    closed += 1
-                    total_pnl += float(p.profit) + float(p.swap)
-
-            remaining_lot = round(max(0.0, requested_lot - filled_lot), 6)
-            return {
-                "ok": len(errors) == 0 and remaining_lot <= 1e-6,
-                "closed": closed,
-                "requested_lot": round(requested_lot, 6),
-                "filled_lot": round(filled_lot, 6),
-                "remaining_lot": remaining_lot,
-                "pnl_usd": round(total_pnl, 2),
-                "fill_price": last_price,
-                "error": "; ".join(errors) if errors else None,
-            }
+            account = mt5.account_info() if ok else None
+            if not account or account.currency != "USD":
+                return None
+            action = mt5.ORDER_TYPE_BUY if position["side"] == "BUY" else mt5.ORDER_TYPE_SELL
+            value = mt5.order_calc_profit(action, position["symbol"], position["lot"], position["entry_price"], mark)
+            return round(value, 2) if value is not None and math.isfinite(value) else None
 
     def shutdown(self) -> None:
         with self._lock:
@@ -452,7 +201,7 @@ class LiveMT5Backend:
 
 
 class ExecutionRouter:
-    """Orchestrates idempotency, risk checks, safety locks, and Shadow/Demo/Live execution."""
+    """Maintains an isolated SQLite preview ledger. Broker execution belongs to the EAs."""
 
     def __init__(
         self,
@@ -461,6 +210,8 @@ class ExecutionRouter:
         backend: MT5BackendProtocol,
     ) -> None:
         # Re-check here too: a config mutated after validation must not trade an EA's magic.
+        if config.execution_mode != "shadow":
+            raise ValueError("TradingView previews require shadow mode. Run broker strategies as native EAs.")
         problems = config.strategy_magic_problems()
         if problems:
             raise ValueError("; ".join(problems))
@@ -469,57 +220,23 @@ class ExecutionRouter:
         self.backend = backend
         self._exec_lock = threading.RLock()
 
-    def _validate_account_safety(self, snap: MarketSnapshot) -> tuple[bool, str]:
-        mode = self.config.execution_mode
-        if mode == "shadow":
-            return True, "shadow_mode_safe"
-        if not snap.connected:
-            return False, f"MT5 terminal disconnected: {snap.error}"
-        if not snap.trade_allowed:
-            return False, "MT5 AutoTrading (Algo Trading) button is OFF in terminal"
-        if mode == "demo":
-            if snap.trade_mode != 0:
-                return (
-                    False,
-                    f"SAFETY BLOCK: execution_mode=demo refuses non-DEMO account {snap.login} (mode={snap.account_type_label})",
-                )
-            if self.config.allowed_demo_accounts and snap.login not in self.config.allowed_demo_accounts:
-                return (
-                    False,
-                    f"SAFETY BLOCK: demo account {snap.login} not in allowed_demo_accounts={self.config.allowed_demo_accounts}",
-                )
-            return True, "demo_verified"
-        if mode == "live":
-            if self.config.confirm_live_account is None or snap.login != self.config.confirm_live_account:
-                return (
-                    False,
-                    f"SAFETY BLOCK: execution_mode=live requires confirm_live_account == {snap.login}",
-                )
-            return True, "live_verified"
-        return False, f"Unknown execution_mode: {mode}"
-
     def _get_open_positions(self) -> list[dict[str, Any]]:
-        if self.config.execution_mode == "shadow":
-            snap = self.backend.get_snapshot(self.config.default_broker_symbol)
-            positions = self.store.list_shadow_positions()
-            enriched: list[dict[str, Any]] = []
-            for p in positions:
-                cur_px = (snap.bid if p["side"] == "BUY" else snap.ask) if snap.bid and snap.ask else p["entry_price"]
-                direction = 1.0 if p["side"] == "BUY" else -1.0
-                flt = round(direction * ((cur_px or p["entry_price"]) - p["entry_price"]) * p["lot"] * snap.contract_size, 2)
-                enriched.append({**p, "current_price": cur_px, "profit": flt, "swap": 0.0, "mode": "shadow"})
-            return enriched
-        return self.backend.list_managed_positions(self.config.managed_magics())
+        enriched = []
+        for position in self.store.list_shadow_positions():
+            quote = self.backend.get_snapshot(position["symbol"])
+            is_buy = position["side"] == "BUY"
+            mark = quote.bid if is_buy else quote.ask
+            profit = None
+            if mark and quote.connected and quote.symbol == position["symbol"]:
+                profit = self.backend.preview_profit_usd(position, mark)
+            enriched.append({**position, "current_price": mark, "profit": profit, "swap": 0.0, "mode": "shadow"})
+        return enriched
 
     def get_live_state(self, now_utc: datetime | None = None) -> dict[str, Any]:
         now = now_utc or datetime.now(timezone.utc)
         snap = self.backend.get_snapshot(self.config.default_broker_symbol)
         positions = self._get_open_positions()
-        daily_pnl = (
-            self.store.shadow_daily_pnl_usd(now)
-            if self.config.execution_mode == "shadow"
-            else self.backend.daily_realized_pnl(self.config.managed_magics(), now)
-        )
+        daily_pnl = self.store.shadow_daily_pnl_usd(now)
         return {
             "timestamp_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "execution_mode": self.config.execution_mode,
@@ -552,7 +269,7 @@ class ExecutionRouter:
                 is_close_action = signal.action in ("CLOSE_LONG", "CLOSE_SHORT", "FLATTEN_EOD", "FLATTEN_ALL")
                 if not (is_close_action and not prev_ok):
                     return ExecutionResult(
-                        ok=prev_ok or existing.get("status") != "ERROR_MT5_CLOSE",
+                        ok=prev_ok,
                         status="DUPLICATE_IGNORED",
                         mode=self.config.execution_mode,
                         event_id=signal.event_id,
@@ -633,8 +350,19 @@ class ExecutionRouter:
                 self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
                 return res
 
+            open_position = self.store.get_shadow_position(spec.strategy_id)
+            if open_position and open_position["symbol"] != broker_symbol:
+                res = ExecutionResult(
+                    ok=False, status="REJECTED_SYMBOL_MISMATCH", mode="shadow",
+                    event_id=signal.event_id, strategy_id=spec.strategy_id, action=signal.action,
+                    broker_symbol=broker_symbol, magic=spec.magic, timestamp_utc=ts_str,
+                    message=f"Preview position is on {open_position['symbol']}; close it with that symbol.",
+                )
+                self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol,
+                                        res.status, signal.model_dump(), res.model_dump())
+                return res
             snap = self.backend.get_snapshot(broker_symbol)
-            if self.config.execution_mode != "shadow" and (snap.bid is None or snap.ask is None):
+            if not snap.connected or not snap.bid or not snap.ask or snap.symbol != broker_symbol:
                 res = ExecutionResult(
                     ok=False,
                     status="REJECTED_UNKNOWN_SYMBOL",
@@ -652,26 +380,6 @@ class ExecutionRouter:
                 return res
             broker_symbol = snap.symbol
 
-            # 4. Mode & Account safety latch
-            safe_ok, safe_reason = self._validate_account_safety(snap)
-            if not safe_ok:
-                res = ExecutionResult(
-                    ok=False,
-                    status="REJECTED_SAFETY_LOCK",
-                    mode=self.config.execution_mode,
-                    event_id=signal.event_id,
-                    strategy_id=spec.strategy_id,
-                    action=signal.action,
-                    broker_symbol=broker_symbol,
-                    magic=spec.magic,
-                    spread_points=snap.spread_points,
-                    message=safe_reason,
-                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    timestamp_utc=ts_str,
-                )
-                self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
-                return res
-
             # 5. Route CLOSE / FLATTEN_EOD (always allowed even inside rollover blackout!)
             if signal.action in ("CLOSE_LONG", "CLOSE_SHORT", "FLATTEN_EOD"):
                 self.store.record_event(
@@ -685,6 +393,18 @@ class ExecutionRouter:
             # 6. Route ENTER_LONG / ENTER_SHORT
             side = "BUY" if signal.action == "ENTER_LONG" else "SELL"
             lot = compute_safe_lot(spec, signal.vol_mult, snap.min_lot, snap.lot_step, snap.max_lot)
+            entry_price = snap.ask if side == "BUY" else snap.bid
+            opposite_price = snap.bid if side == "BUY" else snap.ask
+            preview = {"symbol": broker_symbol, "side": side, "entry_price": entry_price, "lot": lot}
+            if self.backend.preview_profit_usd(preview, opposite_price) is None:
+                res = ExecutionResult(
+                    ok=False, status="PREVIEW_VALUATION_UNAVAILABLE", mode="shadow", event_id=signal.event_id,
+                    strategy_id=spec.strategy_id, action=signal.action, broker_symbol=broker_symbol, magic=spec.magic,
+                    message="Broker contract cannot be valued in the USD preview ledger.", timestamp_utc=ts_str,
+                )
+                self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol,
+                                        res.status, signal.model_dump(), res.model_dump())
+                return res
             open_positions = self._get_open_positions()
             strat_existing = [p for p in open_positions if int(p["magic"]) == spec.magic]
             opposite_side: str | None = None
@@ -712,11 +432,7 @@ class ExecutionRouter:
 
             # E3: Validate entry risk & protective SL/TP BEFORE closing any opposite position!
             effective_total_lot = max(0.0, sum(float(p["lot"]) for p in open_positions) - opposite_lots)
-            daily_pnl = (
-                self.store.shadow_daily_pnl_usd(now)
-                if self.config.execution_mode == "shadow"
-                else self.backend.daily_realized_pnl(self.config.managed_magics(), now)
-            )
+            daily_pnl = self.store.shadow_daily_pnl_usd(now)
             risk_decision = evaluate_entry_risk(
                 signal=signal,
                 spec=spec,
@@ -824,84 +540,39 @@ class ExecutionRouter:
                     self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
                     return res
 
-            # 7. Execute Entry (Shadow vs Demo/Live MT5)
-            if self.config.execution_mode == "shadow":
-                fill_px = (snap.ask if side == "BUY" else snap.bid) or signal.price
-                self.store.open_shadow_position(
-                    strategy_id=spec.strategy_id,
-                    magic=spec.magic,
-                    symbol=broker_symbol,
-                    side=side,
-                    lot=lot,
-                    entry_price=fill_px,
-                    sl=signal.sl,
-                    tp=signal.tp,
-                    comment=signal.comment or signal.action,
-                )
-                res = ExecutionResult(
-                    ok=True,
-                    status="SHADOW_EXECUTED",
-                    mode="shadow",
-                    event_id=signal.event_id,
-                    strategy_id=spec.strategy_id,
-                    action=signal.action,
-                    broker_symbol=broker_symbol,
-                    magic=spec.magic,
-                    lot=lot,
-                    requested_lot=lot,
-                    filled_lot=lot,
-                    remaining_lot=0.0,
-                    fill_price=fill_px,
-                    sl=signal.sl,
-                    tp=signal.tp,
-                    spread_points=snap.spread_points,
-                    message=f"[SHADOW] Opened {side} {lot} {broker_symbol} @ {fill_px} (no real order sent)",
-                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    timestamp_utc=ts_str,
-                )
-            else:
-                out = self.backend.send_market_open(
-                    symbol=broker_symbol,
-                    side=side,
-                    lot=lot,
-                    sl=signal.sl,
-                    tp=signal.tp,
-                    magic=spec.magic,
-                    comment=signal.comment or f"{spec.strategy_id}_{side}",
-                    deviation=self.config.risk.deviation_points,
-                )
-                ok_flag = bool(out.get("ok"))
-                filled_lot = float(out.get("filled_lot", lot if ok_flag else 0.0))
-                remaining_lot = float(out.get("remaining_lot", 0.0 if ok_flag else lot))
-                status = (
-                    ("PARTIALLY_EXECUTED" if out.get("partial") else "EXECUTED")
-                    if ok_flag
-                    else str(out.get("code") or "ERROR_MT5_ORDER")
-                )
-                res = ExecutionResult(
-                    ok=ok_flag,
-                    status=status,
-                    mode=self.config.execution_mode,
-                    event_id=signal.event_id,
-                    strategy_id=spec.strategy_id,
-                    action=signal.action,
-                    broker_symbol=out.get("symbol", broker_symbol),
-                    magic=spec.magic,
-                    lot=filled_lot if ok_flag else lot,
-                    requested_lot=lot,
-                    filled_lot=filled_lot,
-                    remaining_lot=remaining_lot,
-                    fill_price=out.get("fill_price"),
-                    sl=out.get("sl"),
-                    tp=out.get("tp"),
-                    spread_points=snap.spread_points,
-                    ticket=out.get("ticket"),
-                    deal_id=out.get("deal"),
-                    message="MT5 order executed" if ok_flag else str(out.get("error")),
-                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    timestamp_utc=ts_str,
-                )
-
+            fill_px = entry_price
+            self.store.open_shadow_position(
+                strategy_id=spec.strategy_id,
+                magic=spec.magic,
+                symbol=broker_symbol,
+                side=side,
+                lot=lot,
+                entry_price=fill_px,
+                sl=signal.sl,
+                tp=signal.tp,
+                comment=signal.comment or signal.action,
+            )
+            res = ExecutionResult(
+                ok=True,
+                status="SHADOW_EXECUTED",
+                mode="shadow",
+                event_id=signal.event_id,
+                strategy_id=spec.strategy_id,
+                action=signal.action,
+                broker_symbol=broker_symbol,
+                magic=spec.magic,
+                lot=lot,
+                requested_lot=lot,
+                filled_lot=lot,
+                remaining_lot=0.0,
+                fill_price=fill_px,
+                sl=signal.sl,
+                tp=signal.tp,
+                spread_points=snap.spread_points,
+                message=f"[SHADOW] Opened {side} {lot} {broker_symbol} @ {fill_px} (no real order sent)",
+                latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                timestamp_utc=ts_str,
+            )
             self.store.record_event(signal.event_id, spec.strategy_id, signal.action, broker_symbol, res.status, signal.model_dump(), res.model_dump())
             return res
 
@@ -914,69 +585,55 @@ class ExecutionRouter:
         t0: float,
         ts_str: str,
     ) -> ExecutionResult:
-        if self.config.execution_mode == "shadow":
-            pos = self.store.get_shadow_position(spec.strategy_id)
-            if pos is None or (side_filter and pos["side"] != side_filter):
-                return ExecutionResult(
-                    ok=True,
-                    status="NO_POSITION",
-                    mode="shadow",
-                    event_id=signal.event_id,
-                    strategy_id=spec.strategy_id,
-                    action=signal.action,
-                    broker_symbol=snap.symbol,
-                    magic=spec.magic,
-                    message="No open shadow position to close",
-                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    timestamp_utc=ts_str,
-                )
-            exit_px = (snap.bid if pos["side"] == "BUY" else snap.ask) or signal.price or pos["entry_price"]
-            closed = self.store.close_shadow_position(
-                spec.strategy_id, exit_px, snap.contract_size, signal.comment or signal.action
-            )
+        pos = self.store.get_shadow_position(spec.strategy_id)
+        if pos is None or (side_filter and pos["side"] != side_filter):
             return ExecutionResult(
                 ok=True,
-                status="SHADOW_CLOSED",
+                status="NO_POSITION",
                 mode="shadow",
                 event_id=signal.event_id,
                 strategy_id=spec.strategy_id,
                 action=signal.action,
                 broker_symbol=snap.symbol,
                 magic=spec.magic,
-                lot=float(pos["lot"]),
-                fill_price=exit_px,
-                closed_count=1,
-                realized_pnl_usd=closed["pnl_usd"] if closed else 0.0,
-                spread_points=snap.spread_points,
-                message=f"[SHADOW] Closed {pos['side']} {pos['lot']} @ {exit_px}, PnL=${closed['pnl_usd']:+.2f}" if closed else "Closed",
+                message="No open shadow position to close",
                 latency_ms=round((time.perf_counter() - t0) * 1000, 2),
                 timestamp_utc=ts_str,
             )
-
-        out = self.backend.close_positions_by_magic(
-            magic=spec.magic,
-            side_filter=side_filter,
-            deviation=self.config.risk.deviation_points,
-            comment=signal.comment or signal.action,
-        )
-        closed_n = int(out.get("closed", 0))
+        exit_px = snap.bid if pos["side"] == "BUY" else snap.ask
+        closed = self._close_preview(pos, exit_px, signal.comment or signal.action)
+        if closed is None:
+            return ExecutionResult(
+                ok=False, status="PREVIEW_VALUATION_UNAVAILABLE", mode="shadow", event_id=signal.event_id,
+                strategy_id=spec.strategy_id, action=signal.action, broker_symbol=snap.symbol, magic=spec.magic,
+                message="A broker USD valuation is unavailable; preview position retained.", timestamp_utc=ts_str,
+            )
         return ExecutionResult(
-            ok=bool(out.get("ok")),
-            status=("EXECUTED_CLOSE" if closed_n > 0 else "NO_POSITION") if out.get("ok") else "ERROR_MT5_CLOSE",
-            mode=self.config.execution_mode,
+            ok=True,
+            status="SHADOW_CLOSED",
+            mode="shadow",
             event_id=signal.event_id,
             strategy_id=spec.strategy_id,
             action=signal.action,
             broker_symbol=snap.symbol,
             magic=spec.magic,
-            fill_price=out.get("fill_price"),
-            closed_count=closed_n,
-            realized_pnl_usd=out.get("pnl_usd"),
+            lot=float(pos["lot"]),
+            fill_price=exit_px,
+            closed_count=1,
+            realized_pnl_usd=closed["pnl_usd"] if closed else 0.0,
             spread_points=snap.spread_points,
-            message=f"Closed {closed_n} MT5 position(s)" if out.get("ok") else str(out.get("error")),
+            message=f"[SHADOW] Closed {pos['side']} {pos['lot']} @ {exit_px}, PnL=${closed['pnl_usd']:+.2f}" if closed else "Closed",
             latency_ms=round((time.perf_counter() - t0) * 1000, 2),
             timestamp_utc=ts_str,
         )
+
+    def _close_preview(self, pos: dict[str, Any], price: float | None, reason: str) -> dict[str, Any] | None:
+        if not price:
+            return None
+        pnl = self.backend.preview_profit_usd(pos, price)
+        if pnl is None:
+            return None
+        return self.store.close_shadow_position(pos["strategy_id"], price, pnl, reason)
 
     def flatten_all_managed(
         self,
@@ -984,7 +641,7 @@ class ExecutionRouter:
         event_id: str | None = None,
         now_utc: datetime | None = None,
     ) -> ExecutionResult:
-        """Flatten ALL open positions belonging strictly to managed strategy Magic numbers."""
+        """Close the bridge's preview positions on quotes for their individual symbols."""
         t0 = time.perf_counter()
         now = now_utc or datetime.now(timezone.utc)
         ts_str = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -996,39 +653,18 @@ class ExecutionRouter:
             total_pnl = 0.0
             errors: list[str] = []
 
-            if self.config.execution_mode == "shadow":
-                for pos in self.store.list_shadow_positions():
-                    exit_px = (snap.bid if pos["side"] == "BUY" else snap.ask) or pos["entry_price"]
-                    c = self.store.close_shadow_position(pos["strategy_id"], exit_px, snap.contract_size, reason)
-                    if c:
-                        total_closed += 1
-                        total_pnl += float(c["pnl_usd"])
-            else:
-                safe_ok, safe_reason = self._validate_account_safety(snap)
-                if not safe_ok:
-                    return ExecutionResult(
-                        ok=False,
-                        status="REJECTED_SAFETY_LOCK",
-                        mode=self.config.execution_mode,
-                        event_id=eid,
-                        strategy_id="ALL",
-                        action="FLATTEN_ALL",
-                        broker_symbol=snap.symbol,
-                        message=safe_reason,
-                        latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                        timestamp_utc=ts_str,
-                    )
-                for spec in self.config.strategies.values():
-                    out = self.backend.close_positions_by_magic(
-                        magic=spec.magic,
-                        side_filter=None,
-                        deviation=self.config.risk.deviation_points,
-                        comment=reason,
-                    )
-                    total_closed += int(out.get("closed", 0))
-                    total_pnl += float(out.get("pnl_usd") or 0.0)
-                    if not out.get("ok") and out.get("error"):
-                        errors.append(str(out["error"]))
+            for pos in self.store.list_shadow_positions():
+                quote = self.backend.get_snapshot(pos["symbol"])
+                exit_px = quote.bid if pos["side"] == "BUY" else quote.ask
+                if not quote.connected or not exit_px or quote.symbol != pos["symbol"]:
+                    errors.append(f"No executable quote for {pos['symbol']}")
+                    continue
+                c = self._close_preview(pos, exit_px, reason)
+                if c:
+                    total_closed += 1
+                    total_pnl += float(c["pnl_usd"])
+                else:
+                    errors.append(f"USD valuation unavailable for {pos['symbol']}")
 
             return ExecutionResult(
                 ok=len(errors) == 0,
@@ -1048,14 +684,12 @@ class ExecutionRouter:
 
     def check_shadow_sl_tp(self) -> list[dict[str, Any]]:
         """Evaluate open shadow positions against live MT5 bid/ask for realistic SL/TP fills."""
-        if self.config.execution_mode != "shadow":
-            return []
-        snap = self.backend.get_snapshot(self.config.default_broker_symbol)
-        if snap.bid is None or snap.ask is None:
-            return []
         triggered: list[dict[str, Any]] = []
         with self._exec_lock:
             for pos in self.store.list_shadow_positions():
+                snap = self.backend.get_snapshot(pos["symbol"])
+                if not snap.connected or not snap.bid or not snap.ask or snap.symbol != pos["symbol"]:
+                    continue
                 side = pos["side"]
                 sl = float(pos["sl"] or 0.0)
                 tp = float(pos["tp"] or 0.0)
@@ -1072,7 +706,7 @@ class ExecutionRouter:
                     elif tp > 0 and snap.ask <= tp:
                         exit_px, reason = snap.ask, "SHADOW_TP_HIT"
                 if exit_px is not None and reason is not None:
-                    c = self.store.close_shadow_position(pos["strategy_id"], exit_px, snap.contract_size, reason)
+                    c = self._close_preview(pos, exit_px, reason)
                     if c:
                         triggered.append(c)
         return triggered

@@ -22,6 +22,7 @@ export interface LibraryStatusDto {
 }
 
 export interface LibraryBacktestDto {
+  strategyId?: string;
   /** "2025", "2026 (to 1 Dec)" */
   label: string;
   fromUtc: string;
@@ -38,10 +39,20 @@ export interface LibraryBacktestDto {
   equityChangePnl?: number | null;
   equityReturnPct?: number | null;
   deposit?: number | null;
+  expertSha256?: string | null;
+  inputsSha256?: string | null;
+  leverage?: number | null;
   profitFactor: number;
   maxDrawdownPct: number;
   /** The kill switch fired during the test. */
   halted: boolean;
+}
+
+export interface LibraryArchiveDto {
+  rejectedRows: number;
+  groups: { magic: number; ea: string; strategyId: string; symbol: string; timeframe: string; runs: LibraryBacktestDto[] }[];
+  coverageGaps?: { magic: number; strategyId: string; ea: string; symbol: string; timeframe: string;
+    status: 'MISSING_DATA'; reason: string; from: string; to: string }[];
 }
 
 export interface LibraryPositionSummaryDto {
@@ -72,11 +83,22 @@ export interface LibraryStrategyDto {
   /** false only when the EA sends real orders (LIVE) on a REAL account; SHADOW and LIVE-on-demo are simulated. */
   isSimulated: boolean;
   accountKind?: string;
+  hasGrossLoss?: boolean | null;
+  hasGrossProfit?: boolean | null;
   /** Canonical arena symbol (broker suffix stripped). */
   symbol: string;
   timeframe: string;
   /** false = telemetry older than the server's stale limit: shown as 离线. */
   online: boolean;
+  execution?: {
+    status: string;
+    coreVersion: string | null;
+    quotesFresh: boolean | null;
+    entryWindowOpen: boolean | null;
+    dayBlocked: boolean | null;
+    terminalAlgoAllowed: boolean | null;
+    eaAlgoAllowed: boolean | null;
+  } | null;
   updatedUtc: string;
   stage: LibraryStage | string;
   /** 0..100: how close the next entry is. */

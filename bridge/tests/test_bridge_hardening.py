@@ -71,36 +71,15 @@ class RecordingBackend:
             swap_short=0.0,
         )
 
-    def list_managed_positions(self, magics: set[int]) -> list[dict[str, Any]]:
-        return [p for p in self.positions if p["magic"] in magics]
-
-    def daily_realized_pnl(self, magics: set[int], now_utc: datetime) -> float:
-        return 0.0
-
-    def send_market_open(
-        self, symbol: str, side: str, lot: float, sl: float, tp: float, magic: int, comment: str, deviation: int
-    ) -> dict[str, Any]:
-        price = self.ask if side == "BUY" else self.bid
-        self.open_calls.append({"symbol": symbol, "side": side, "lot": lot, "sl": sl, "tp": tp, "magic": magic})
-        ticket = 7000 + len(self.open_calls)
-        self.positions.append(
-            {"ticket": ticket, "symbol": symbol, "magic": magic, "side": side, "lot": lot, "entry_price": price,
-             "sl": sl, "tp": tp, "profit": 0.0, "swap": 0.0}
-        )
-        return {"ok": True, "ticket": ticket, "fill_price": price, "requested_lot": lot, "filled_lot": lot,
-                "remaining_lot": 0.0, "sl": sl, "tp": tp, "symbol": symbol}
-
-    def close_positions_by_magic(self, magic: int, side_filter: str | None, deviation: int, comment: str) -> dict[str, Any]:
-        self.close_calls.append({"magic": magic, "side_filter": side_filter})
-        closed = [p for p in self.positions if p["magic"] == magic and (side_filter is None or p["side"] == side_filter)]
-        self.positions = [p for p in self.positions if p not in closed]
-        return {"ok": True, "closed": len(closed), "pnl_usd": 0.0, "fill_price": self.bid}
+    def preview_profit_usd(self, position: dict[str, Any], mark: float) -> float:
+        direction = 1 if position["side"] == "BUY" else -1
+        return round(direction * (mark - position["entry_price"]) * position["lot"] * 100, 2)
 
     def shutdown(self) -> None:
         return None
 
 
-def _cfg(tmp_path: Path, *, mode: str = "demo", **spec_overrides: Any) -> BridgeConfig:
+def _cfg(tmp_path: Path, *, mode: str = "shadow", **spec_overrides: Any) -> BridgeConfig:
     spec: dict[str, Any] = {"strategy_id": "TV1", "display_name": "TV1", "magic": TV_MAGIC, "allowed_symbols": ["XAUUSD"]}
     spec.update(spec_overrides)
     return BridgeConfig(
@@ -113,7 +92,7 @@ def _cfg(tmp_path: Path, *, mode: str = "demo", **spec_overrides: Any) -> Bridge
     )
 
 
-def _router(tmp_path: Path, backend: RecordingBackend, *, mode: str = "demo", **spec_overrides: Any) -> ExecutionRouter:
+def _router(tmp_path: Path, backend: RecordingBackend, *, mode: str = "shadow", **spec_overrides: Any) -> ExecutionRouter:
     cfg = _cfg(tmp_path, mode=mode, **spec_overrides)
     return ExecutionRouter(cfg, BridgeStore(cfg.db_path), backend)
 
@@ -180,7 +159,8 @@ def test_unmapped_tickers_never_reach_the_broker(tmp_path: Path) -> None:
     assert backend.open_calls == [] and backend.close_calls == []
 
     ok = router.process_signal(_signal("mapped-1"), now_utc=NOW)
-    assert ok.status == "EXECUTED" and backend.open_calls[0]["symbol"] == "XAUUSD"
+    assert ok.status == "SHADOW_EXECUTED" and ok.broker_symbol == "XAUUSD"
+    assert backend.open_calls == []
 
 
 def test_empty_allowed_symbols_denies_all(tmp_path: Path) -> None:
@@ -195,6 +175,18 @@ def test_empty_allowed_symbols_denies_all(tmp_path: Path) -> None:
     assert backend.open_calls == [] and backend.close_calls == []
 
 
+def test_preview_without_usd_valuation_preserves_position_and_rejects_reversal(tmp_path: Path) -> None:
+    backend = RecordingBackend()
+    router = _router(tmp_path, backend)
+    router.store.open_shadow_position("TV1", TV_MAGIC, "XAUUSD", "SELL", 0.1, 101, 105, 0, "seed")
+    backend.preview_profit_usd = lambda position, mark: None
+    result = router.process_signal(_signal("no-usd"), now_utc=NOW)
+    assert result.status == "PREVIEW_VALUATION_UNAVAILABLE"
+    assert not router.flatten_all_managed(now_utc=NOW).ok
+    assert len(router.store.list_shadow_positions()) == 1
+    assert router.get_live_state(now_utc=NOW)["open_positions"][0]["profit"] is None
+
+
 def test_allowed_symbols_match_exactly(tmp_path: Path) -> None:
     backend = RecordingBackend()
     router = _router(tmp_path, backend, allowed_symbols=["xauusd", "XAUEUR"])
@@ -206,11 +198,10 @@ def test_allowed_symbols_match_exactly(tmp_path: Path) -> None:
 # ======================== allow_naked_orders ========================
 
 
-@pytest.mark.parametrize("mode", ["demo", "shadow"])
-def test_entry_without_stop_loss_is_rejected_by_default(tmp_path: Path, mode: str) -> None:
+def test_entry_without_stop_loss_is_rejected_by_default(tmp_path: Path) -> None:
     assert StrategySpec(strategy_id="X", display_name="X", magic=TV_MAGIC).allow_naked_orders is False
     backend = RecordingBackend()
-    router = _router(tmp_path, backend, mode=mode)
+    router = _router(tmp_path, backend)
     res = router.process_signal(_signal("naked-1", sl=0.0), now_utc=NOW)
     assert res.ok is False
     assert res.status == "REJECTED_NAKED_ORDER"
@@ -235,8 +226,8 @@ def test_allow_naked_orders_true_permits_entry_without_stop(tmp_path: Path) -> N
     backend = RecordingBackend()
     router = _router(tmp_path, backend, allow_naked_orders=True)
     res = router.process_signal(_signal("naked-allowed", sl=0.0), now_utc=NOW)
-    assert res.ok is True and res.status == "EXECUTED"
-    assert backend.open_calls[0]["sl"] == 0.0
+    assert res.ok is True and res.status == "SHADOW_EXECUTED"
+    assert res.sl == 0 and backend.open_calls == []
 
 
 # ======================== Endpoint authentication ========================

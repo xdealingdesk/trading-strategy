@@ -5,6 +5,12 @@ namespace QuantMonitor.Api.Models;
 
 public sealed record LibraryStatusDto(bool Configured, int Strategies, int Online, string? LastUpdateUtc);
 
+public sealed record LibraryBacktestGroupDto(long Magic, string Ea, string StrategyId, string Symbol, string Timeframe, IReadOnlyList<LibraryBacktestDto> Runs);
+public sealed record LibraryCoverageGapDto(long Magic, string StrategyId, string Ea, string Symbol, string Timeframe,
+    string Status, string Reason, string From, string To);
+public sealed record LibraryArchiveDto(int RejectedRows, IReadOnlyList<LibraryBacktestGroupDto> Groups,
+    IReadOnlyList<LibraryCoverageGapDto> CoverageGaps);
+
 public sealed record LibraryBacktestDto(
     string Label,
     string FromUtc,
@@ -21,11 +27,19 @@ public sealed record LibraryBacktestDto(
     double? EndFloatingPnl,
     double? EquityChangePnl,
     double? EquityReturnPct,
-    double? Deposit);
+    double? Deposit,
+    string? ExpertSha256 = null,
+    string? InputsSha256 = null,
+    int? Leverage = null,
+    string StrategyId = "");
 
 public sealed record LibraryPositionSummaryDto(string Side, int Layers, double Lots, double? AvgPrice, double FloatingPnl);
 
 public sealed record LibraryLastSignalDto(string Action, string Utc, double Price, string Reason);
+
+public sealed record LibraryExecutionDto(
+    string Status, string? CoreVersion, bool? QuotesFresh, bool? EntryWindowOpen,
+    bool? DayBlocked, bool? TerminalAlgoAllowed, bool? EaAlgoAllowed);
 
 public sealed record LibraryStrategyDto(
     long Magic,
@@ -63,7 +77,10 @@ public sealed record LibraryStrategyDto(
     string TraderId,
     IReadOnlyList<LibraryBacktestDto> Backtests,
     bool Copyable = true,
-    string? CopyBlockedReason = null);
+    string? CopyBlockedReason = null,
+    LibraryExecutionDto? Execution = null,
+    bool? HasGrossLoss = null,
+    bool? HasGrossProfit = null);
 
 public sealed record LibraryPositionDto(
     long Ticket, string Side, double Lots, double Price, double? Sl, double? Tp, string OpenedUtc, double Pnl);

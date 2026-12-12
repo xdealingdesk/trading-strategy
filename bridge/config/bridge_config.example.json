@@ -7,14 +7,12 @@
     "symbol_map is an explicit allowlist of exact TradingView tickers; any other ticker is rejected. A strategy's allowed_symbols lists broker symbols; empty means it may trade nothing.",
     "allow_naked_orders defaults to false: an entry without a stop loss is rejected.",
     "S1/S2 run only as native EAs. Magics in reserved_magics / reserved_magic_ranges (S1/S2 EAs and the TxCore library) are refused at load time; use a magic outside them for bridge strategies.",
-    "TV_EXAMPLE is a disabled placeholder that shows the strategy fields."
+    "TV_EXAMPLE is a disabled preview mapping. The bridge reads MT5 quotes. EA terminals own all broker execution; this service accepts only shadow mode."
   ],
   "host": "127.0.0.1",
   "port": 8788,
   "webhook_secret": "CHANGE_ME_TO_A_RANDOM_SECRET_OF_32_PLUS_CHARS",
   "execution_mode": "shadow",
-  "confirm_live_account": null,
-  "allowed_demo_accounts": [10000011, 10000012],
   "mt5_terminal_path": null,
   "mt5_portable": false,
   "default_broker_symbol": "XAUUSD",

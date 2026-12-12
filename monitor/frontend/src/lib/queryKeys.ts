@@ -29,6 +29,7 @@ export const qk = {
 
   // ---- strategy library (the same data for every user) ----
   libraryStatus: () => ['library-status'] as const,
+  libraryArchive: () => ['library-archive'] as const,
   libraryStrategies: () => ['library-strategies'] as const,
   libraryStrategy: (magic: number) => ['library-strategy', magic] as const,
   librarySignals: (limit: number) => ['library-signals', limit] as const,

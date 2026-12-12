@@ -58,8 +58,7 @@ public sealed class LibraryTraderSource : IStrategyTraderSource
     {
         var s = v.Snapshot;
         var floating = s.Position?.FloatingPnl ?? 0;
-        var since = now.AddDays(-ArenaReturns.WindowDays);
-        var realized30d = v.Trades.Where(t => t.ExitUtc >= since).Sum(t => t.Net);
+        var realized30d = v.RealizedNet30d;
         // Same caliber as the monitor feed (ArenaReturns): TxCore equity = allocated + realized + floating, so the
         // window start is equity minus the P&L made inside the window. Allocated capital is only the fallback.
         var return30d = s.Equity > 0

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Run Strategy Tester smoke backtests for Trading X library EAs and collect the results.
 
@@ -12,11 +12,11 @@
   -Server when the terminal already remembers the password. The terminal in -TerminalDir must not be
   running (MT5 allows one instance per data folder).
 
-  Jobs come from -Jobs (array of hashtables) or from the library manifest, where every instance
-  becomes a job on <symbol><SymbolSuffix>.
+  Jobs come from -Jobs, a specific -Manifest, or all strategy manifests in deploy/. Catalog runs
+  default to Strategy Tester broker execution. Use -ExtraInputs @{InpRunMode=1} for a Shadow comparison.
 
 .EXAMPLE
-  .\Invoke-TxBacktest.ps1 -TerminalDir C:\MT5-Quant\S2-XHS -BaseConfig C:\MT5-Quant\S2-XHS\config\startup_500091.ini -SymbolSuffix '.'
+  .\Invoke-TxBacktest.ps1 -TerminalDir C:\MT5-Quant\TesterLab -Login 1234 -Server Broker-Demo -SymbolSuffix '.'
 .EXAMPLE
   .\Invoke-TxBacktest.ps1 -TerminalDir D:\mt5\Portable -Login 1234 -Server Broker-Demo -Jobs @(@{ ea='TX_Grid_EA'; symbol='EURUSD'; tf='M15'; inputs=@{ InpRunMode=1 } })
 #>
@@ -26,28 +26,45 @@ param(
     [string]$BaseConfig,
     [string]$Login,
     [string]$Server,
-    [string]$Manifest = '',          # default <mql5>\deploy\library.json
+    [string]$Manifest = '',
     [object[]]$Jobs,
     [string]$Filter = '*',
     [string]$SymbolSuffix = '',
     [string]$From = '2026.01.01',
     [string]$To = '2026.12.01',
-    [int]$Model = 1,                 # 0 every tick, 1 one-minute OHLC, 2 open prices, 4 real ticks
+    [ValidateSet(0,1,2,4)][int]$Model = 1,
+    [switch]$RequireFullRealTicks,
     [double]$Deposit = 10000,
     [int]$Leverage = 100,
+    [ValidateRange(1,65535)][int]$Port,
     [int]$TimeoutSeconds = 900,
     [hashtable]$ExtraInputs = @{},
-    [string]$Tag = ''
+    [ValidatePattern('^[a-zA-Z0-9_-]*$')][string]$Tag = ''
 )
 
 $ErrorActionPreference = 'Stop'
-# resolved here: $PSScriptRoot is empty in param() defaults under "powershell.exe -File" (Windows PowerShell 5.1)
-if (-not $Manifest) { $Manifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy\library.json' }
+. (Join-Path $PSScriptRoot 'TxBacktestCatalog.ps1')
+. (Join-Path $PSScriptRoot 'TxTesterReport.ps1')
 . (Join-Path $PSScriptRoot 'TxDesktop.ps1')
+$format = [Globalization.CultureInfo]::InvariantCulture
+if ([datetime]::ParseExact($From, 'yyyy.MM.dd', $format) -ge [datetime]::ParseExact($To, 'yyyy.MM.dd', $format)) { throw 'Expected From before To.' }
+if ($Deposit -le 0 -or $Leverage -lt 1) { throw 'Deposit and leverage must be positive.' }
+$depositSpecified = $PSBoundParameters.ContainsKey('Deposit')
 if (-not $TerminalDir) { throw 'Pass -TerminalDir or set TX_MT5_DIR.' }
+$TerminalDir = (Resolve-Path -LiteralPath $TerminalDir).ProviderPath
 $terminal = Join-Path $TerminalDir 'terminal64.exe'
 if (-not (Test-Path $terminal)) { throw "terminal64.exe not found in $TerminalDir" }
-if (@(Get-TxTerminalProcess -TerminalDir $TerminalDir).Count -gt 0) { throw 'This terminal is already running. Stop it first (Stop-TxHost.ps1).' }
+if ((Test-Path -LiteralPath (Join-Path $TerminalDir 'tx_binding.json')) -or
+    (Test-Path -LiteralPath (Join-Path $TerminalDir 'tx_host.hold'))) { throw 'This terminal belongs to a forward host. Choose a dedicated tester installation.' }
+$accounts = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy\accounts.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($bound in $accounts.accounts) {
+    if ([IO.Path]::GetFullPath($TerminalDir).TrimEnd('\') -eq [IO.Path]::GetFullPath($bound.terminal).TrimEnd('\')) { throw 'A forward account uses this terminal. Choose a dedicated tester installation.' }
+}
+
+# Each portable terminal has one active profile, input cache, report directory and tester journal.
+$labLock = [IO.File]::Open((Join-Path $TerminalDir 'tx_tester.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+try {
+if (@(Get-TxTerminalProcess -TerminalDir $TerminalDir).Count -gt 0) { throw 'Terminal is running. Choose a separate, idle tester installation.' }
 
 $common = @()
 if ($BaseConfig) { $common = @(Get-TxCommonSection -ConfigPath $BaseConfig) }
@@ -56,15 +73,9 @@ else { throw 'Pass -BaseConfig, or -Login and -Server: the tester does not start
 $loginLine = @($common | Where-Object { $_ -match '^Login\s*=' } | Select-Object -First 1)
 
 if (-not $Jobs) {
-    $lib = Get-Content $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
-    $defaults = @{}
-    if ($lib.defaults -and $lib.defaults.inputs) { $lib.defaults.inputs.PSObject.Properties | ForEach-Object { $defaults[$_.Name] = $_.Value } }
-    $Jobs = foreach ($i in $lib.instances) {
-        if ($i.PSObject.Properties['utility'] -and $i.utility) { continue }
-        $inputs = @{}
-        foreach ($k in $defaults.Keys) { $inputs[$k] = $defaults[$k] }
-        if ($i.inputs) { $i.inputs.PSObject.Properties | ForEach-Object { $inputs[$_.Name] = $_.Value } }
-        @{ ea = $i.ea; symbol = "$($i.symbol)$SymbolSuffix"; tf = $i.tf; magic = $i.magic; inputs = $inputs }
+    $Jobs = foreach ($i in (Get-TxBacktestInstances -Manifest $Manifest)) {
+        $i.inputs['InpRunMode'] = 2
+        @{ ea = $i.ea; id = $i.id; symbol = "$($i.symbol)$SymbolSuffix"; tf = $i.tf; magic = $i.magic; inputs = $i.inputs }
     }
 }
 $Jobs = @($Jobs | Where-Object { $_.ea -like $Filter -or "$($_.magic)" -like $Filter })
@@ -96,7 +107,7 @@ function Read-TxJobJournal([hashtable]$Offsets) {
             $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::Unicode)
             try {
                 while ($null -ne ($line = $reader.ReadLine())) {
-                    if ($line -match 'tester summary|not started|cannot|failed|no history|not synchronized|error') { $line }
+                    if ($line -match '\[TX_DATA_UNAVAILABLE\]|tester summary|not started|cannot|failed|no history|not synchronized|history downloading stopped due to timeout|no data synchronized|error') { $line }
                 }
             } finally { $reader.Dispose() }
         } finally { $stream.Dispose() }
@@ -104,8 +115,21 @@ function Read-TxJobJournal([hashtable]$Offsets) {
 }
 
 $rows = foreach ($job in $Jobs) {
+    $inputs = @{}
+    if ($job.magic) { $inputs['InpMagicNumber'] = $job.magic }
+    if ($job.inputs) { foreach ($k in $job.inputs.Keys) { $inputs[$k] = $job.inputs[$k] } }
+    foreach ($k in $ExtraInputs.Keys) { $inputs[$k] = $ExtraInputs[$k] }
+    $jobDeposit = $Deposit
+    if (-not $depositSpecified -and $inputs.ContainsKey('InpAllocatedCapital')) { $jobDeposit = [double]$inputs['InpAllocatedCapital'] }
+    if ($jobDeposit -le 0 -or ($ExtraInputs.ContainsKey('InpAllocatedCapital') -and [double]$ExtraInputs['InpAllocatedCapital'] -ne $jobDeposit)) {
+        throw "Allocated capital must match the positive tester deposit for $($job.ea)"
+    }
+    $inputs['InpAllocatedCapital'] = $jobDeposit
     $name = ('{0}_{1}_{2}{3}' -f $job.ea, ($job.symbol -replace '[^\w]', ''), $job.tf, $(if ($Tag) { "_$Tag" } else { '' }))
+    $ex5 = Join-Path $TerminalDir "MQL5\Experts\TradingX\$($job.ea).ex5"
+    $binaryHash = (Get-FileHash -LiteralPath $ex5 -Algorithm SHA256).Hash
     $ini = Join-Path $TerminalDir "config\tx_tester_$name.ini"
+    $reportPath = Join-Path $reportDir "$name.htm"
     # The tester remembers the inputs of an EA's last run and falls back to them for everything the
     # config does not set (a shadow run would turn the next "live" run into a shadow run too):
     # drop that memory, so every job starts from the defaults compiled into the EA.
@@ -113,22 +137,25 @@ $rows = foreach ($job in $Jobs) {
     $lines = @('[Common]') + $common + @(
         '[Tester]', "Expert=TradingX\$($job.ea)", "Symbol=$($job.symbol)", "Period=$($job.tf)")
     if ($loginLine.Count -gt 0) { $lines += $loginLine[0] }
-    $lines += @('Optimization=0', "Model=$Model", "FromDate=$From", "ToDate=$To", 'ForwardMode=0', "Deposit=$Deposit",
-        'Currency=USD', 'ProfitInPips=0', "Leverage=$Leverage", 'ExecutionMode=0', 'Visual=0',
+    if ($PSBoundParameters.ContainsKey('Port')) { $lines += "Port=$Port" }
+    $lines += @('Optimization=0', "Model=$Model", "FromDate=$From", "ToDate=$To", 'ForwardMode=0', "Deposit=$jobDeposit",
+        'Currency=USD', 'ProfitInPips=0', "Leverage=1:$Leverage", 'ExecutionMode=0', 'Visual=0',
         "Report=tx_reports\$name", 'ReplaceReport=1', 'ShutdownTerminal=1', 'UseLocal=1', 'UseRemote=0', 'UseCloud=0',
         '[TesterInputs]')
-    $inputs = @{}
-    if ($job.magic) { $inputs['InpMagicNumber'] = $job.magic }
-    if ($job.inputs) { foreach ($k in $job.inputs.Keys) { $inputs[$k] = $job.inputs[$k] } }
-    foreach ($k in $ExtraInputs.Keys) { $inputs[$k] = $ExtraInputs[$k] }
-    foreach ($k in $inputs.Keys) {
+    if ($job.magic -and ([long]$inputs['InpMagicNumber'] -ne [long]$job.magic)) { throw 'Magic override disagrees with tester job identity.' }
+    $inputLines = foreach ($k in ($inputs.Keys | Sort-Object)) {
         $v = $inputs[$k]
         if ($v -is [bool]) { $v = $(if ($v) { 'true' } else { 'false' }) }
-        $lines += "$k=$v"
+        "$k=$v"
     }
+    $lines += @($inputLines)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $inputHash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($inputLines -join "`n")))).Replace('-','') }
+    finally { $sha.Dispose() }
     [System.IO.File]::WriteAllLines($ini, [string[]]$lines, [System.Text.Encoding]::Unicode)
 
     $before = Get-TxJournalOffsets
+    $startedUtc = [datetime]::UtcNow
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $finished = $true
     try {
@@ -148,10 +175,12 @@ $rows = foreach ($job in $Jobs) {
     $sw.Stop()
 
     $fresh = @(Read-TxJobJournal $before)
-    $summary = @($fresh | Where-Object { $_ -match 'tester summary' } | Select-Object -Last 1)
+    $summaryPattern = if ($job.id) { '\[TX ' + [regex]::Escape($job.id) + '\] tester summary ' } else { '\[TX [^\]]+\] tester summary ' }
+    $summary = @($fresh | Where-Object { $_ -match $summaryPattern } | Select-Object -Last 1)
     $problem = @($fresh | Where-Object { $_ -match 'not started|cannot|failed|no history|not synchronized|error' } | Select-Object -Last 1)
     $row = [ordered]@{
-        Magic = $job.magic; From = $From; To = $To; Model = $Model; Deposit = $Deposit
+        Magic = $job.magic; From = $From; To = $To; Model = $Model; Deposit = $jobDeposit
+        ExpertSha256 = $binaryHash; InputsSha256 = $inputHash; Leverage = $Leverage
         EA = $job.ea; Symbol = $job.symbol; TF = $job.tf; Mode = ''; Trades = $null; Wins = $null; WinPct = $null; Net = $null
         Floating = $null; PF = $null; MaxDD = $null; WorstFloat = $null; Layers = $null; Halted = $null; Sec = [int]$sw.Elapsed.TotalSeconds
         Status = $(if (-not $finished) { 'TIMEOUT' } elseif ($summary.Count -gt 0) { 'INVALID_SUMMARY' } else { 'NO_SUMMARY' }); Note = ''
@@ -164,6 +193,18 @@ $rows = foreach ($job in $Jobs) {
         if ($finished) { $row.Status = 'OK' }
     }
     elseif ($problem.Count -gt 0) { $row.Note = ($problem[0] -replace '^\S+\s+\d+\s+[\d:\.]+\s+', '') }
+    $missingData = $fresh | Where-Object { $_ -match '\[TX_DATA_UNAVAILABLE\]' } | Select-Object -First 1
+    if ($missingData) { $row.Status = 'MISSING_DATA'; $row.Note = $missingData }
+    if ($row.Status -eq 'NO_SUMMARY') {
+        $syncFailure = $fresh | Where-Object { $_ -match 'history downloading stopped due to timeout|no data synchronized' } | Select-Object -First 1
+        if ($syncFailure) { $row.Status = 'HISTORY_SYNC_FAILED'; $row.Note = $syncFailure }
+    }
+    if ($row.Status -eq 'OK') {
+        $report = Get-Item -LiteralPath $reportPath -ErrorAction SilentlyContinue
+        $problem = if ($report -and $report.LastWriteTimeUtc -lt $startedUtc) { 'MT5 HTML report predates this run' }
+                   else { Test-TxTesterReport -Path $reportPath -Row $row -RequireFullRealTicks:$RequireFullRealTicks }
+        if ($problem) { $row.Status = 'REPORT_MISMATCH'; $row.Note = $problem }
+    }
     $obj = [pscustomobject]$row
     Write-Host ("{0,-26} {1,-9} {2,-4} {3,-10} trades={4,-5} win%={5,-5} net={6,-10} pf={7,-6} maxdd={8,-6} layers={9,-3} halted={10} {11}s {12}" -f $obj.EA, $obj.Symbol, $obj.TF, $obj.Status, $obj.Trades, $obj.WinPct, $obj.Net, $obj.PF, $obj.MaxDD, $obj.Layers, $obj.Halted, $obj.Sec, $obj.Note)
     $obj
@@ -172,3 +213,4 @@ $rows = foreach ($job in $Jobs) {
 $csv = Join-Path $outDir ("backtests{0}.csv" -f $(if ($Tag) { "_$Tag" } else { '' }))
 $rows | Export-Csv -Path $csv -NoTypeInformation -Encoding UTF8
 Write-Host "saved $csv"
+} finally { $labLock.Dispose() }

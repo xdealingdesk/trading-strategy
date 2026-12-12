@@ -1,4 +1,4 @@
-"""Local Server Entrypoint: TradingView Webhook + WebSocket -> Local MT5 Execution Bridge."""
+"""Run the TradingView preview bridge against a read-only MT5 quote connection."""
 
 from __future__ import annotations
 

@@ -89,49 +89,9 @@ class FakeMT5Backend:
             swap_short=35.0,
         )
 
-    def list_managed_positions(self, magics: set[int]) -> list[dict[str, Any]]:
-        return [p for p in self.positions if p["magic"] in magics]
-
-    def daily_realized_pnl(self, magics: set[int], now_utc: datetime) -> float:
-        return self.daily_pnl
-
-    def send_market_open(
-        self, symbol: str, side: str, lot: float, sl: float, tp: float, magic: int, comment: str, deviation: int
-    ) -> dict[str, Any]:
-        px = self.ask if side == "BUY" else self.bid
-        ticket = self._next_ticket
-        self._next_ticket += 1
-        rec = {
-            "ticket": ticket,
-            "magic": magic,
-            "symbol": symbol,
-            "side": side,
-            "lot": lot,
-            "entry_price": px,
-            "current_price": px,
-            "sl": sl,
-            "tp": tp,
-            "profit": 0.0,
-            "swap": 0.0,
-            "comment": comment,
-        }
-        self.positions.append(rec)
-        self.open_calls.append(rec)
-        return {"ok": True, "ticket": ticket, "deal": ticket, "fill_price": px, "sl": sl, "tp": tp, "symbol": symbol}
-
-    def close_positions_by_magic(
-        self, magic: int, side_filter: str | None, deviation: int, comment: str
-    ) -> dict[str, Any]:
-        kept = []
-        closed = []
-        for p in self.positions:
-            if p["magic"] == magic and (side_filter is None or p["side"] == side_filter):
-                closed.append(p)
-            else:
-                kept.append(p)
-        self.positions = kept
-        self.close_calls.append({"magic": magic, "side_filter": side_filter, "count": len(closed), "comment": comment})
-        return {"ok": True, "closed": len(closed), "pnl_usd": 25.0 * len(closed), "fill_price": self.bid}
+    def preview_profit_usd(self, position: dict[str, Any], mark: float) -> float:
+        direction = 1 if position["side"] == "BUY" else -1
+        return round(direction * (mark - position["entry_price"]) * position["lot"] * 100, 2)
 
     def shutdown(self) -> None:
         return None
@@ -234,28 +194,19 @@ def test_shadow_execution_idempotency_and_eod_flatten(tmp_path: Path) -> None:
     store.close()
 
 
-def test_demo_and_live_safety_latches_and_risk_guards(tmp_path: Path) -> None:
-    now_ok = datetime(2026, 12, 10, 14, 0, tzinfo=timezone.utc)
-    # 1. demo mode MUST block REAL_LIVE account (trade_mode=2)
-    cfg_demo = _make_cfg(tmp_path, mode="demo")
-    store = BridgeStore(cfg_demo.db_path)
-    real_backend = FakeMT5Backend(trade_mode=2, login=2000001, trade_allowed=True)
-    router_demo = ExecutionRouter(cfg_demo, store, real_backend)
-    sig = TradingViewSignal(
-        event_id="E_DEMO_LOCK",
-        strategy_id="TV_TREND",
-        action="ENTER_LONG",
-        symbol="OANDA:XAUUSD",
-        sl=3750.0,
-    )
-    res_block = router_demo.process_signal(sig, now_utc=now_ok)
-    assert res_block.ok is False
-    assert res_block.status == "REJECTED_SAFETY_LOCK"
-    assert len(real_backend.open_calls) == 0
+@pytest.mark.parametrize("mode", ["demo", "live"])
+def test_broker_execution_is_disabled(tmp_path: Path, mode: str) -> None:
+    with pytest.raises(ValueError, match="shadow"):
+        _make_cfg(tmp_path, mode=mode)
 
+
+def test_shadow_market_risk_guards(tmp_path: Path) -> None:
+    now_ok = datetime(2026, 12, 10, 14, 0, tzinfo=timezone.utc)
+    config = _make_cfg(tmp_path, mode="shadow")
+    store = BridgeStore(config.db_path)
     # 2. Spread spike guard blocks wide spread
     demo_backend = FakeMT5Backend(trade_mode=0, login=10000011, trade_allowed=True, spread=95)
-    router_spr = ExecutionRouter(cfg_demo, store, demo_backend)
+    router_spr = ExecutionRouter(config, store, demo_backend)
     sig2 = TradingViewSignal(
         event_id="E_SPREAD",
         strategy_id="TV_TREND",
@@ -288,9 +239,9 @@ def test_demo_and_live_safety_latches_and_risk_guards(tmp_path: Path) -> None:
     )
     res_ok = router_spr.process_signal(sig4, now_utc=now_ok)
     assert res_ok.ok is True
-    assert res_ok.status == "EXECUTED"
-    assert res_ok.ticket == 90001
-    assert len(demo_backend.open_calls) == 1
+    assert res_ok.status == "SHADOW_EXECUTED"
+    assert res_ok.ticket is None
+    assert len(demo_backend.open_calls) == 0
     store.close()
 
 

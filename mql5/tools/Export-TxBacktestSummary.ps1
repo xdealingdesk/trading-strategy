@@ -21,23 +21,21 @@ param(
     [Parameter(Mandatory = $true)][string[]]$To,
     [string]$Model = '1-minute OHLC',
     [double]$Deposit = 10000,
-    [string]$Manifest = '',   # default <mql5>\deploy\library.json
+    [string]$Manifest = '',   # default: all deploy strategy manifests
     [string]$SymbolSuffix = '',
     [string]$TelemetryDir = (Join-Path $env:APPDATA 'MetaQuotes\Terminal\Common\Files')
 )
 
 $ErrorActionPreference = 'Stop'
 # resolved here: $PSScriptRoot is empty in param() defaults under "powershell.exe -File" (Windows PowerShell 5.1)
-if (-not $Manifest) { $Manifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy\library.json' }
+. (Join-Path $PSScriptRoot 'TxBacktestCatalog.ps1')
 if ($Label.Count -ne $Csv.Count -or $From.Count -ne $Csv.Count -or $To.Count -ne $Csv.Count) {
     throw 'Pass one -Label, -From and -To per -Csv file.'
 }
 
-$lib = Get-Content $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
 $byKey = @{}
 $byMagic = @{}
-foreach ($i in $lib.instances) {
-    if ($i.PSObject.Properties['utility'] -and $i.utility) { continue }
+foreach ($i in (Get-TxBacktestInstances -Manifest $Manifest)) {
     $byMagic["$($i.magic)"] = $i
     $byKey[('{0}|{1}{2}|{3}' -f $i.ea, $i.symbol, $SymbolSuffix, $i.tf)] = $i
 }
@@ -59,6 +57,9 @@ for ($n = 0; $n -lt $Csv.Count; $n++) {
         if ($r.PSObject.Properties['Magic'] -and $r.Magic) { $inst = $byMagic["$($r.Magic)"] }
         else { $inst = $byKey[('{0}|{1}|{2}' -f $r.EA, $r.Symbol, $r.TF)] }
         if (-not $inst) { Write-Warning "no manifest instance for $($r.EA) $($r.Symbol) $($r.TF): skipped"; continue }
+        if ($r.EA -cne $inst.ea -or $r.TF -cne $inst.tf -or $r.Symbol -cne ($inst.symbol + $SymbolSuffix)) {
+            throw "Tester row identity mismatch: magic=$($r.Magic) EA=$($r.EA) symbol=$($r.Symbol) timeframe=$($r.TF)"
+        }
         if ($r.Mode -notin 'TESTER','TESTER_SHADOW') { throw "Unexpected tester engine: $($r.Mode)" }
         if (($r.From -and $r.From.Replace('.','-') -ne $From[$n]) -or ($r.To -and $r.To.Replace('.','-') -ne $To[$n])) { throw "CSV period does not match supplied dates: $($r.From) - $($r.To)" }
         $rowModel = if ($r.Model -in $models.Keys) { $models[$r.Model] } elseif ($r.Model) { throw "Unknown tester model: $($r.Model)" } else { $Model }
@@ -67,7 +68,11 @@ for ($n = 0; $n -lt $Csv.Count; $n++) {
         $floating = if (-not [string]::IsNullOrWhiteSpace($r.Floating)) { ConvertTo-TxNumber $r.Floating } else { $null }
         $results.Add([ordered]@{
             magic          = [long]$inst.magic
+            strategyId     = $inst.id
             ea             = $r.EA
+            expertSha256   = $r.ExpertSha256
+            inputsSha256   = $r.InputsSha256
+            leverage       = if ($r.Leverage) { [int]$r.Leverage } else { $null }
             symbol         = $inst.symbol
             timeframe      = $r.TF
             label          = $Label[$n]
@@ -95,7 +100,8 @@ $lock = [System.IO.File]::Open("$out.lock", 'OpenOrCreate', 'ReadWrite', 'None')
 try {
     $rows = [ordered]@{}
     function Get-ResultKey($row, $modelName, $startingDeposit) {
-        return '{0}|{1}|{2}|{3}|{4}|{5}' -f $row.magic,$row.from,$row.to,$row.engine,$modelName,$startingDeposit
+        return '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}' -f $row.magic,$row.from,$row.to,$row.engine,
+            $modelName,$startingDeposit,$row.expertSha256,$row.inputsSha256,$row.leverage
     }
     if (Test-Path -LiteralPath $out) {
         $doc = Get-Content -LiteralPath $out -Raw -Encoding UTF8 | ConvertFrom-Json
