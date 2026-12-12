@@ -36,6 +36,9 @@ void reset() {
     g_txPeakEquity=g_txDayStartEquity=10000;
     InpRiskPct=.25;
     InpSizingMode=TX_DEFAULT_SIZING;
+#ifdef S2_TIMEFRAME
+    InpS2Filter=0;
+#endif
 }
 void restart() {
     // Only terminal variables and the broker's remaining position survive.
@@ -267,6 +270,82 @@ void sessions() {
 }
 
 #ifdef S2_TIMEFRAME
+void s2RiskLimits() {
+    reset();
+    double sl=2995, tp=3010;
+    InpRiskPct=1;
+    expect(near(TxBeRiskLots(1,3000,sl,tp,1,.75),.04),"tester ceiling leaked outside tester");
+    sim.tester=true;
+    expect(near(TxBeRiskLots(1,3000,sl,tp,1),.04),"default tester sizing exceeded 25 bp");
+    expect(near(TxBeRiskLots(1,3000,sl,tp,1,1),.14),"tester ceiling exceeded 75 bp");
+    InpRiskPct=.5;
+    expect(near(TxBeRiskLots(1,3000,sl,tp,1,.75),.09),"tester cap replaced configured risk");
+    InpRiskPct=.75;
+    sim.equity=9861;
+    expect(near(TxBeRiskLots(1,3000,sl,tp,1,.75),.02),"tester ignored daily headroom");
+    sim.equity=g_txDayStartEquity=9210;
+    expect(near(TxBeRiskLots(1,3000,sl,tp,1,.75),.01),"tester ignored drawdown headroom");
+
+    for (int mode:{-1,4}) {
+        reset();
+        sim.tester=true;
+        InpS2Filter=mode;
+        expect(OnInit()==INIT_PARAMETERS_INCORRECT,"invalid S2 filter accepted");
+    }
+    for (int mode:{1,2,3}) {
+        reset();
+        InpS2Filter=mode;
+        InpRiskPct=.75;
+        expect(OnInit()==INIT_PARAMETERS_INCORRECT,"75 bp permitted outside tester");
+        sim.tester=true;
+        InpRiskPct=.76;
+        expect(OnInit()==INIT_PARAMETERS_INCORRECT,"S2 risk above tester cap accepted");
+        InpRiskPct=.75;
+        InpSizingMode=TX_SIZE_FIXED;
+        expect(OnInit()==INIT_PARAMETERS_INCORRECT,"S2 research mode allowed fixed lots");
+        InpSizingMode=TX_SIZE_RISK_PCT;
+        InpGoldSessionGuard=false;
+        expect(OnInit()==INIT_PARAMETERS_INCORRECT,"S2 research mode bypassed session protection");
+    }
+}
+
+void s2Entries() {
+    // The broker's minimum stop is well inside this $5 bracket. $75 buys
+    // 0.14 lots. A second volatility discount of 0.4 would give only 0.05.
+    for (int mode:{0,1,2,3}) for (int dir:{-1,1}) {
+        reset();
+        sim.tester=true;
+        InpS2Filter=mode;
+        InpRiskPct=mode==0 ? .25 : .75;
+        expect(OnInit()==INIT_SUCCEEDED,"valid S2 tester inputs rejected");
+        S2Eval ev{};
+        ev.sigBar=sim.bar-_Period;
+        ev.close=dir>0 ? TxAsk() : TxBid();
+        ev.atr=5./1.5;
+        ev.volMult=.4;
+        ev.htf=dir<0 ? 1 : 0;
+        ev.diDir=-dir;
+        ev.adxRising=true;
+        if (mode==2 || mode==3) {
+            expect(!S2Enter(dir,ev).empty() && sim.opens==0 && TxBeLastEntryBar()==0,
+                   "rejected trend placed or reserved an order");
+        }
+        if (mode==2) ev.htf=dir>0 ? 1 : 0;
+        if (mode==3) {
+            ev.diDir=0;
+            expect(!S2FilterPass(dir,ev),"DI tie confirmed direction");
+            ev.diDir=dir;
+            ev.adxRising=false;
+            expect(!S2FilterPass(dir,ev),"DI confirmation without rising ADX");
+            ev.adxRising=true;
+        }
+        expect(S2Enter(dir,ev).empty() && sim.opens==1 && near(sim.openLots,mode==0 ? .01 : .14),
+               "S2 mode applied wrong risk or volatility multiplier");
+        expect(near(sim.sl,ev.close-dir*5) && near(sim.tp,ev.close+dir*10),
+               "S2 filter changed stop or target");
+    }
+}
+
 void prices(double recentScale) {
     sim.chart.clear();
     sim.daily.clear();
@@ -277,6 +356,52 @@ void prices(double recentScale) {
         sim.chart.push_back({sim.bar+i*3600,price+1,price-1,price,100});
     }
 }
+void s2ShortPrices(int phase) {
+    prices(1);
+    for (int i=-1000;i<=0;++i) {
+        const double x=i+phase;
+        const double p=3000.+5.*std::sin(.18*x)+1.2*std::sin(1.2*x);
+        sim.chart[i+1000]={sim.bar+i*3600,p+1,p-1,p,100};
+    }
+    sim.price=sim.chart[sim.chart.size()-2].close+sim.spread;
+}
+void s2ExitOnReversal() {
+    // A fresh 65-point short on a bullish D1 with falling ADX. Use the
+    // same confirmed bars for a flat account and one holding a long.
+    for (int mode:{1,2,3}) {
+        reset();
+        sim.tester=true;
+        InpS2Filter=mode;
+        InpRiskPct=.75;
+        expect(OnInit()==INIT_SUCCEEDED,"S2 reversal setup");
+        s2ShortPrices(28);
+        S2Eval ev{};
+        expect(S2Evaluate(ev) && ev.bearPts==65 && ev.enterShort && !ev.prevShort &&
+               ev.htf==1 && ev.diDir==-1 && !ev.adxRising,"filter changed original signal");
+        S2OnBar();
+        expect(sim.opens==(mode==1 ? 1 : 0),"S2 confirmation not applied at entry");
+        if (mode==1) continue;
+        g_txBook.push_back({day+3600,1,.04});
+        S2OnBar();
+        expect(sim.closes==1 && TxCount()==0 && TxBeExitedOn(ev.sigBar) && sim.opens==0,
+               "entry confirmation blocked reversal exit or allowed same-bar reentry");
+    }
+    // Rising ADX confirms the short independently of D1. Restarting one
+    // bar later with the same condition still active must not create an edge.
+    for (int phase:{30,31}) {
+        reset();
+        sim.tester=true;
+        InpS2Filter=3;
+        InpRiskPct=.75;
+        expect(OnInit()==INIT_SUCCEEDED,"S2 trend entry setup");
+        s2ShortPrices(phase);
+        S2Eval ev{};
+        expect(S2Evaluate(ev) && ev.htf==1 && ev.diDir==-1 && ev.adxRising &&
+               ev.enterShort && ev.prevShort==(phase==31),"rising ADX or short edge lost");
+        S2OnBar();
+        expect(sim.opens==(phase==30 ? 1 : 0),"confirmation created a delayed entry or missed the original edge");
+    }
+}
 void causality() {
     reset();
     prices(.05);
@@ -285,7 +410,7 @@ void causality() {
     sim.daily.back().close=1;
     sim.chart.back()={sim.bar,100000,1,90000,999999};
     expect(S2Evaluate(b) && a.htf==b.htf && a.sigBar==b.sigBar && a.close==b.close &&
-           a.atr==b.atr && a.adx==b.adx && a.volMult==b.volMult &&
+           a.atr==b.atr && a.adx==b.adx && a.diDir==b.diDir && a.adxRising==b.adxRising && a.volMult==b.volMult &&
            a.bullPts==b.bullPts && a.bearPts==b.bearPts && a.prevLong==b.prevLong &&
            a.prevShort==b.prevShort && a.enterLong==b.enterLong && a.enterShort==b.enterShort,
            "forming H1 or D1 changed confirmed signal");
@@ -316,6 +441,9 @@ int main() try {
     recovery();
     sessions();
 #ifdef S2_TIMEFRAME
+    s2RiskLimits();
+    s2Entries();
+    s2ExitOnReversal();
     causality();
 #endif
     std::cout<<TX_STRATEGY_ID<<" passed "<<assertions<<" offline assertions\n";

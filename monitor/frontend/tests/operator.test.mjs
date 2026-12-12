@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -12,6 +13,7 @@ after(() => server.close());
 const { PortfolioView, rankStrategies } = await server.ssrLoadModule('/src/components/operator/PortfolioWorkspace.tsx');
 const { ResearchCompare } = await server.ssrLoadModule('/src/components/operator/ResearchCompare.tsx');
 const { GoldEaResearch, filterGoldStudies, validGoldRun } = await server.ssrLoadModule('/src/components/library/GoldEaResearch.tsx');
+const { S2TickComparison, validTickRun } = await server.ssrLoadModule('/src/components/library/S2Research.tsx');
 const { BacktestArchive } = await server.ssrLoadModule('/src/components/library/BacktestArchive.tsx');
 const goldFile = (await server.ssrLoadModule('/src/data/goldEaResearch.json')).default;
 const { closeTarget, openTarget, createTradeBook, streamUrl, startOperatorStream, parseSnapshot, keepNewerReviews } = await server.ssrLoadModule('/src/lib/operatorStream.ts');
@@ -178,6 +180,74 @@ test('gold research hides invalid intervals, metrics or untraceable builds inste
   assert.doesNotMatch(view, /12\.34|1\.002/);
 });
 
+test('S2 December trades match the standalone report and agent log evidence, separate from the October run', async () => {
+  const { reportSHA256, trades } = (await server.ssrLoadModule('/src/data/s2December.json')).default;
+  const [header, ...rows] = readFileSync(new URL('../../../docs/review/evidence/2026-12-13-s2-december.csv', import.meta.url), 'utf8').trim().split(/\r?\n/);
+  const fields = header.split(',');
+  assert.equal(rows.length, 7);
+  assert.equal(trades.length, rows.length);
+  rows.forEach((row, i) => {
+    const values = row.split(',');
+    assert.equal(values[fields.indexOf('reportSHA256')], reportSHA256);
+    for (const [key, value] of Object.entries(trades[i])) {
+      const raw = values[fields.indexOf(key)];
+      assert.equal(value, typeof value === 'number' ? Number(raw) : raw, key);
+    }
+  });
+  const study = goldFile.studies.find(s => s.id === 'S2');
+  const report = study.runs.find(r => r.htmlSha256 === reportSHA256);
+  assert.equal(report.trades, trades.length);
+  assert.equal(Math.round(report.netPnl * 100), trades.reduce((sum, t) => sum + Math.round(t.netUSD * 100), 0));
+  const render = runs => renderToStaticMarkup(React.createElement(GoldEaResearch, { data: { studies: [{ ...study, runs }] } }));
+  const view = render(study.runs);
+  assert.match(view, /连续亏损 7 笔.*-\$1,961\.88.*-19\.62%.*20\.88%/);
+  assert.match(view, /6 笔止损合计 -\$1,893\.07/);
+  assert.match(view, /日线下行.*1\.50.*0\.15 手.*392\.25/);
+  assert.match(view, /空方评分达到 65 分，触发 REV_S/);
+  assert.match(view, /11 笔，2 胜 9 负.*-\$2,234\.06/);
+  assert.equal(view.match(/拦截 \d{2}:\d{2}:\d{2}/g)?.length, 4);
+  assert.doesNotMatch(render([]), /逐笔诊断|连续亏损 7 笔/);
+});
+
+test('S2 tick comparisons show one period at a time and never treat zero trades as a return', () => {
+  const dec = { ...goldWindow, profile: 'Control', deposit: 10000, leverage: 500, halted: false, label: '独立原仓位', window: 'Dec', fromServer: '2026-12-01',
+    toExclusiveServer: '2026-12-11', lastExitServer: '2026.12.09 21:00:08', maxConsecutiveLosses: 7,
+    netAfterExtra7UsdPerLot: -1966.99, netPnl: -1961.88, maxDrawdownPct: 20.88, trades: 7, profitFactor: 0, htmlSha256: 'c'.repeat(64) };
+  const year = { ...dec, window: 'JanNov', fromServer: '2026-01-02', toExclusiveServer: '2026-12-01',
+    lastExitServer: '2026.11.09 09:00:00', halted: true, label: '跨期对照', htmlSha256: 'd'.repeat(64) };
+  const empty = { ...dec, profile: 'Risk', label: '空窗口', trades: 0, maxConsecutiveLosses: 0, netPnl: 0,
+    netAfterExtra7UsdPerLot: 0, profitFactor: null, maxDrawdownPct: 0, lastExitServer: null, htmlSha256: 'e'.repeat(64) };
+  const view = renderToStaticMarkup(React.createElement(S2TickComparison, { runs: [year, dec, empty] }));
+  assert.match(view, /独立原仓位.*-19\.62%.*20\.88%.*-0\.94.*-\$1,966\.99/);
+  assert.match(view, /2026-01-02 至 2026-12-01/);
+  assert.match(view, /无交易样本/);
+  assert.doesNotMatch(view, /跨期对照|触发总回撤停机|\$0\.00|NaN|Infinity/);
+  const halted = renderToStaticMarkup(React.createElement(S2TickComparison, { runs: [year] }));
+  assert.match(halted, /2026\.11\.09 09:00:00.*触发总回撤停机/);
+  for (const invalid of [{ deposit: 50000 }, { model: '1-minute OHLC' }, { htmlSha256: '' }, { lastExitServer: dec.toExclusiveServer }, { maxConsecutiveLosses: 8 },
+    { netAfterExtra7UsdPerLot: NaN }, { maxDrawdownPct: -1 }]) assert.equal(validTickRun({ ...dec, ...invalid }), false);
+});
+
+test('all published S2 tick windows have traceable and distinct runs', async () => {
+  const { runs } = (await server.ssrLoadModule('/src/data/s2Ticks.json')).default;
+  assert.equal(runs.length, 35);
+  assert.equal(new Set(runs.map(r => r.expertSha256)).size, 1);
+  assert.equal(new Set(runs.map(r => r.inputsSha256)).size, 7);
+  assert.equal(new Set(runs.map(r => [r.fromServer, r.toExclusiveServer, r.profile].join('|'))).size, runs.length);
+  for (const window of ['Dec', 'JanNov', 'Full', 'First', 'Second']) {
+    assert.equal(runs.filter(r => r.window === window).length, 7);
+  }
+  const control = runs.find(r => r.window === 'Dec' && r.profile === 'Control');
+  assert.deepEqual([control.trades, control.netPnl, control.maxDrawdownPct], [7, -1961.88, 20.88]);
+  assert.equal(runs.find(r => r.window === 'Second' && r.profile === 'Control').halted, true);
+  for (const run of runs) {
+    assert.ok(validTickRun(run), `${run.window} / ${run.profile}`);
+    const view = renderToStaticMarkup(React.createElement(S2TickComparison, { runs: [run] }));
+    for (const sha of [run.expertSha256, run.inputsSha256, run.htmlSha256]) assert.ok(view.includes(sha));
+    assert.doesNotMatch(view, /NaN|Infinity/);
+  }
+});
+
 test('published gold runs are traceable and never merged into API archive counts or strategy pages', () => {
   const client = new QueryClient();
   const render = initialSearch => renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
@@ -206,7 +276,8 @@ test('published gold runs are traceable and never merged into API archive counts
     assert.match(all, /历史归档/);
     assert.match(all, /黄金 EA 研究回测/);
     assert.doesNotMatch(render('20263230'), /黄金 EA 研究回测/);
-    assert.doesNotMatch(render('s1'), /没有匹配的研究记录|ExistingEA/);
+    assert.doesNotMatch(render('s1'), /没有匹配的研究记录|ExistingEA|逐笔诊断|S2 版本对比/);
+    assert.match(render('20262102'), /S2 12 月独立窗口逐笔诊断/);
     assert.doesNotMatch(renderPortfolio(baseStrategy, 6001), /黄金 EA 研究回测/);
     assert.deepEqual(client.getQueryData(['library-archive']), archive);
   } finally { client.clear(); }

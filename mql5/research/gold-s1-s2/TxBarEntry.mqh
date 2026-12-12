@@ -253,7 +253,8 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
 
 // Value the sanitized protective stop in account currency. Do not round up to the
 // broker minimum or let a low-volatility S2 multiplier raise the risk ceiling.
-double TxBeRiskLots(const int dir, const double price, double &sl, double &tp, const double volMult)
+double TxBeRiskLots(const int dir, const double price, double &sl, double &tp, const double volMult,
+                    const double testerCeiling = 0.25)
 {
    if(!TxValid(price) || !TxValid(sl) || !TxValid(tp) || !TxValid(volMult) ||
       price <= 0 || sl <= 0 || tp < 0 || volMult <= 0) return 0;
@@ -280,7 +281,8 @@ double TxBeRiskLots(const int dir, const double price, double &sl, double &tp, c
    if(tp > 0 && (!OrderCalcProfit(side, _Symbol, 1.0, entry, tp - dir * slip, pnl) ||
       !TxValid(pnl) || pnl - InpShadowCommission < loss)) return 0;
    double equity = MathMin(TxEquity(), AccountInfoDouble(ACCOUNT_EQUITY));
-   double budget = equity * MathMin(InpRiskPct, 0.25) * MathMin(volMult, 1.0) / 100;
+   double ceiling = TxIsTester() ? MathMin(testerCeiling, 0.75) : 0.25;
+   double budget = equity * MathMin(InpRiskPct, ceiling) * MathMin(volMult, 1.0) / 100;
    budget = MathMin(budget, equity - g_txDayStartEquity * (1 - InpDailyLossPct / 100));
    budget = MathMin(budget, equity - g_txPeakEquity * (1 - InpMaxDrawdownPct / 100));
    if(!TxValid(budget) || budget <= 0) return 0;

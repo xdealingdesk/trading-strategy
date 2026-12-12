@@ -43,10 +43,16 @@ def cells(doc):
             yield row
 
 
-def verify(labs, study, version, label):
+def verify(labs, study, version, label, *, tick_plan=None, ledger=None):
     sid = study["id"]
-    tag = f'GoldEA-{sid}-{version}-{label}'
-    start, end, model = WINDOWS[label]
+    if tick_plan is None:
+        tag = f'GoldEA-{sid}-{version}-{label}'
+        start, end, model = WINDOWS[label]
+        title, overrides = PROFILES[version], {}
+    else:
+        tag = f'S2Tick-{version}-{label}'
+        (start, end), title, overrides = tick_plan
+        model = '4'
     deposit = 50000 if version == 'Capacity' else 10000
     with (BUILD / f'backtests_{tag}.csv').open(encoding='utf-8-sig', newline='') as f:
         row, = csv.DictReader(f)
@@ -79,6 +85,7 @@ def verify(labs, study, version, label):
     if not risk:
         expected.update(InpSizingMode=0, InpFixedLots=0.1, InpMaxLots=0.25, InpDailyLossPct=3,
                         InpMaxDrawdownPct=30, InpSlippagePoints=30, InpMaxSpreadPoints=0, InpGoldSessionGuard=False)
+    expected.update(overrides)
     expected.update(InpRunMode=2, InpMagicNumber=int(magic), InpAllocatedCapital=deposit)
     text = '\n'.join(f'{k}={str(v).lower()}' for k, v in sorted(expected.items(), key=lambda kv: kv[0].lower()))
     require(digest(text.encode()) == row['InputsSha256'], tag + ' parameter hash')
@@ -86,7 +93,10 @@ def verify(labs, study, version, label):
     # (signal lengths, timeframe, session, account locks) against the full preset.
     lines = (HERE / 'presets' / f'Gold-{sid}-Risk.set').read_text(encoding='ascii').splitlines()
     preset = dict(line.split('=', 1) for line in lines)
-    require(len(preset) == len(lines) and inputs.keys() == preset.keys(), tag + ' input list')
+    require(len(preset) == len(lines), tag + ' duplicate preset inputs')
+    if sid == 'S2' and (tick_plan is not None or 'InpS2Filter' in inputs):
+        preset['InpS2Filter'] = '0'
+    require(inputs.keys() == preset.keys(), tag + ' input list')
     for k, v in preset.items():
         if k in expected:
             override = expected[k]
@@ -116,6 +126,8 @@ def verify(labs, study, version, label):
         swap += number(entry[9]) + number(exit_[9])
         overnight += entry[0][:10] != exit_[0][:10]
         pnl.append(sum(number(d[i]) for d in (entry, exit_) for i in (8, 9, 10)))
+        if ledger is not None:
+            ledger.append((entry, exit_, pnl[-1]))
     net = sum(pnl, Decimal(0))
     require(net == number(row['Net']) == number(field('Total Net Profit', '总净盈利')), tag + ' P&L mismatch')
     wins = sum(p > 0 for p in pnl)
@@ -131,7 +143,7 @@ def verify(labs, study, version, label):
     drawdowns = [r[5] for r in rows if len(r) >= 6 and r[4].rstrip(':') in ('相对净值亏损', 'Equity Drawdown Relative')]
     dd = float(number(drawdowns[0].split('%')[0]))
     require(not risk or (overnight == 0 and swap == 0), tag + ' overnight exposure in risk profile')
-    return dict(label=PROFILES[version], fromUtc=start.replace('.', '-'), toUtc=end.replace('.', '-'),
+    return dict(label=title, fromUtc=start.replace('.', '-'), toUtc=end.replace('.', '-'),
                 model=MODELS[model], trades=trades, netPnl=float(net), profitFactor=float(row['PF']) if trades else None,
                 maxDrawdownPct=dd, winRatePct=float(row['WinPct']) if trades else None, historyQualityPct=pct,
                 halted=row['Halted'] == '1', deposit=deposit, leverage=500, overnightTrades=overnight, swapUsd=float(swap),

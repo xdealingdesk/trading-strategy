@@ -34,7 +34,7 @@
 //|  one reserved attempt per signal, unknown exposure = no entry).  |
 //+------------------------------------------------------------------+
 #property copyright "Trading X"
-#property version   "1.10"
+#property version   "1.20"
 #property description "Trading X - Gold S2 XHS AI 4-engine score, XAUUSD H1, intraday (TxCore)"
 
 #define TX_STRATEGY_ID   "gold-s2-xhs-ai"
@@ -71,6 +71,7 @@ input double InpAtrStopMult    = 1.5;    // 1R stop distance (x ATR14)
 input double InpTpRMult        = 2.0;    // Take profit (R)
 input bool   InpExitOnRev      = true;   // Close when the opposite score reaches the minimum
 input int    InpEntryStartHour = 1;      // Entries from this hour (session clock, New York + 5 h)
+input int    InpS2Filter       = 0;      // 0 legacy, 1 stop risk, 2 stop risk + D1, 3 stop risk + rising ADX and DI
 
 #include <TradingX\TxCore.mqh>
 #include "TxPineSeries.mqh"
@@ -78,6 +79,8 @@ input int    InpEntryStartHour = 1;      // Entries from this hour (session cloc
 
 struct S2Eval
 {
+   int      diDir;
+   bool     adxRising;
    datetime sigBar;        // open time of the bar that has just closed
    double   close;
    double   atr;
@@ -102,6 +105,9 @@ int S2BarsWanted() { return MathMax(2000, 2 * S2BarsNeeded()); }
 
 int OnInit()
 {
+   if(InpS2Filter < 0 || InpS2Filter > 3 || (InpS2Filter != 0 &&
+      (InpSizingMode != TX_SIZE_RISK_PCT || !InpGoldSessionGuard || InpRiskPct > 0.75)))
+      return INIT_PARAMETERS_INCORRECT;
    if(InpSwingLen < 2 || InpSwingLen > 15 || InpMinConfPct < 50 || InpMinConfPct > 90 || InpMinAdx <= 0.0
       || InpVolLookback < 2 || InpVolLookback > 500 || InpMedLookback < 10 || InpMedLookback > 1000
       || InpAtrStopMult <= 0.0 || InpTpRMult <= 0.0 || InpEntryStartHour < 0 || InpEntryStartHour > 12
@@ -286,6 +292,9 @@ bool S2Evaluate(S2Eval &ev)
          ev.close     = closes[i];
          ev.atr       = a;
          ev.adx       = PineIsNa(adx[i]) ? 0.0 : adx[i];
+         ev.diDir     = (PineIsNa(diPlus[i]) || PineIsNa(diMinus[i])) ? 0 :
+                        (diPlus[i] > diMinus[i] ? 1 : (diPlus[i] < diMinus[i] ? -1 : 0));
+         ev.adxRising = !PineIsNa(adx[i]) && !PineIsNa(adx[i-1]) && adx[i] > adx[i-1];
          ev.rsi       = rsi[i];
          ev.volMult   = volMult;
          ev.structDir = structArr[i];
@@ -304,9 +313,21 @@ bool S2Evaluate(S2Eval &ev)
    return (ev.atr > 0.0);
 }
 
+// Only qualify an original entry edge. A later change of the filter cannot
+// generate a delayed entry or prevent the original opposite-score exit.
+bool S2FilterPass(const int dir, const S2Eval &ev)
+{
+   if(dir != 1 && dir != -1) return false;
+   if(InpS2Filter == 2) return ev.htf == (dir > 0 ? 1 : 0);
+   if(InpS2Filter == 3) return ev.diDir == dir && ev.adxRising;
+   return InpS2Filter == 0 || InpS2Filter == 1;
+}
+
 //--- Entry on the bar where a condition turned true. Returns the note for the radar when it does not enter.
 string S2Enter(const int dir, const S2Eval &ev)
 {
+   if(!S2FilterPass(dir, ev))
+      return "entry rejected by S2 trend confirmation";
    datetime closeTime = ev.sigBar + PeriodSeconds(_Period);
    if(!TxBeAfterSessionStart(closeTime, InpEntryStartHour))
       return "signal before the entry window opens";
@@ -339,11 +360,16 @@ string S2Enter(const int dir, const S2Eval &ev)
       if(step <= 0) return "unknown volume step";
       lots = MathRound(InpFixedLots * ev.volMult / step) * step;
    }
-   else lots = TxBeRiskLots(dir, price, sl, tp, ev.volMult);
+   else if(InpS2Filter == 0) lots = TxBeRiskLots(dir, price, sl, tp, ev.volMult);
+   else lots = TxBeRiskLots(dir, price, sl, tp, 1.0, 0.75);
    if(lots <= 0.0)
       return "no lot size (cap / risk budget)";
    if(!TxBeReserveEntry(ev.sigBar))
       return "entry reservation unavailable";
+   if(TxIsTester())
+      PrintFormat("[S2 entry] dir=%d score=%d htf=%d DI=%d ADX=%.2f rising=%d ATR=%.4f mult=%.4f lots=%.2f",
+                  dir, dir > 0 ? ev.bullPts : ev.bearPts, ev.htf, ev.diDir, ev.adx,
+                  (int)ev.adxRising, ev.atr, ev.volMult, lots);
    string comment = StringFormat("XHS_%s_%d", dir > 0 ? "L" : "S", dir > 0 ? ev.bullPts : ev.bearPts);
    if(!TxOpen(dir, lots, sl, tp, comment))
       return "order rejected; this signal stays used";
@@ -364,10 +390,12 @@ void S2OnBar()
       int longs = TxCount(1), shorts = TxCount(-1);
       if(longs > 0 && ev.bearPts >= InpMinConfPct)
       {
+         if(TxIsTester()) PrintFormat("[S2 exit] REV_S score=%d", ev.bearPts);
          TxBeExit(ev.sigBar, "REV_S");
       }
       if(shorts > 0 && ev.bullPts >= InpMinConfPct)
       {
+         if(TxIsTester()) PrintFormat("[S2 exit] REV_L score=%d", ev.bullPts);
          TxBeExit(ev.sigBar, "REV_L");
       }
    }

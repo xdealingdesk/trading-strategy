@@ -1,16 +1,14 @@
 import { fmtNum, fmtPct, fmtUsd, pnlClass } from '../../lib/format';
 import { backtestModelLabel, fmtIsoDate } from '../../lib/libraryMeta';
 import type { LibraryBacktestDto } from '../../types/library';
+import { Fingerprints, validReport, type GoldReport } from './GoldReport';
+import { S2Research } from './S2Research';
 
-type Run = Pick<LibraryBacktestDto, 'fromUtc' | 'toUtc' | 'model' | 'trades' | 'netPnl' | 'maxDrawdownPct'> &
-  Partial<Pick<LibraryBacktestDto, 'label' | 'deposit' | 'leverage' | 'htmlSha256' | 'halted'>> & {
-    profitFactor: number | null;
-    historyQualityPct: number | null;
+type Run = GoldReport & Pick<LibraryBacktestDto, 'fromUtc' | 'toUtc' | 'model'> &
+  Partial<Pick<LibraryBacktestDto, 'label' | 'deposit' | 'leverage' | 'halted'>> & {
     winRatePct?: number | null;
     overnightTrades: number;
     swapUsd: number;
-    expertSha256: string;
-    inputsSha256: string;
   };
 
 type Study = {
@@ -40,26 +38,10 @@ export function filterGoldStudies(data: GoldResearchFile, terms: string[]) {
   });
 }
 
-const hash = (value: string) => /^[a-f\d]{64}$/i.test(value);
-const percent = (value: number | null | undefined) => value == null || (value >= 0 && value <= 100);
-
 export function validGoldRun(r: Run) {
-  return Date.parse(r.fromUtc) < Date.parse(r.toUtc) && !!r.model.trim() &&
-    Number.isSafeInteger(r.trades) && r.trades >= 0 && Number.isFinite(r.netPnl) &&
+  return validReport(r) && Date.parse(r.fromUtc) < Date.parse(r.toUtc) && !!r.model.trim() &&
     Number.isSafeInteger(r.overnightTrades) && r.overnightTrades >= 0 && Number.isFinite(r.swapUsd) &&
-    (r.profitFactor === null || (Number.isFinite(r.profitFactor) && r.profitFactor >= 0)) &&
-    Number.isFinite(r.maxDrawdownPct) && r.maxDrawdownPct >= 0 &&
-    percent(r.winRatePct) && percent(r.historyQualityPct) &&
-    hash(r.expertSha256) && hash(r.inputsSha256) && (!r.htmlSha256 || hash(r.htmlSha256));
-}
-
-function Fingerprints({ run }: { run: Run }) {
-  return <details className="op-hashes">
-    <summary>EX5 {run.expertSha256.slice(0, 8)} · Inputs {run.inputsSha256.slice(0, 8)}</summary>
-    <p>SHA-256</p>
-    <p>EX5 {run.expertSha256}</p><p>Inputs {run.inputsSha256}</p>
-    {run.htmlSha256 && <p>HTML {run.htmlSha256}</p>}
-  </details>;
+    (r.winRatePct == null || (r.winRatePct >= 0 && r.winRatePct <= 100));
 }
 
 export function GoldEaResearch({ data }: { data: GoldResearchFile }) {
@@ -74,7 +56,7 @@ export function GoldEaResearch({ data }: { data: GoldResearchFile }) {
         {data.studies.map(s => <a key={s.id} className="op-link" href={`#gold-${s.id}`}>{s.id} · {s.timeframe}</a>)}
       </nav>}
       <p className="op-small mt-2">各窗口单独回测，截止日不计入。{!data.note && '部分区间重叠，请勿合计。'}结果不计入组合业绩，历史收益不保证未来表现。</p>
-      {data.note && <p className="op-notice mt-3">{data.note}</p>}
+      {data.note && <p className="op-notice mt-3"><strong>历史档案说明　</strong>{data.note}</p>}
     </div>
     {data.studies.map(study => {
       const runs = study.runs.filter(validGoldRun);
@@ -85,6 +67,7 @@ export function GoldEaResearch({ data }: { data: GoldResearchFile }) {
           <span className="op-small">{[study.symbol, study.timeframe, study.ea, study.magic && `#${study.magic}`].filter(Boolean).join(' · ')}</span>
         </div>
         {study.note && <p className="op-small mt-2">{study.note}</p>}
+        {study.strategyId === 'gold-s2-xhs-ai' && <S2Research reports={runs} />}
         {runs.length !== study.runs.length && <p className="op-notice mt-2" role="status">{study.runs.length - runs.length} 份报告未通过日期、指标或文件指纹校验。</p>}
         {!runs.length ? <p className="op-empty">暂无完整的研究回测报告。</p> :
           <div className="op-scroll"><table className="op-table op-gold" aria-label={`${study.id} 研究回测`}>
